@@ -811,6 +811,25 @@ Files answer GET and HEAD; OPTIONS gets a 204, anything else a 405, whether or n
 
 An API keeps its `public/` folder the same way: its files are served before the function.
 
+#### Deploy a static site built in CI
+
+If your CI job has already built the site into `dist/`, give forkrail a clean folder containing only the finished site and its routing settings. For a preview of an existing project named `example-site`, install the CLI and set `FORKRAIL_API` to the dashboard URL and `FORKRAIL_TOKEN` from a CI secret in the deploy step (section 10).
+
+```bash
+set -eu
+stage=$(mktemp -d)
+mkdir "$stage/public"
+cp -R dist/. "$stage/public/"
+printf '%s\n' '{"framework":null}' > "$stage/vercel.json"
+forkrail deploy "$stage" --project example-site
+```
+
+Check that everything in `dist/` is meant to be public. Keep `vercel.json` beside `public/` and add any headers or redirects there. The "Other" preset serves `public/` with no install or build command in this example. A folder containing just `dist/` would serve the parent instead unless you set `outputDirectory`. Leave the checkout's ignore files behind, since a rule excluding `public/` would also exclude the site from the upload.
+
+This direct upload uses the source limits in section 3 (100,000 files and 1 GiB before compression). It skips the GitHub repository ZIP download in section 11. You don't need `--prebuilt` for plain files. Use that option to import framework output such as `.vercel/output/` with AWS credentials.
+
+Open the preview URL the CLI prints. Check `/`, a stylesheet and a nested page (`public/docs/index.html` answers both `/docs` and `/docs/`). A flat `public/about.html` answers `/about.html` by default. Set `cleanUrls` for `/about`. A missing path should return HTTP 404, using `public/404.html` if present.
+
 ### Redirects, rewrites and headers
 
 Every routing key of `vercel.json` works as on Vercel, for APIs, websites and static sites: `redirects`, `rewrites`, `headers`, `cleanUrls`, `trailingSlash`, and the older `routes` (with `handle: filesystem`, `miss`, `hit` and `error`). Patterns are Vercel's: `/blog/:slug`, `/docs/:path*`, `/(.*)`, inline regexes (`/:id(\\d+)`), lookaheads (`/((?!uk/).*)`), and `has`/`missing` conditions on headers, cookies, the host and the query, with comparisons (`eq`, `neq`, `inc`, `ninc`, `pre`, `suf`, `re`, `gt`, `gte`, `lt`, `lte`).
