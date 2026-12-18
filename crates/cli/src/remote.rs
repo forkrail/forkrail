@@ -1115,8 +1115,23 @@ async fn cleanup(ctx: &Ctx, project: &str, id: &str) {
 
 /// Unzip `zip` into the folder `out`. Names that would land outside it are refused.
 pub fn unzip(zip: &Path, out: &Path) -> Result<()> {
+    unzip_limited(zip, out, usize::MAX, u64::MAX)
+}
+
+/// GitHub's ZIP includes files the build won't see. Limit the whole extraction independently
+/// of the size of the download, including when the ZIP doesn't say its unpacked size.
+pub(crate) fn unzip_limited(zip: &Path, out: &Path, max_entries: usize, max_bytes: u64) -> Result<()> {
+    use std::io::Read;
     let file = std::fs::File::open(zip).with_context(|| format!("opening {}", zip.display()))?;
     let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).with_context(|| format!("{} isn't a zip", zip.display()))?;
+    if archive.len() > max_entries {
+        bail!("the ZIP has more than {max_entries} entries, including folders");
+    }
+    let too_large = || format!("the ZIP unpacks to more than {} MiB", max_bytes >> 20);
+    if archive.decompressed_size().is_some_and(|n| n > u128::from(max_bytes)) {
+        bail!(too_large());
+    }
+    let mut left = max_bytes;
     std::fs::create_dir_all(out)?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
@@ -1130,7 +1145,11 @@ pub fn unzip(zip: &Path, out: &Path) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
         let mut file = std::fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
-        std::io::copy(&mut entry, &mut file).with_context(|| format!("unzipping {}", path.display()))?;
+        // Count actual bytes too. At the exact limit, check for EOF without writing past it.
+        left -= std::io::copy(&mut entry.by_ref().take(left), &mut file).with_context(|| format!("unzipping {}", path.display()))?;
+        if left == 0 && entry.read(&mut [0])? != 0 {
+            bail!(too_large());
+        }
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
@@ -1320,6 +1339,45 @@ mod tests {
         assert!(!serde_json::from_value::<Outcome>(json!({"ending": "failed", "lines": 1, "bytes": 2})).unwrap().out_of_memory);
         let order = json!({"request": {"id": "a1b2c3d4", "project": "shop", "target": "preview", "base_domain": "example.dev"}, "publish": {}});
         assert!(!serde_json::from_value::<Order>(order).unwrap().no_cache);
+    }
+
+    #[test]
+    fn archive_limits_count_folders_and_all_unpacked_bytes() {
+        use std::io::Write;
+        let dir = TempDir::new("unzip-test").unwrap();
+        let path = dir.path().join("repo.zip");
+        // A streamed ZIP doesn't declare the total size up front.
+        let mut zip = zip::ZipWriter::new_stream(std::fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        zip.add_directory("repo/", options).unwrap();
+        for (name, text) in [("repo/a", "abc"), ("repo/b", "de"), ("repo/empty", "")] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let out = dir.path().join("out");
+        assert!(unzip_limited(&path, &out, 3, 5).unwrap_err().to_string().contains("entries"));
+        assert!(!out.exists());
+        assert!(unzip_limited(&path, &out, 4, 4).unwrap_err().to_string().contains("unpacks"));
+        assert_eq!(std::fs::read(out.join("repo/b")).unwrap(), b"d");
+        unzip_limited(&path, &out, 4, 5).unwrap();
+        assert_eq!(std::fs::read(out.join("repo/b")).unwrap(), b"de");
+        assert!(out.join("repo/empty").is_file());
+    }
+
+    #[test]
+    fn archive_with_known_excess_size_is_refused_before_writing() {
+        let dir = TempDir::new("unzip-test").unwrap();
+        let path = dir.path().join("repo.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        zip.start_file("repo/file", zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut zip, b"ab").unwrap();
+        zip.finish().unwrap();
+        let out = dir.path().join("out");
+        assert!(unzip_limited(&path, &out, 1, 1).unwrap_err().to_string().contains("unpacks"));
+        assert!(!out.exists());
+        unzip(&path, &out).unwrap();
+        assert_eq!(std::fs::read(out.join("repo/file")).unwrap(), b"ab");
     }
 
     #[test]

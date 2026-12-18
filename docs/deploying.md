@@ -1179,7 +1179,11 @@ forkrail git disconnect shop
 - Two pushes to the production branch close together both build; if the older one finishes last it keeps its own URL and production stays on the newer one.
 - A deployment made by a push can be redeployed, promoted and rolled back like any other.
 - The app's private key, which is what can read your code, is readable only by the control function's role and whoever administers the AWS account: not by the dashboard, the routers, the builder or your apps. A build gets the commit's files and never a GitHub token.
-- A repository's files at one commit may be up to 256 MB zipped. Submodules and Git LFS files aren't fetched.
+- forkrail downloads the whole commit from GitHub before selecting the root directory or applying ignore rules. Submodules and Git LFS files aren't fetched.
+
+**Larger repositories.** By default the ZIP can be up to 256 MiB and unpack to 1 GiB. To allow 512 MiB zipped and 2 GiB unpacked, run `deploy/aws/control.sh release GitHubArchiveMiB=512` in the home region to update the control function and its [stack](../deploy/install/control.yaml). This doubles its temporary storage from 2 to 4 GiB. Set it back to `256` to restore the defaults. Both sizes allow 200,000 ZIP entries including directories. The selected project's upload still has the limits in section 3 (100,000 files and 1 GiB).
+
+For `forkrail git deploy` or `forkrail git connect --create` running on your machine, set `FORKRAIL_GITHUB_ARCHIVE_MIB=512` there. That setting has no effect on pushes handled by the control function. A direct `forkrail deploy DIR` from a clean checkout skips the GitHub download altogether.
 
 **A branch's own address.** Besides each deployment's own URL, a branch's previews share one that follows the branch: `<project>-git-<branch>.<base domain>`, the branch in lowercase with anything but letters and digits as dashes (`feature/Logs` is `shop-git-feature-logs.example.dev`; a name too long for a host is cut and given a few digits of its hash). It points at the branch's newest preview that is ready: a build that fails, is canceled or is skipped leaves it where it was, and so does an older build that finishes after a newer one. A redeploy of the deployment that holds it takes it over. The deployment's page lists it under Domains.
 

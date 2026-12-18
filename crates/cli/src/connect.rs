@@ -59,9 +59,10 @@ use crate::lambda;
 use crate::storage;
 use crate::vercel;
 
-/// A repository's files at one commit, zipped by GitHub, at most. A build's source may be 1 GB
-/// (source.rs); this is what the control function has room to unpack and zip again.
-const MAX_ARCHIVE_BYTES: u64 = 256 << 20;
+/// The whole commit, before selecting a project or applying its ignore files. Directories
+/// count here too. The build's filtered source has its own limits (source.rs).
+const MAX_ARCHIVE_ENTRIES: usize = 200_000;
+const ARCHIVE_MIB_ENV: &str = "FORKRAIL_GITHUB_ARCHIVE_MIB";
 /// How long a list of repositories is kept before GitHub is asked again.
 const REPOS_FOR_MS: u64 = 60_000;
 /// Repositories read per installation at most (GitHub gives 100 a page).
@@ -74,6 +75,16 @@ const MAX_DESCRIPTION: usize = 140;
 const COMMENT_PAGES: u32 = 10;
 /// Deployments looked through, newest first, for a branch's newest.
 const BRANCH_LOOKBACK: usize = 40;
+
+/// Downloaded and unpacked bytes for the control function's two storage sizes (control.yaml).
+/// Older installations have no setting and 2 GiB of temporary storage.
+fn archive_limits(mib: Option<&str>) -> Result<(u64, u64)> {
+    match mib {
+        None | Some("256") => Ok((256 << 20, 1 << 30)),
+        Some("512") => Ok((512 << 20, 2 << 30)),
+        Some(_) => bail!("{ARCHIVE_MIB_ENV} must be 256 or 512"),
+    }
+}
 
 /// GitHub refused a request: its status and what it said.
 #[derive(Debug)]
@@ -394,19 +405,22 @@ impl Api {
 
     /// The repository's files at commit `sha`, unpacked under `tmp`: the folder holding them.
     async fn fetch(&self, token: &str, repo_id: u64, sha: &str, tmp: &Path) -> Result<PathBuf> {
+        let (max_archive_bytes, max_unpacked_bytes) = archive_limits(std::env::var(ARCHIVE_MIB_ENV).ok().as_deref())?;
         let zip = tmp.join("repo.zip");
         let url = format!("{}/repositories/{repo_id}/zipball/{sha}", self.base);
         let authorization = format!("Bearer {token}");
         let headers = [("accept", "application/vnd.github+json"), ("x-github-api-version", "2022-11-28"), ("authorization", authorization.as_str())];
         self.http
-            .download(&url, &headers, &zip, MAX_ARCHIVE_BYTES)
+            .download(&url, &headers, &zip, max_archive_bytes)
             .await
             .map_err(explain)
-            .with_context(|| format!("downloading the commit's files (at most {} MB zipped)", MAX_ARCHIVE_BYTES >> 20))?;
+            .with_context(|| format!("downloading the commit's files (at most {} MiB zipped)", max_archive_bytes >> 20))?;
         let out = tmp.join("repo");
         let (from, to) = (zip.clone(), out.clone());
-        tokio::task::spawn_blocking(move || remote::unzip(&from, &to)).await.context("unpacking the commit's files")??;
-        let _ = std::fs::remove_file(&zip);
+        tokio::task::spawn_blocking(move || remote::unzip_limited(&from, &to, MAX_ARCHIVE_ENTRIES, max_unpacked_bytes))
+            .await
+            .context("unpacking the commit's files")??;
+        std::fs::remove_file(&zip).context("freeing space for the build's source")?;
         top_folder(&out)
     }
 
@@ -1528,6 +1542,59 @@ mod tests {
         assert_eq!(push_refused(&dashboard, Some("owner")), None);
     }
 
+    #[test]
+    fn github_archive_presets() {
+        assert_eq!(archive_limits(None).unwrap(), (256 << 20, 1 << 30));
+        assert_eq!(archive_limits(Some("256")).unwrap(), archive_limits(None).unwrap());
+        assert_eq!(archive_limits(Some("512")).unwrap(), (512 << 20, 2 << 30));
+        for invalid in ["", "0", "-1", "255", "257", "1024", "512 MiB"] {
+            assert!(archive_limits(Some(invalid)).unwrap_err().to_string().contains(ARCHIVE_MIB_ENV));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "streams 4.5 GiB over loopback and needs 512 MiB of temporary space"]
+    async fn github_archive_download_boundaries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let http = Http::new().unwrap();
+        let tmp = TempDir::new("archive-download").unwrap();
+        let path = tmp.path().join("repo.zip");
+        for setting in [None, Some("512")] {
+            let (limit, _) = archive_limits(setting).unwrap();
+            for chunked in [false, true] {
+                for size in [limit - 1, limit, limit + 1] {
+                    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+                    let url = format!("http://{}/repo.zip", listener.local_addr().unwrap());
+                    let server = tokio::spawn(async move {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let mut request = Vec::new();
+                        while !request.ends_with(b"\r\n\r\n") {
+                            request.push(stream.read_u8().await.unwrap());
+                        }
+                        let length = if chunked { "Transfer-Encoding: chunked".into() } else { format!("Content-Length: {size}") };
+                        stream.write_all(format!("HTTP/1.1 200 OK\r\n{length}\r\n\r\n").as_bytes()).await.unwrap();
+                        if chunked {
+                            stream.write_all(format!("{size:x}\r\n").as_bytes()).await.unwrap();
+                        }
+                        tokio::io::copy(&mut tokio::io::repeat(0).take(size), &mut stream).await.unwrap();
+                        if chunked {
+                            let _ = stream.write_all(b"\r\n0\r\n\r\n").await;
+                        }
+                    });
+                    let result = http.download(&url, &[], &path, limit).await;
+                    server.await.unwrap();
+                    if size <= limit {
+                        assert_eq!(result.unwrap(), size);
+                        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+                    } else {
+                        assert!(result.unwrap_err().to_string().contains("more than"));
+                        assert!(std::fs::metadata(&path).unwrap().len() <= limit);
+                    }
+                }
+            }
+        }
+    }
+
     /// A key made for this test alone, with openssl; `None` on a machine without it.
     fn test_key() -> Option<String> {
         let out = std::process::Command::new("openssl").args(["genrsa", "-traditional", "2048"]).stderr(std::process::Stdio::null()).output().ok()?;
@@ -1614,6 +1681,7 @@ mod tests {
         let sha = "0123456789abcdef0123456789abcdef01234567";
 
         let top = api.fetch("tok", 7, sha, tmp.path()).await.unwrap();
+        assert!(!tmp.path().join("repo.zip").exists());
         assert!(top.ends_with("repo/ada-engine-0123456"), "{}", top.display());
         assert!(top.join("api/main.py").is_file() && top.join("apps/web/server.mjs").is_file());
         // What a build of the project in apps/web gets: its own files, as a remote build's source.
