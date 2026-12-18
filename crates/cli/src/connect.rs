@@ -563,8 +563,14 @@ fn environment(project: &str, target: Target) -> String {
     }
 }
 
-/// A [`HttpStatus`] from GitHub as a [`Refused`], with GitHub's own message.
+/// Explain an oversized GitHub archive or turn a [`HttpStatus`] into a [`Refused`].
 fn explain(e: anyhow::Error) -> anyhow::Error {
+    if e.is::<crate::fetch::DownloadTooLarge>() {
+        return anyhow::anyhow!(
+            "the GitHub ZIP exceeds forkrail's limit. The download covers the whole repository before the project root or .vercelignore applies. \
+             For a self-contained app, try `forkrail deploy DIR --project NAME` from a clean checkout."
+        );
+    }
     let Some(HttpStatus(status, text)) = e.downcast_ref::<HttpStatus>() else { return e };
     // The text is the start of GitHub's JSON, which may be cut short.
     let message = serde_json::from_str::<Value>(text)
@@ -1575,6 +1581,16 @@ mod tests {
                             answer.extend_from_slice(&zip);
                             answer
                         }
+                        ("/chunked", false) => {
+                            let mut answer = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n".to_vec();
+                            for part in zip.chunks(8192) {
+                                answer.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+                                answer.extend_from_slice(part);
+                                answer.extend_from_slice(b"\r\n");
+                            }
+                            answer.extend_from_slice(b"0\r\n\r\n");
+                            answer
+                        }
                         _ => {
                             let body = r#"{"message":"Bad token"}"#;
                             format!("HTTP/1.1 401 Unauthorized\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).into_bytes()
@@ -1586,6 +1602,30 @@ mod tests {
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn the_github_archive_limit_is_inclusive_even_without_a_content_length() {
+        let size = 1 << 20;
+        let port = serve_archive(vec![0; size + 1]).await;
+        let http = Http::new().unwrap();
+        let tmp = TempDir::new("archive-size").unwrap();
+        let path = tmp.path().join("download");
+        for endpoint in ["codeload", "chunked"] {
+            let url = format!("http://127.0.0.1:{port}/{endpoint}");
+            let limit = size as u64;
+            assert_eq!(http.download(&url, &[], &path, limit + 1).await.unwrap(), limit + 1);
+            let error = http.download(&url, &[], &path, limit).await.unwrap_err();
+            // Non-GitHub downloads keep the original error.
+            assert_eq!(error.to_string(), "more than 1 MB");
+            let message = explain(error).to_string();
+            for hint in ["GitHub ZIP", "whole repository", "project root", ".vercelignore", "forkrail deploy"] {
+                assert!(message.contains(hint), "{message}");
+            }
+        }
+        // Matching the words alone mustn't turn a different failure into archive advice.
+        let other = explain(anyhow::anyhow!("more than 1 MB"));
+        assert_eq!(other.to_string(), "more than 1 MB");
     }
 
     #[tokio::test]

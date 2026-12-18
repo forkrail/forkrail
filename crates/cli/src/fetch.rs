@@ -40,6 +40,18 @@ impl std::fmt::Display for Status {
 
 impl std::error::Error for Status {}
 
+/// The response exceeded the caller's byte limit while streaming.
+#[derive(Debug)]
+pub(crate) struct DownloadTooLarge(u64);
+
+impl std::fmt::Display for DownloadTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "more than {} MB", self.0 >> 20)
+    }
+}
+
+impl std::error::Error for DownloadTooLarge {}
+
 impl Http {
     pub fn new() -> Result<Self> {
         let mut roots = rustls::RootCertStore::empty();
@@ -139,7 +151,7 @@ impl Http {
                 if let Ok(data) = frame.context("reading the body")?.into_data() {
                     size += data.len() as u64;
                     if size > max {
-                        bail!("more than {} MB", max >> 20);
+                        return Err(DownloadTooLarge(max).into());
                     }
                     file.write_all(&data).await?;
                     progress(size, whole);
