@@ -801,6 +801,25 @@ A site with no server deploys as static files alone: no function, nothing to sta
 - **A framework's build**: Vite, Create React App, Vue CLI, Angular, Docusaurus, VitePress, Eleventy, Gatsby, Astro (static output) and SvelteKit (with `@sveltejs/adapter-static`). The CLI finds the framework in `package.json` (or `vercel.json`'s `framework`), installs, runs the `build` script (or the framework's own build), and deploys Vercel's output folder for it: `dist`, `build`, `_site`, `public`, `docs/.vitepress/dist`, or Angular's `dist/<project>/browser`. `outputDirectory` names another.
 - **Anything else** ("Other" on Vercel): with a `build` script it's built first; then `public/` is served if there is one, else the folder itself, without hidden files (but `.well-known`), `node_modules`, `vercel.json`, what `.gitignore` and `.vercelignore` name, and what Vercel leaves out at the top of the folder: `README.md`, `package.json`, lockfiles, `middleware.js`/`.ts` and `api/`.
 
+**Node 27 for a static build.** The remote builder still defaults to Node 24. To use a separately installed Node 27 and its bundled npm 12, put the exact version, including the full prerelease suffix, in the site's `package.json`. For example, replace these sample versions with those on your builder.
+
+```json
+{
+  "forkrail": { "buildNode": "27.0.0-alpha.1" },
+  "packageManager": "npm@12.1.0"
+}
+```
+
+`packageManager` is optional. Without an npm pin the build accepts a stable npm 12. The usual lockfile rules still select the install command. Before installing, forkrail checks and logs both versions. If either is missing or differs, the build stops. Neither `engines` nor `.nvmrc` opts a project into a preview. The setting applies only to presets detected as static before the build, without functions or middleware. It leaves Lambda runtime selection alone. Prebuilt output needs no build toolchain.
+
+For a local build put the pair on `PATH`, or set `FORKRAIL_NODE_27` on the machine running forkrail to the absolute folder containing both `node` and `npm`. For a remote build the operator can add one such pair to the builder image. Set these three variables together when running `deploy/aws/builder.sh`.
+
+- `FORKRAIL_NODE_27_ARCHIVE` points to a local Node 27 Linux arm64 `.tar.xz` distribution.
+- `FORKRAIL_NODE_27_SHA256` is its lowercase SHA-256 from the verified release checksums.
+- `FORKRAIL_NODE_27_LIBATOMIC` points to a trusted copy of `libatomic.so.1` from the Amazon Linux 2023 arm64 `libatomic` package.
+
+The image keeps the extra pair in `/opt/node27/bin`, off the default `PATH`. The project never supplies a download location.
+
 `/docs` and `/docs/` both serve `docs/index.html`. A path nothing serves gets the site's `404.html` with status 404, or forkrail's `NOT_FOUND` page. Files are revalidated on every visit (`max-age=0`, then a 304), as on Vercel, unless your `headers` say otherwise.
 
 Every file goes with the headers Vercel's CDN gives its files: `access-control-allow-origin: *`; `x-vercel-cache` (`HIT` when the router had it in memory, `MISS` when it read it from S3), with `last-modified` the time it came into the router's memory and `age` the seconds since, as Vercel's are its cache's; `content-disposition: inline` with the name of the path that found it (`/docs` is "docs", a rewrite to `/rewritten.html` "rewritten.html"). A file sent as it is (not compressed) says `accept-ranges: bytes` and answers one byte range (`Range: bytes=0-99`, `bytes=100-`, `bytes=-100`) with 206, or `416 RANGE_NOT_SATISFIABLE` when the range lies outside the file; several ranges at once get the whole file, as on Vercel. `If-Range`, `If-None-Match` and `If-Modified-Since` are answered too; a 304 carries `cache-control`, `etag` and `x-vercel-cache` alone. A 404 page takes no ranges and no 304s.

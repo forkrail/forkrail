@@ -13,6 +13,8 @@
       in /var/lang (python3.12, lib/python3.12, libpython3.12), beside the base image's 3.13.
   layers.py node MAJOR OUT.tar
       Another Node (22) from a flattened Lambda Node image on stdin, moved to /opt/node<MAJOR>.
+  layers.py node27 OUT.tar NODE.tar.xz SHA256 LIBATOMIC
+      Optional static build toolchain from a local Linux arm64 distribution and AL2023 libatomic.so.1.
   layers.py go OUT.tar GO.tar.gz
       Go's official release in /opt/go.
   layers.py rust OUT.tar RUSTC.tar.xz CARGO.tar.xz RUST_STD.tar.xz ZIG.tar.xz CARGO_ZIGBUILD.tar.xz
@@ -23,6 +25,7 @@ Every entry is owned by root, with one fixed time, so the same input makes the s
 same digest, which ECR then has already.
 """
 
+import hashlib
 import io
 import sys
 import tarfile
@@ -147,6 +150,44 @@ def node_major(major, out):
     print(f"node {major}: {len(taken)} entries", file=sys.stderr)
 
 
+def node27(out, archive, sha256, libatomic):
+    """A separate Node and its bundled npm. The base Lambda Python image lacks libatomic."""
+    home = "opt/node27"
+    links = {f"bin/{tool}": f"../lib/node_modules/npm/bin/{tool}-cli.js" for tool in ("npm", "npx")}
+    required = {"bin/node", *links, *(target[3:] for target in links.values())}
+    with open(archive, "rb") as f:
+        digest = hashlib.sha256()
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+        if digest.hexdigest() != sha256:
+            sys.exit("the Node 27 archive doesn't match FORKRAIL_NODE_27_SHA256")
+        f.seek(0)
+        with tarfile.open(fileobj=f, mode="r|xz") as src, tarfile.open(out, "w", format=tarfile.PAX_FORMAT) as dst:
+            with open(libatomic, "rb") as lib:
+                data = lib.read()
+            if data[:4] != b"\x7fELF" or data[18:20] != (183).to_bytes(2, "little"):
+                sys.exit("libatomic.so.1 isn't for Linux arm64")
+            dst.addfile(entry("usr/lib64/libatomic.so.1", 0o755, size=len(data)), io.BytesIO(data))
+            root = None
+            for member in src:
+                prefix, _, path = member.name.removeprefix("./").partition("/")
+                root = root or prefix
+                if prefix != root or not prefix.startswith("node-v27.") or not prefix.endswith("-linux-arm64") or ".." in path.split("/"):
+                    sys.exit("expected a Linux arm64 Node 27 distribution")
+                if not wanted("var/lang/" + path):
+                    continue
+                if path in links:
+                    if not member.issym() or member.linkname != links[path]:
+                        sys.exit(f"unexpected link for {path}")
+                elif not (member.isfile() or (member.isdir() and path not in required)):
+                    sys.exit(f"unexpected Node archive entry: {path}")
+                member.name = f"{home}/{path}"
+                dst.addfile(normalized(member), src.extractfile(member) if member.isfile() else None)
+                required.discard(path)
+            if required:
+                sys.exit(f"the Node archive has no {', '.join(sorted(required))}")
+
+
 def unpack(dst, archive, place, taken):
     """Every entry of `archive` whose `place(name)` is a path, there."""
     with tarfile.open(archive, "r:*") as src:
@@ -221,6 +262,8 @@ if __name__ == "__main__":
             python(version, out)
         case ["node", major, out]:
             node_major(major, out)
+        case ["node27", out, archive, sha256, libatomic]:
+            node27(out, archive, sha256, libatomic)
         case ["go", out, archive]:
             go(out, archive)
         case ["rust", out, rustc, cargo, rust_std, zig, zigbuild]:

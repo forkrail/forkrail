@@ -9,6 +9,7 @@ pub mod aws_signin;
 pub mod backends;
 pub mod api;
 pub mod build;
+mod build_node;
 pub mod build_output;
 pub mod builder;
 pub mod buildlog;

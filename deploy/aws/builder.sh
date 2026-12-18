@@ -22,7 +22,8 @@
 # without compiling (release.sh compiles everything at once first). The layers taken from AWS's
 # images and the toolchains are kept in target/builder-layers by what they're made from (image
 # digest, archive SHA-256, layers.py), so an image whose bases haven't changed only rebuilds
-# forkrail's own layer.
+# forkrail's own layer. To offer Node 27 for static builds, also set FORKRAIL_NODE_27_ARCHIVE,
+# FORKRAIL_NODE_27_SHA256 and FORKRAIL_NODE_27_LIBATOMIC (docs/deploying.md, "Static sites").
 set -euo pipefail
 
 export AWS_PROFILE="${AWS_PROFILE:-forkrail}"
@@ -93,6 +94,12 @@ fetch() {
 
 # Build the image and push it; prints its URI by digest.
 image() {
+  local node27="${FORKRAIL_NODE_27_ARCHIVE:-}" sha="${FORKRAIL_NODE_27_SHA256:-}" atomic="${FORKRAIL_NODE_27_LIBATOMIC:-}"
+  if [ -n "$node27$sha$atomic" ]; then
+    [ -f "$node27" ] && [ -f "$atomic" ] && [[ "$sha" =~ ^[a-f0-9]{64}$ ]] ||
+      die "Node 27 needs FORKRAIL_NODE_27_ARCHIVE, FORKRAIL_NODE_27_SHA256 and FORKRAIL_NODE_27_LIBATOMIC"
+    [ "$(shasum -a 256 < "$node27" | cut -d' ' -f1)" = "$sha" ] || die "the Node 27 archive doesn't match FORKRAIL_NODE_27_SHA256"
+  fi
   command -v crane >/dev/null || die "needs crane: brew install crane"
   "$PYTHON3" -c 'import sys; sys.exit(sys.version_info < (3, 10))' || die "layers.py needs Python 3.10 or newer: set PYTHON3"
   [ "${FORKRAIL_PREBUILT:-0}" = 1 ] ||
@@ -130,6 +137,12 @@ image() {
       "${NODE_IMAGE%:*}@$digest_other" "$PYTHON3" "$LAYERS_PY" "$version"
     labels+=(--label "dev.forkrail.node$version=${NODE_IMAGE%:*}@$digest_other")
   done
+  if [ -n "$node27" ]; then
+    local lib_sha
+    lib_sha="$(shasum -a 256 < "$atomic" | cut -d' ' -f1)"
+    layer node27 "$sha $lib_sha" bash -c '"$1" -I "$2" node27 "$LAYER_OUT" "$3" "$4" "$5"' - "$PYTHON3" "$LAYERS_PY" "$node27" "$sha" "$atomic"
+    labels+=(--env FORKRAIL_NODE_27=/opt/node27/bin --label "dev.forkrail.node27-sha256=$sha" --label "dev.forkrail.libatomic-sha256=$lib_sha")
+  fi
   local go rustc cargo rust_std zig zigbuild
   go="$(fetch go.tar.gz "$GO_URL" "$GO_SHA")"
   layer go "$GO_SHA" bash -c '"$1" -I "$2" go "$LAYER_OUT" "$3"' - "$PYTHON3" "$LAYERS_PY" "$go"

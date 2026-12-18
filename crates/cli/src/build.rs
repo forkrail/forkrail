@@ -405,6 +405,10 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
     // The Node major the project asks for, when this machine has more than one (the builder's
     // image says where each is with FORKRAIL_NODE_<major>): its own `node` and `npm` build it.
     let mut env = env;
+    let build_node = if opts.prebuilt { None } else { crate::build_node::pin(dir, &spec)? };
+    if let Some(pin) = &build_node {
+        pin.select(std::env::var_os("FORKRAIL_NODE_27").as_deref(), &mut env, log)?;
+    }
     if spec.language == Language::Node
         && let Some(version) = &spec.version
         && let Some(bin) = std::env::var_os(format!("FORKRAIL_NODE_{}", version.version)).filter(|b| Path::new(b).is_dir())
@@ -591,6 +595,10 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
     // The project's own Routing Middleware (middleware.rs), bundled now that the site's build has
     // installed what it imports.
     let middleware = crate::middleware::find(dir, spec.config.as_ref(), spec.framework.as_ref().map(|f| f.name))?;
+    // A static preset can still have middleware or write a Build Output with functions.
+    if build_node.is_some() && (middleware.is_some() || imported.as_ref().is_some_and(|i| !i.functions.is_empty())) {
+        bail!("package.json's forkrail.buildNode is for static sites only: this build includes functions or middleware");
+    }
     let mut middleware_route = None;
     if let Some(found) = &middleware {
         let node_functions = matches!(spec.file_functions(), Some(crate::backends::FileFunctions::Node(_)));
@@ -1166,6 +1174,51 @@ mod tests {
         elf.extend(183u16.to_le_bytes());
         std::fs::write(&bootstrap, elf).unwrap();
         Options { package: package::Options { bootstrap, python: "python3.13".into(), no_cache: false }, prebuilt: false, install: framework::Install::IfMissing }
+    }
+
+    #[test]
+    fn build_node_is_checked_before_install_and_skipped_for_prebuilt_files() {
+        let tmp = package::TempDir::new("static-node").unwrap();
+        let dir = tmp.path().join("site");
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("dist/index.html"), "ok").unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"forkrail":{"buildNode":"27.x"}}"#).unwrap();
+        std::fs::write(dir.join("vercel.json"), r#"{"installCommand":"touch installed","buildCommand":"exit 1","outputDirectory":"dist"}"#).unwrap();
+        let opts = options(tmp.path());
+        let log = crate::buildlog::Terminal;
+        let error = build(&dir, &request(), &opts, &tmp.path().join("failed"), &log).unwrap_err();
+        assert!(error.to_string().contains("exact Node 27"), "{error:#}");
+        assert!(!dir.join("installed").exists());
+        let ready = Options { prebuilt: true, ..opts };
+        build(&dir, &request(), &ready, &tmp.path().join("ready"), &log).unwrap();
+        assert!(!dir.join("installed").exists());
+    }
+
+    /// Run offline with `cargo test -p forkrail-cli --lib build_node_real -- --ignored`.
+    #[test]
+    #[ignore = "needs Node 27 and npm 12 on PATH"]
+    fn build_node_real_static_install_and_build() {
+        let tmp = package::TempDir::new("node27").unwrap();
+        let dir = tmp.path().join("site");
+        std::fs::create_dir(&dir).unwrap();
+        let version = |name: &str| {
+            let output = std::process::Command::new(name).arg("--version").output().unwrap();
+            String::from_utf8(output.stdout).unwrap().trim().trim_start_matches('v').to_owned()
+        };
+        let (node, npm) = (version("node"), version("npm"));
+        let package = serde_json::json!({
+            "name": "site", "version": "1.0.0", "private": true,
+            "forkrail": {"buildNode": node}, "packageManager": format!("npm@{npm}"),
+            "engines": {"node": node, "npm": "12.x"},
+            "scripts": {"build": "mkdir dist && node --version > dist/index.html && npm --version >> dist/index.html"}
+        });
+        std::fs::write(dir.join("package.json"), package.to_string()).unwrap();
+        std::fs::write(dir.join(".npmrc"), "engine-strict=true\noffline=true\naudit=false\n").unwrap();
+        std::fs::write(dir.join("vercel.json"), r#"{"outputDirectory":"dist"}"#).unwrap();
+        let built = build(&dir, &request(), &options(tmp.path()), &tmp.path().join("out"), &crate::buildlog::Terminal).unwrap();
+        assert!(built.runtime.is_none());
+        assert!(dir.join("package-lock.json").is_file());
+        assert_eq!(std::fs::read_to_string(dir.join("dist/index.html")).unwrap(), format!("v{node}\n{npm}\n"));
     }
 
     #[test]

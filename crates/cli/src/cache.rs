@@ -115,6 +115,8 @@ pub struct Plan {
     /// Where the folders are restored to and saved from: the project (Node), the folder of
     /// installed requirements (Python).
     pub base: PathBuf,
+    // Native modules built on another Node (even a different prerelease) may be incompatible.
+    build_node: Option<semver::Version>,
     /// A framework's build output (its top folder), which isn't searched for `node_modules`; a
     /// Nitro framework's two, since its preset decides which it writes (`.vercel`, `.output`).
     output: Vec<String>,
@@ -152,7 +154,7 @@ fn plan_for(dir: &Path, spec: &Spec) -> Result<Option<Plan>> {
             }
         }
         let key = forkrail_common::hex(&h.finalize())[..16].to_owned();
-        return Ok(Some(Plan { kind, key, base: package::native_cache()?, output: Vec::new(), extra: Vec::new(), next: None }));
+        return Ok(Some(Plan { kind, key, base: package::native_cache()?, build_node: None, output: Vec::new(), extra: Vec::new(), next: None }));
     }
     if let Some(framework) = &spec.framework {
         // A site with nothing to build installs nothing, so there's nothing to keep, unless its
@@ -161,22 +163,23 @@ fn plan_for(dir: &Path, spec: &Spec) -> Result<Option<Plan>> {
             return Ok(None);
         }
         let key = node_key(dir, &framework.install)?;
+        let build_node = crate::build_node::pin(dir, spec)?.map(|pin| pin.node);
         let mut output: Vec<String> = framework.output.split('/').next().filter(|o| !o.is_empty() && *o != ".").map(str::to_owned).into_iter().collect();
         if framework.nitro() && !output.iter().any(|o| o == ".output") {
             output.push(".output".to_owned());
         }
         let extra = framework.cache.iter().map(|d| (*d).to_owned()).collect();
         let next = framework.next().then(|| framework.output.clone());
-        return Ok(Some(Plan { kind: Kind::Node, key, base: dir.to_path_buf(), output, extra, next }));
+        return Ok(Some(Plan { kind: Kind::Node, key, base: dir.to_path_buf(), build_node, output, extra, next }));
     }
     if spec.language == Language::Python {
         let (base, key) = package::python_deps_cache(dir, spec)?;
-        return Ok(Some(Plan { kind: Kind::Python, key, base, output: Vec::new(), extra: Vec::new(), next: None }));
+        return Ok(Some(Plan { kind: Kind::Python, key, base, build_node: None, output: Vec::new(), extra: Vec::new(), next: None }));
     }
     // A Node backend preset installs its dependencies too (nodeapp.rs).
     if spec.language == Language::Node && spec.backend.is_some() && dir.join("package.json").is_file() {
         let key = node_key(dir, &crate::framework::flat_install_command(dir))?;
-        return Ok(Some(Plan { kind: Kind::Node, key, base: dir.to_path_buf(), output: Vec::new(), extra: Vec::new(), next: None }));
+        return Ok(Some(Plan { kind: Kind::Node, key, base: dir.to_path_buf(), build_node: None, output: Vec::new(), extra: Vec::new(), next: None }));
     }
     Ok(None)
 }
@@ -215,7 +218,7 @@ impl Plan {
     pub fn split_next(&mut self) -> Option<Plan> {
         let named = self.next.clone()?;
         self.extra.retain(|e| e != crate::next::CACHE_DIR);
-        Some(Plan { kind: Kind::Next, key: self.key.clone(), base: self.base.clone(), output: Vec::new(), extra: Vec::new(), next: Some(named) })
+        Some(Plan { kind: Kind::Next, key: self.key.clone(), base: self.base.clone(), build_node: None, output: Vec::new(), extra: Vec::new(), next: Some(named) })
     }
 
     /// The folders to keep, as they are after a build, relative to `base`.
@@ -263,6 +266,13 @@ impl Plan {
         }
     }
 
+    fn platform(&self, builder: &str) -> String {
+        match &self.build_node {
+            Some(node) => format!("{builder}, build Node {node}"),
+            None => builder.to_owned(),
+        }
+    }
+
     /// Whether this build can use an archive that says `manifest`, or why not.
     pub fn accepts(&self, manifest: &Manifest, platform: &str) -> Result<(), String> {
         if manifest.format != FORMAT {
@@ -273,7 +283,7 @@ impl Plan {
         }
         // Next checks its own cache against its version and config, and nothing in it is native
         // code: another builder's is still a start, and keeps the Server Actions key.
-        if manifest.platform != platform && self.kind != Kind::Next {
+        if manifest.platform != self.platform(platform) && self.kind != Kind::Next {
             return Err(format!("it's from another builder ({})", manifest.platform));
         }
         let age = Duration::from_millis(now_ms().saturating_sub(manifest.saved_ms));
@@ -301,7 +311,7 @@ impl Plan {
     }
 
     pub fn manifest(&self, platform: &str, dirs: Vec<String>) -> Manifest {
-        Manifest { format: FORMAT, kind: self.kind, key: self.key.clone(), platform: platform.to_owned(), saved_ms: now_ms(), dirs }
+        Manifest { format: FORMAT, kind: self.kind, key: self.key.clone(), platform: self.platform(platform), saved_ms: now_ms(), dirs }
     }
 }
 
