@@ -1172,6 +1172,16 @@ forkrail git deploy shop                             # deploy the production bra
 forkrail git disconnect shop
 ```
 
+**Shared workspace files.** By default, `--root apps/shop` sends only that folder to the builder. If the app uses a lockfile or packages elsewhere in the same repository, opt in when connecting the project (also works with `--create`).
+
+```bash
+forkrail git connect shop acme/mono --root apps/shop --workspace
+```
+
+- The builder receives the whole filtered repository. The regular upload rules now start at the repository's top. Root and nested `.gitignore`, `.ignore` and `.vercelignore` files apply. Dependency folders, caches, `.env.local` and `.env.*.local` stay out. Review what the build can read, including any committed `.env` or `.npmrc` files outside the app. The GitHub archive size limit still applies before filtering.
+- The app's `vercel.json`, install and build commands, output directory and dashboard source view stay relative to `apps/shop`. The nearest lockfile wins, from the app up to the repository's top. To run an install at the top, set `"installCommand": "cd ../.. && npm ci"` in the app's `vercel.json`. The build command starts back in the app. The app-only build cache is skipped for workspace builds.
+- A rebuild uses the original upload and app folder. Reconnect without `--workspace` for folder-only builds going forward. The control actions `git_connect` and `project_create` accept `"workspace": true` alongside `"root"`. Connecting without that option, including through a dashboard that omits it, uses the folder-only default. Update the CLI, control function and builders before enabling this option. Older versions cannot read workspace deployments or build requests.
+
 **A new project from a repository.** A project needn't exist first. On the dashboard's **New project** page, **Import** one of the listed repositories, then give the project its name (it can't be changed later), its production branch, its root directory, and any env vars its build and its app need (they're set for production and previews alike; paste a `.env` file into a key to fill them in). **Deploy** makes the project, connected from the start, and builds its production branch at once: you land on that build's log. If the build can't be started the project is there all the same, and its next push deploys; if its env vars couldn't be saved, nothing is deployed until you add them.
 
 **What a push does.** GitHub tells the dashboard (a signed webhook; anything unsigned is refused), which hands the push to forkrail's control function. That function fetches the pushed commit's files from GitHub, and they're built in your account's builder exactly like `forkrail deploy`: the build log is live in the dashboard, the project's env vars for the target apply, and the build cache is used. On GitHub the commit shows a status, `forkrail/<project>`: pending while it builds, then a link to the deployment, or to its build log if it failed. GitHub is also told of the deployment itself, under an environment named `Production – <project>` or `Preview – <project>`: that is what puts **View deployment** on the commit's pull request once it's ready.

@@ -1063,6 +1063,11 @@ enum PackageManager {
     Bun,
 }
 
+tokio::task_local! {
+    /// The builder's unpacked source. Local builds use the repository's .git boundary.
+    pub(crate) static SOURCE_ROOT: PathBuf;
+}
+
 impl PackageManager {
     /// By the project's lockfile, or its workspace's: a package of a monorepo has none of its
     /// own, so the folders above it are looked at too, up to the repository's top (the folder
@@ -1097,14 +1102,11 @@ impl PackageManager {
         if let Some(found) = here(dir) {
             return found;
         }
-        let top = dir.ancestors().find(|a| a.join(".git").exists());
+        let top = SOURCE_ROOT.try_with(Clone::clone).ok().or_else(|| dir.ancestors().find(|a| a.join(".git").exists()).map(Path::to_owned));
         if let Some(top) = top {
-            for folder in dir.ancestors().skip(1) {
+            for folder in dir.ancestors().skip(1).take_while(|p| p.starts_with(&top)) {
                 if let Some(found) = here(folder) {
                     return found;
-                }
-                if folder == top {
-                    break;
                 }
             }
         }
@@ -1421,6 +1423,25 @@ mod tests {
         assert_eq!(package_manager_name(&named), "pnpm");
         std::fs::write(named.join("package-lock.json"), "{}").unwrap();
         assert_eq!(package_manager_name(&named), "npm", "a lockfile says more than the field");
+    }
+
+    #[test]
+    fn a_workspace_build_stops_at_the_extracted_source() {
+        let repo = project(&[(".git/HEAD", ""), ("yarn.lock", ""), ("src/apps/web/package.json", "{}")]);
+        let top = repo.join("src");
+        let app = top.join("apps/web");
+        SOURCE_ROOT.sync_scope(top.clone(), || {
+            assert_eq!(package_manager_name(&app), "npm", "ignore lockfiles outside the archive");
+            assert_eq!(package_manager_name(&top), "npm");
+            std::fs::write(top.join("pnpm-lock.yaml"), "").unwrap();
+            assert_eq!(package_manager_name(&app), "pnpm");
+            std::fs::write(top.join("apps/yarn.lock"), "").unwrap();
+            assert_eq!(package_manager_name(&app), "yarn");
+            std::fs::write(app.join("bun.lock"), "").unwrap();
+            assert_eq!(package_manager_name(&app), "bun");
+        });
+        assert_eq!(package_manager_name(&repo.join("src")), "pnpm");
+        assert_eq!(package_manager_name(&repo), "yarn");
     }
 
     #[test]

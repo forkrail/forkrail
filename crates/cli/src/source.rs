@@ -60,6 +60,45 @@ const MAX_COMPRESSED_READ: u64 = 8 << 20;
 /// The end of a zip: its end record, a comment of up to 64 KB, and Zip64's locator.
 const TAIL: u64 = 22 + 65_535 + 20;
 
+/// The source boundary on a saved upload and on the builder's request. Single projects keep
+/// their original format. Nest the entire value for workspaces so an older CLI or builder
+/// cannot silently ignore the app folder and publish the repository's top on a rebuild.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BuildSource<T> {
+    Workspace { root: String, workspace: T },
+    Project(T),
+}
+
+impl<T> BuildSource<T> {
+    pub fn root(&self) -> Option<&str> {
+        match self {
+            Self::Project(_) => None,
+            Self::Workspace { root, .. } => Some(root),
+        }
+    }
+
+    pub fn value(&self) -> &T {
+        match self {
+            Self::Project(value) | Self::Workspace { workspace: value, .. } => value,
+        }
+    }
+
+    pub fn value_mut(&mut self) -> &mut T {
+        match self {
+            Self::Project(value) | Self::Workspace { workspace: value, .. } => value,
+        }
+    }
+
+    /// Carry the upload's choice of folder over to the order.
+    pub fn with_request(self, request: crate::build::Request) -> BuildSource<crate::build::Request> {
+        match self {
+            Self::Project(_) => BuildSource::Project(request),
+            Self::Workspace { root, .. } => BuildSource::Workspace { root, workspace: request },
+        }
+    }
+}
+
 /// The source kept with a deployment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Archive {

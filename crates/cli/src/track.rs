@@ -17,7 +17,7 @@ use crate::buildlog::{BuildLog, Mask};
 use crate::deploy::{Ctx, hosts_for, new_project};
 use crate::publish::Destination;
 use crate::report::{self, Echo, Endpoint, Report};
-use crate::source::Archive;
+use crate::source::{Archive, BuildSource};
 use crate::state::{self, DeploymentRecord, Failure, GitCommit, HookRef, LogInfo, Project, Status, Summary, Via, now_rfc3339, now_rfc3339_ms};
 
 /// Overrides the install's dashboard address for builds' live logs (a local dashboard, a preview).
@@ -34,7 +34,7 @@ pub struct Begin {
     pub echo: Echo,
     /// For a remote build: the builder function, and the source it builds.
     pub builder: Option<String>,
-    pub upload: Option<Archive>,
+    pub upload: Option<BuildSource<Archive>>,
     /// For a push: GitHub's deployment for it, made before the build was sent.
     pub github_deployment: Option<u64>,
     /// For a deploy hook's deployment: which hook.

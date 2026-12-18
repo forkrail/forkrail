@@ -53,6 +53,7 @@ use crate::fetch::{Http, Status as HttpStatus};
 use crate::github::{self, App};
 use crate::package::TempDir;
 use crate::remote::{self, Launched, PublishOptions, Start, Started};
+use crate::source::BuildSource;
 use crate::secrets::Secrets;
 use crate::state::{self, DeploymentRecord, EnvTarget, GitCommit, GitLink, HookRef, Project, Settings, Status, Target, Via, now_ms, now_rfc3339, now_secs};
 use crate::lambda;
@@ -664,8 +665,13 @@ fn top_folder(out: &Path) -> Result<PathBuf> {
 }
 
 /// The project's folder in the unpacked repository.
-fn project_dir(top: &Path, root: Option<&str>) -> Result<PathBuf> {
+pub(crate) fn project_dir(top: &Path, root: Option<&str>) -> Result<PathBuf> {
     let Some(root) = root else { return Ok(top.to_owned()) };
+    // This may be read from a retained upload on a rebuild. Only accept the stored,
+    // normalized form, never an absolute path or a path with parent components.
+    if check_root(root)?.as_deref() != Some(root) {
+        bail!("invalid project folder {root:?}");
+    }
     let dir = top.join(root);
     if !dir.is_dir() {
         bail!("the repository has no folder {root} at this commit (the project's root directory)");
@@ -690,17 +696,22 @@ pub struct Connect {
     pub branch: Option<String>,
     /// The project's folder in the repository, if not its top.
     pub root: Option<String>,
+    /// Include the whole repository in builds of this folder.
+    pub workspace: bool,
     /// Who asked: their GitHub username.
     pub actor: Option<String>,
 }
 
 /// What connects a project to `repo` (`owner/name`), once GitHub has said the app reaches it and
 /// that it has the branch: `branch`, or the repository's default.
-async fn link_to(api: &Api, repo: &str, branch: Option<&str>, root: Option<&str>, actor: Option<String>) -> Result<GitLink> {
+async fn link_to(api: &Api, repo: &str, branch: Option<&str>, root: Option<&str>, workspace: bool, actor: Option<String>) -> Result<GitLink> {
     let root = match root {
         Some(root) => check_root(root)?,
         None => None,
     };
+    if workspace && root.is_none() {
+        bail!("a workspace build needs a root directory inside the repository, like apps/web");
+    }
     let repo = api.find(repo.trim()).await?;
     let branch = match branch.map(str::trim).filter(|b| !b.is_empty()) {
         Some(branch) => {
@@ -720,6 +731,7 @@ async fn link_to(api: &Api, repo: &str, branch: Option<&str>, root: Option<&str>
         installation_id: repo.installation_id,
         production_branch: branch,
         root,
+        workspace,
         private: repo.private,
         connected_at: now_rfc3339(),
         connected_by: actor,
@@ -730,7 +742,7 @@ async fn link_to(api: &Api, repo: &str, branch: Option<&str>, root: Option<&str>
 pub async fn connect(ctx: &Ctx, api: &Api, c: Connect) -> Result<GitLink> {
     check_project(&c.project)?;
     project_record(ctx, &c.project).await?;
-    let link = link_to(api, &c.repo, c.branch.as_deref(), c.root.as_deref(), c.actor).await?;
+    let link = link_to(api, &c.repo, c.branch.as_deref(), c.root.as_deref(), c.workspace, c.actor).await?;
     ctx.store
         .update::<Project, _>(&state::project_key(&c.project), |current| {
             let mut p = current.with_context(|| format!("no project {}", c.project))?;
@@ -770,6 +782,8 @@ pub struct Create {
     pub branch: Option<String>,
     /// The project's folder in the repository, if not its top.
     pub root: Option<String>,
+    /// Include the whole repository in builds of this folder.
+    pub workspace: bool,
     /// Env vars to start with, for production and previews alike.
     pub env: BTreeMap<String, String>,
     /// Who asked: their GitHub username.
@@ -820,7 +834,7 @@ pub async fn create(ctx: &Ctx, api: &Api, c: Create) -> Result<Created> {
     for region in ctx.store.settings().await?.regions.iter().filter(|r| **r != ctx.install.home_region) {
         ctx.lambda_in(region).check(&function, &c.project).await?;
     }
-    let link = link_to(api, &c.repo, c.branch.as_deref(), c.root.as_deref(), c.actor.clone()).await?;
+    let link = link_to(api, &c.repo, c.branch.as_deref(), c.root.as_deref(), c.workspace, c.actor.clone()).await?;
     let mut project = new_project(&c.project);
     project.git = Some(link.clone());
     project.framework = c.framework.clone();
@@ -1046,7 +1060,14 @@ async fn build(ctx: &Ctx, api: &Api, token: &str, link: &GitLink, push: &Push, c
             return Ok(None);
         }
         let github = vercel::github_keys(&dir);
-        let upload = remote::upload(ctx, &dir, &push.project).await?;
+        // A workspace changes only what we send. Git settings, commands and published
+        // files still belong to the app. A rebuild uses this upload even after a reconnect.
+        let upload = if link.workspace {
+            let root = link.root.clone().context("a workspace build needs a project folder")?;
+            BuildSource::Workspace { root, workspace: remote::upload(ctx, &top, &push.project).await? }
+        } else {
+            BuildSource::Project(remote::upload(ctx, &dir, &push.project).await?)
+        };
         anyhow::Ok(Some((github, upload)))
     }
     .await;
@@ -1678,6 +1699,21 @@ mod tests {
         assert_eq!(check_root("./web").unwrap().as_deref(), Some("web"));
         for root in ["..", "apps/../..", "apps//web", "apps\\web", "a/./b"] {
             assert!(check_root(root).is_err(), "{root}");
+        }
+    }
+
+    #[test]
+    fn workspace_is_opt_in_and_stored_roots_are_checked_again() {
+        let legacy = json!({"repo_id": 7, "repo": "ada/engine", "installation_id": 1, "production_branch": "main", "connected_at": "now", "root": "apps/web"});
+        let mut link: GitLink = serde_json::from_value(legacy).unwrap();
+        assert!(!link.workspace);
+        assert!(serde_json::to_value(&link).unwrap().get("workspace").is_none());
+        link.workspace = true;
+        assert!(serde_json::from_value::<GitLink>(serde_json::to_value(link).unwrap()).unwrap().workspace);
+        let tmp = TempDir::new("workspace-root").unwrap();
+        std::fs::create_dir_all(tmp.path().join("apps/web")).unwrap();
+        for bad in ["", ".", "..", "apps/..", "/apps/web", "./apps/web", "apps/web/", "apps//web", "apps/missing"] {
+            assert!(project_dir(tmp.path(), Some(bad)).is_err(), "{bad}");
         }
     }
 

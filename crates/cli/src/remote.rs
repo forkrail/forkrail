@@ -43,7 +43,7 @@ use crate::package::TempDir;
 use crate::progress::{self, Progress};
 use crate::publish::{self, Destination, Files};
 use crate::report::{self, Echo, Endpoint, Line, Report};
-use crate::source::{self, Archive};
+use crate::source::{self, Archive, BuildSource};
 use crate::state::{self, DeploymentRecord, Failure, GitCommit, LargeBuilds, Project, Status, Target, Via, now_ms, now_rfc3339, now_rfc3339_ms};
 use crate::track::{self, Begin, LogEnd};
 use crate::vercel;
@@ -105,7 +105,7 @@ pub struct CacheUrls {
 /// A build's order: what to build, the project's env vars included, and how to publish it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Order {
-    pub request: crate::build::Request,
+    pub request: BuildSource<crate::build::Request>,
     pub publish: PublishOptions,
     /// Build without the project's build cache, and write a new one: Vercel's `--force`.
     #[serde(default)]
@@ -322,7 +322,7 @@ pub async fn deploy(ctx: &Ctx, args: RemoteDeploy) -> Result<()> {
         Start {
             project,
             target,
-            upload: zipped.archive,
+            upload: BuildSource::Project(zipped.archive),
             git: git::commit(&dir),
             deployer: git::deployer(&dir),
             publish: PublishOptions { memory: args.memory, concurrent: args.concurrent, skip_domain: args.skip_domain, same_source: args.same_source, redeploy_of: None },
@@ -384,7 +384,7 @@ pub struct Start {
     pub project: String,
     pub target: Target,
     /// The source, uploaded already (`upload`).
-    pub upload: Archive,
+    pub upload: BuildSource<Archive>,
     pub git: Option<GitCommit>,
     pub deployer: Option<String>,
     pub publish: PublishOptions,
@@ -415,7 +415,7 @@ pub async fn start(ctx: &Ctx, s: Start) -> Result<Started> {
     if s.publish.skip_domain && s.target != Target::Production {
         bail!("--skip-domain is for production deployments");
     }
-    let source_key = upload_key(&s.project, &s.upload.sha256);
+    let source_key = upload_key(&s.project, &s.upload.value().sha256);
     if !ctx.store.exists(&source_key).await? {
         bail!("no source at {source_key}: upload it first");
     }
@@ -447,7 +447,7 @@ pub struct Reserve {
     pub deployer: Option<String>,
     pub git: Option<GitCommit>,
     pub redeploy_of: Option<String>,
-    pub upload: Option<Archive>,
+    pub upload: Option<BuildSource<Archive>>,
     pub github_deployment: Option<u64>,
     pub deploy_hook: Option<state::HookRef>,
 }
@@ -496,7 +496,7 @@ pub async fn reserve(ctx: &Ctx, r: Reserve) -> Result<Reserved> {
 /// was canceled meanwhile, nothing is sent. A failure to send is recorded on the deployment.
 pub async fn launch(ctx: &Ctx, r: &Reserved, s: Start) -> Result<Launched> {
     let id = &r.id;
-    let source_key = upload_key(&s.project, &s.upload.sha256);
+    let source_key = upload_key(&s.project, &s.upload.value().sha256);
     let updated = ctx
         .store
         .update::<DeploymentRecord, _>(&state::deployment_key(id), |current| {
@@ -525,6 +525,7 @@ pub async fn launch(ctx: &Ctx, r: &Reserved, s: Start) -> Result<Launched> {
     request.pushed = s.via == Via::Git;
     request.previous_sha = s.previous_sha.clone();
     let function = rec.builder.clone().unwrap_or_else(|| BUILDER_FUNCTION.to_owned());
+    let request = s.upload.with_request(request);
     if let Err(e) = send(ctx, &r.dest, &function, id, &r.key, &source_key, Order { request, publish: s.publish, no_cache: s.no_cache }).await {
         abandon(ctx, r, &format!("the build couldn't be sent to the builder: {e:#}")).await;
         return Err(e.context(format!("starting deployment {id}'s build")));
@@ -894,7 +895,7 @@ pub(crate) const AGAIN: &str = "The build ran out of the builder's memory: build
 /// builds start on the large builder (`Project::large_builds`).
 async fn again_large(ctx: &Ctx, job: &Job, rec: &DeploymentRecord) -> Result<String> {
     let id = job.id.clone();
-    let source = rec.upload.as_ref().map(|u| upload_key(&job.project, &u.sha256)).context("its source isn't recorded")?;
+    let source = rec.upload.as_ref().map(|u| upload_key(&job.project, &u.value().sha256)).context("its source isn't recorded")?;
     let key = state::deployment_key(&id);
     let moved = |to: &'static str, from: &'static str| {
         let id = id.clone();
@@ -1002,7 +1003,7 @@ async fn ended_with(ctx: &Ctx, job: &Job, rec: &DeploymentRecord, outcome: &Outc
 /// Publish the builder's output, its lines going on in the deployment's log after the builder's.
 async fn publish_built(ctx: &Ctx, job: &Job, rec: &DeploymentRecord, outcome: &Outcome) -> Result<()> {
     let order: Order = ctx.store.get_value(&build_key(&job.project, &job.id, ORDER_FILE)).await?.context("the build's order is gone")?;
-    let env = order.request.env.clone();
+    let env = order.request.value().env.clone();
     // Publishing's lines go to the dashboard with the build's key, after the builder's.
     let settings = ctx.store.settings().await?;
     let endpoint = track::endpoint_url(settings.dashboard.as_deref(), &job.id).map(|url| Endpoint { url, key: job.key.clone() });

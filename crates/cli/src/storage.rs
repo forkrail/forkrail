@@ -70,7 +70,7 @@ pub fn files_of(rec: &DeploymentRecord) -> BTreeSet<String> {
         keys.insert(source::archive_key(&rec.project, &kept.sha256));
     }
     if let Some(upload) = &rec.upload {
-        keys.insert(upload_key(&rec.project, &upload.sha256));
+        keys.insert(upload_key(&rec.project, &upload.value().sha256));
     }
     keys
 }
@@ -551,7 +551,7 @@ mod tests {
             .map(|r| DeploymentRecord {
                 package_key: if package.is_empty() { String::new() } else { format!("packages/shop/{package}.zip") },
                 kept_source: source.map(archive),
-                upload: upload.map(archive),
+                upload: upload.map(archive).map(source::BuildSource::Project),
                 ..r
             })
             .unwrap()

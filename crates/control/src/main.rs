@@ -231,6 +231,8 @@ enum Request {
         branch: Option<String>,
         #[serde(default)]
         root: Option<String>,
+        #[serde(default)]
+        workspace: bool,
     },
     GitDisconnect { project: String },
     /// Make a project from a repository (`owner/name`): connected from the start, with `env` for
@@ -242,6 +244,8 @@ enum Request {
         branch: Option<String>,
         #[serde(default)]
         root: Option<String>,
+        #[serde(default)]
+        workspace: bool,
         #[serde(default)]
         env: BTreeMap<String, String>,
         /// Its framework preset, a Vercel slug; absent or null finds it from its files.
@@ -525,7 +529,7 @@ async fn run(ctx: &Ctx, request: Request, actor: Option<&str>, via: Via) -> Resu
             let start = Start {
                 project,
                 target: if production { Target::Production } else { Target::Preview },
-                upload,
+                upload: source::BuildSource::Project(upload),
                 git,
                 deployer: actor.map(str::to_owned),
                 publish: PublishOptions { memory, concurrent, skip_domain, same_source, redeploy_of: None },
@@ -579,21 +583,21 @@ async fn run(ctx: &Ctx, request: Request, actor: Option<&str>, via: Via) -> Resu
         Request::SourceList { id } => json!(source::list(ctx, &id).await?),
         Request::SourceFile { id, path } => json!(source::file(ctx, &id, &path).await?),
         Request::GitRepos { query, fresh } => json!(github(ctx).await?.repos(query.as_deref(), fresh).await?),
-        Request::GitConnect { project, repo, branch, root } => {
+        Request::GitConnect { project, repo, branch, root, workspace } => {
             let api = github(ctx).await?;
-            let link = connect::connect(ctx, &api, Connect { project: project.clone(), repo, branch, root, actor: actor.map(str::to_owned) }).await?;
+            let link = connect::connect(ctx, &api, Connect { project: project.clone(), repo, branch, root, workspace, actor: actor.map(str::to_owned) }).await?;
             json!({"project": project, "git": link})
         }
         Request::GitDisconnect { project } => {
             let was = connect::disconnect(ctx, &project).await?;
             json!({"project": project, "was": was.map(|link| link.repo)})
         }
-        Request::ProjectCreate { project, repo, branch, root, env, framework } => {
+        Request::ProjectCreate { project, repo, branch, root, workspace, env, framework } => {
             if let Some(slug) = &framework {
                 Change { framework: Some(Some(slug.clone())), ..Default::default() }.check()?;
             }
             let api = github(ctx).await?;
-            json!(connect::create(ctx, &api, Create { project, repo, branch, root, env, actor: actor.map(str::to_owned), framework }).await?)
+            json!(connect::create(ctx, &api, Create { project, repo, branch, root, workspace, env, actor: actor.map(str::to_owned), framework }).await?)
         }
         Request::ProjectDelete { project } => json!(project::delete(ctx, &project).await?),
         Request::ProjectRename { project, name } => json!(project::rename(ctx, &project, &name).await?),
@@ -893,9 +897,9 @@ fn about(request: &Request) -> Value {
         Request::SourceList { id } => json!({"id": id}),
         Request::SourceFile { id, path } => json!({"id": id, "path": path}),
         Request::GitRepos { query, fresh } => json!({"query": query, "fresh": fresh}),
-        Request::GitConnect { project, repo, branch, root } => json!({"project": project, "repo": repo, "branch": branch, "root": root}),
+        Request::GitConnect { project, repo, branch, root, workspace } => json!({"project": project, "repo": repo, "branch": branch, "root": root, "workspace": workspace}),
         Request::GitDisconnect { project } => json!({"project": project}),
-        Request::ProjectCreate { project, repo, branch, root, env, framework } => json!({"project": project, "repo": repo, "branch": branch, "root": root, "keys": env.keys().collect::<Vec<_>>(), "framework": framework}),
+        Request::ProjectCreate { project, repo, branch, root, workspace, env, framework } => json!({"project": project, "repo": repo, "branch": branch, "root": root, "workspace": workspace, "keys": env.keys().collect::<Vec<_>>(), "framework": framework}),
         Request::ProjectNew { project, template } => json!({"project": project, "template": template}),
         Request::ProjectDelete { project } => json!({"project": project}),
         Request::ProjectRename { project, name } => json!({"project": project, "name": name}),
@@ -1066,7 +1070,10 @@ mod tests {
             Request::GitPullRequest { number: 12, .. }
         ));
         assert!(matches!(parse(json!({"action": "git_repos"})), Request::GitRepos { query: None, fresh: false }));
-        assert!(matches!(parse(json!({"action": "git_connect", "project": "p", "repo": "ada/engine"})), Request::GitConnect { branch: None, root: None, .. }));
+        assert!(matches!(parse(json!({"action": "git_connect", "project": "p", "repo": "ada/engine"})), Request::GitConnect { branch: None, root: None, workspace: false, .. }));
+        let linked = parse(json!({"action": "git_connect", "project": "p", "repo": "ada/engine", "root": "apps/web", "workspace": true}));
+        assert!(matches!(linked, Request::GitConnect { workspace: true, .. }));
+        assert_eq!(about(&linked)["workspace"], true);
         let Request::ProjectCreate { branch, root, env, .. } = parse(json!({"action": "project_create", "project": "p", "repo": "ada/engine", "env": {"K": "v"}})) else {
             panic!("not project_create")
         };

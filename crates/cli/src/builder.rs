@@ -91,10 +91,10 @@ impl Builder {
         // The order first: it holds the values the log must hide, and the target the scratch
         // folder is readied for.
         let order = self.order(&job).await;
-        if let Err(e) = self.clean(&job.project, order.as_ref().ok().map(|o| o.request.target)) {
+        if let Err(e) = self.clean(&job.project, order.as_ref().ok().map(|o| o.request.value().target)) {
             return early(Failure { step: Some(buildlog::PREPARING.into()), message: format!("cleaning the builder: {e:#}") }, timings);
         }
-        let mask = order.as_ref().map(|o| Mask::new(&o.request.env)).unwrap_or_default();
+        let mask = order.as_ref().map(|o| Mask::new(&o.request.value().env)).unwrap_or_default();
         let endpoint = job.log_endpoint.clone().map(|url| Endpoint { url, key: job.key.clone() });
         // A build sent again on the large builder goes on after the first build's lines.
         let (after, after_bytes) = match (&job.again, &endpoint) {
@@ -118,14 +118,15 @@ impl Builder {
             let src = work.join("src");
             let (from, to) = (source.clone(), src.clone());
             tokio::task::spawn_blocking(move || crate::remote::unzip(&from, &to)).await.context("unzipping the source")??;
+            let src = crate::connect::project_dir(&src, order.request.root())?;
             timings.fetch_ms = fetching.elapsed().as_millis() as u64;
             report.info(&format!("source: {:.1} MB, read in {:.1} s", size as f64 / 1e6, fetching.elapsed().as_secs_f64()));
             // A push's build asks the project's ignoreCommand before anything more is fetched.
             let mut order = order;
-            if order.request.pushed {
-                let (dir, request, log) = (src.clone(), order.request.clone(), report.clone());
+            if order.request.value().pushed {
+                let (dir, request, log) = (src.clone(), order.request.value().clone(), report.clone());
                 match self.guarded(&job, deadline_ms, move || build::ask_first(&dir, &request, &*log)).await {
-                    Ok(Some(())) => order.request.pushed = false,
+                    Ok(Some(())) => order.request.value_mut().pushed = false,
                     Ok(None) => return Ok(Ending::Canceled),
                     Err(e) if e.downcast_ref::<build::Ignored>().is_some() => return Ok(Ending::Skipped),
                     Err(e) => return Err(e),
@@ -224,7 +225,7 @@ impl Builder {
             // Its node_modules is an earlier build's, or isn't there: the install command decides.
             install: Install::Always,
         };
-        let (request, src, out) = (order.request.clone(), src.to_path_buf(), out.to_path_buf());
+        let (request, src, out) = (order.request.value().clone(), src.to_path_buf(), out.to_path_buf());
         match self.guarded(job, deadline_ms, move || build::build(&src, &request, &opts, &out, &*report).map(|_| ())).await {
             Ok(Some(())) => Ok(Ending::Built),
             Ok(None) => Ok(Ending::Canceled),
@@ -242,7 +243,10 @@ impl Builder {
         T: Send + 'static,
         F: FnOnce() -> Result<T> + Send + 'static,
     {
-        let mut task = tokio::task::spawn_blocking(work);
+        // The checkout has no .git folder. Scope lockfile discovery to this build, even
+        // when other builds run on the same blocking thread later.
+        let top = self.root.join("work/src");
+        let mut task = tokio::task::spawn_blocking(move || crate::framework::SOURCE_ROOT.sync_scope(top, work));
         let left = Duration::from_millis(deadline_ms.saturating_sub(now_ms())).saturating_sub(DEADLINE_MARGIN);
         let stop = tokio::select! {
             done = &mut task => return done.context("the build stopped")?.map(Some),
@@ -267,8 +271,13 @@ impl Builder {
     /// do about the caches once the build is done: nothing for a project that keeps nothing or a
     /// job without a cache. Nothing here fails a build: it says why and builds without.
     async fn restore(&self, job: &Job, order: &Order, src: &Path, report: &Report) -> Keeps {
+        // App-only caches cannot represent hoisted dependencies or a workspace lockfile.
+        if order.request.root().is_some() {
+            report.info("build cache: skipped for a workspace build");
+            return Keeps::default();
+        }
         let Some(urls) = job.cache.as_ref() else { return Keeps::default() };
-        let Some(mut plan) = cache::plan_as(src, order.request.framework.as_deref()) else { return Keeps::default() };
+        let Some(mut plan) = cache::plan_as(src, order.request.value().framework.as_deref()) else { return Keeps::default() };
         // A Next build's `.next/cache` goes in an archive of its own when the job names one; a job
         // from an older forkrail doesn't, and it stays with the dependencies, as it was.
         let next = job.next_cache.as_ref().and_then(|urls| plan.split_next().map(|plan| (urls, plan)));
@@ -349,7 +358,7 @@ impl Builder {
         // were built: say so, or its full install looks like the cache not working. The
         // dependencies' line says it for `.next/cache` too.
         if !said && plan.kind != Kind::Next {
-            report.info(match order.request.target {
+            report.info(match order.request.value().target {
                 Target::Production => "build cache: none yet from a production build (a preview's isn't used for production); this build keeps one",
                 Target::Preview => "build cache: none yet for this project; this build keeps one",
             });
@@ -628,6 +637,81 @@ mod tests {
 
     fn order() -> Order {
         serde_json::from_value(serde_json::json!({"request": {"id": "a1b2c3d4", "project": "shop", "target": "preview", "base_domain": "example.dev"}, "publish": {}})).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_workspace_build_uses_shared_files_but_publishes_only_the_app() {
+        use crate::source::{Archive, BuildSource, upload_archive};
+        use forkrail_common::statics::{Manifest, manifest_key};
+
+        let tmp = package::TempDir::new("workspace-build").unwrap();
+        let repo = tmp.path().join("repo");
+        let web = repo.join("apps/web");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::create_dir_all(repo.join("shared")).unwrap();
+        for (name, text) in [
+            ("vercel.json", r#"{"buildCommand":"exit 7"}"#),
+            ("package-lock.json", "{}"),
+            ("shared/index.html", "from the workspace"),
+            ("shared/unused.txt", "not published"),
+            ("shared/ignored.txt", "excluded by the repository"),
+            (".gitignore", "shared/ignored.txt"),
+            (".vercelignore", "apps/web/omit.txt"),
+            ("apps/web/omit.txt", "excluded by the repository"),
+            ("apps/web/.vercelignore", "local.txt"),
+            ("apps/web/local.txt", "excluded by the project"),
+            ("apps/web/package.json", "{}"),
+            ("apps/web/vercel.json", r#"{
+                "ignoreCommand":"test ! -f ../../shared/index.html",
+                "installCommand":"test -f ../../package-lock.json && test ! -f ../../shared/ignored.txt && test ! -f omit.txt && test ! -f local.txt",
+                "buildCommand":"mkdir dist && cp ../../shared/index.html dist/index.html",
+                "outputDirectory":"dist"
+            }"#),
+        ] {
+            std::fs::write(repo.join(name), text).unwrap();
+        }
+
+        // By default only the app's ignore rules apply. The workspace upload applies both.
+        let zip = tmp.path().join("source.zip");
+        let app_only = upload_archive(&web, &zip).unwrap();
+        assert_eq!(app_only.files, 4);
+        let plain = serde_json::to_vec(&BuildSource::Project(app_only.clone())).unwrap();
+        assert_eq!(serde_json::from_slice::<Archive>(&plain).unwrap(), app_only);
+        let upload = BuildSource::Workspace { root: "apps/web".to_owned(), workspace: upload_archive(&repo, &zip).unwrap() };
+        let saved = serde_json::to_vec(&upload).unwrap();
+        assert!(serde_json::from_slice::<Archive>(&saved).is_err(), "an older CLI must refuse a workspace upload");
+
+        let builder = Builder::new(tmp.path().join("root"), "bootstrap".into(), "python3".into()).unwrap();
+        let bucket = Bucket::default();
+        let url = bucket.serve().await;
+        bucket.0.lock().unwrap().insert("/s".into(), (Bytes::from(std::fs::read(zip).unwrap()), 0));
+        for pushed in [true, false] {
+            // A rebuild reads just the saved upload, independent of the project's current link.
+            let upload: BuildSource<Archive> = serde_json::from_slice(&saved).unwrap();
+            let mut order = order();
+            let mut request = order.request.value().clone();
+            request.pushed = pushed;
+            order.request = upload.with_request(request);
+            let wire = serde_json::to_value(&order).unwrap();
+            assert!(serde_json::from_value::<build::Request>(wire["request"].clone()).is_err(), "an older builder must refuse a workspace order");
+            bucket.0.lock().unwrap().insert("/o".into(), (Bytes::from(serde_json::to_vec(&order).unwrap()), 0));
+            let mut job = job(&url, true);
+            (job.order_url, job.source_url, job.record_url, job.log_url, job.output_url) = (format!("{url}/o"), format!("{url}/s"), format!("{url}/r"), format!("{url}/l"), format!("{url}/u"));
+            let outcome = builder.run(job, now_ms() + 15 * 60 * 1000).await;
+            assert_eq!(outcome.ending, Ending::Built, "{:?}", outcome.error);
+
+            // The builder has removed its scratch folder. Inspect what it sent for publication.
+            let zip = tmp.path().join("published.zip");
+            std::fs::write(&zip, &bucket.0.lock().unwrap()["/u"].0).unwrap();
+            let out = tmp.path().join(if pushed { "push" } else { "rebuild" });
+            crate::remote::unzip(&zip, &out).unwrap();
+            let built = build::Build::read(&out).unwrap();
+            let manifest: Manifest = serde_json::from_slice(&std::fs::read(out.join(manifest_key(&built.static_files.unwrap().id))).unwrap()).unwrap();
+            assert_eq!(manifest.files.keys().collect::<Vec<_>>(), ["/index.html"]);
+            assert_eq!(built.kept_source.unwrap().files, 3, "the dashboard keeps the app only");
+        }
+        assert_eq!(bucket.puts("/u"), 2);
+        assert_eq!(bucket.puts("/cache/shop/preview.tar.zst"), 0);
     }
 
     /// A fresh checkout of the Next project, as the builder unzips it.
