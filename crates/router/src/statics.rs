@@ -57,8 +57,15 @@ pub struct Statics {
     programs: Mutex<HashMap<String, ProgramSlot>>,
     /// Tables of bulk redirects, by id.
     tables: Mutex<HashMap<String, TableSlot>>,
-    /// Held while a table loads, so a big one is fetched once.
+    /// Held while a table loads, so a big one is fetched once. One lock for every table on
+    /// purpose: a table may be up to `MAX_TABLE_BYTES`, and loading several at once would
+    /// hold that much memory each.
     loading: tokio::sync::Mutex<()>,
+    /// Loads under way, by id: concurrent first requests for one deployment share
+    /// one fetch (and, for programs, one compile) instead of stampeding S3 and
+    /// the blocking pool with duplicates. The pattern `Images::once` uses.
+    manifest_flights: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Option<Arc<Manifest>>>>>>,
+    program_flights: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Result<Arc<Engine>, Unreadable>>>>>,
     cache: Mutex<Lru<Kept>>,
 }
 
@@ -110,6 +117,7 @@ const MAP_FROM: usize = 16 << 20;
 const MAX_TABLES: usize = 256;
 
 /// Which of a request's routing programs couldn't be read.
+#[derive(Clone)]
 pub enum Unreadable {
     Deployment,
 }
@@ -149,6 +157,8 @@ impl Statics {
             programs: Mutex::new(HashMap::new()),
             tables: Mutex::new(HashMap::new()),
             loading: tokio::sync::Mutex::new(()),
+            manifest_flights: Mutex::new(HashMap::new()),
+            program_flights: Mutex::new(HashMap::new()),
             cache: Mutex::new(Lru::new(cache_bytes)),
         }
     }
@@ -331,6 +341,22 @@ impl Statics {
             }
             _ => {}
         }
+        // Share one load (fetch + compile) among concurrent first requests for
+        // this key: a deploy moment draws many at once, and compiling a program
+        // of thousands of patterns per waiter is the expensive part.
+        let cell = {
+            let mut flights = self.program_flights.lock().unwrap();
+            flights.entry(key.clone()).or_default().clone()
+        };
+        let got = cell.get_or_init(|| self.load_program(deployment, project, has_function, base, key.clone())).await.clone();
+        let mut flights = self.program_flights.lock().unwrap();
+        if flights.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+            flights.remove(&key);
+        }
+        got
+    }
+
+    async fn load_program(&self, deployment: Option<&str>, project: Option<&str>, has_function: bool, base: String, key: String) -> Result<Arc<Engine>, Unreadable> {
         let mut program = match deployment {
             Some(id) => match self.read_program(id).await {
                 Ok(p) => p,
@@ -456,6 +482,20 @@ impl Statics {
             Some(ManifestSlot::Failed(at)) if at.elapsed() < RETRY_FAILED_MANIFEST => return None,
             _ => {}
         }
+        // Share one fetch among concurrent first requests for this manifest.
+        let cell = {
+            let mut flights = self.manifest_flights.lock().unwrap();
+            flights.entry(id.to_owned()).or_default().clone()
+        };
+        let got = cell.get_or_init(|| self.load_manifest(id)).await.clone();
+        let mut flights = self.manifest_flights.lock().unwrap();
+        if flights.get(id).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+            flights.remove(id);
+        }
+        got
+    }
+
+    async fn load_manifest(&self, id: &str) -> Option<Arc<Manifest>> {
         let key = manifest_key(id);
         let loaded = match self.fetch(&key, MAX_MANIFEST_BYTES).await {
             Ok(bytes) => serde_json::from_slice::<Manifest>(&bytes).map_err(|e| e.to_string()).and_then(|m| {
@@ -745,25 +785,31 @@ pub struct Stored {
 }
 
 /// Values by key, least recently used out first, within `max` bytes of what they hold.
+/// The order index (`tick → key`, as `cache::Memory` keeps it) makes eviction pop the
+/// least recently used entry instead of rescanning every entry per eviction: with a
+/// 64 MiB cache of 1 KiB files a full-map scan per eviction is ~65k comparisons to
+/// drop one entry, all under the lock static hits need.
 pub(crate) struct Lru<V> {
     max: usize,
     used: usize,
     tick: u64,
     entries: HashMap<String, (V, usize, u64)>,
+    order: std::collections::BTreeMap<u64, String>,
 }
 
 impl<V: Clone> Lru<V> {
     pub(crate) fn new(max: usize) -> Self {
-        Self { max, used: 0, tick: 0, entries: HashMap::new() }
+        Self { max, used: 0, tick: 0, entries: HashMap::new(), order: std::collections::BTreeMap::new() }
     }
 
     pub(crate) fn get(&mut self, key: &str) -> Option<V> {
         self.tick += 1;
         let tick = self.tick;
-        self.entries.get_mut(key).map(|(value, _, used)| {
-            *used = tick;
-            value.clone()
-        })
+        let (value, _, used) = self.entries.get_mut(key)?;
+        self.order.remove(used);
+        *used = tick;
+        self.order.insert(tick, key.to_owned());
+        Some(value.clone())
     }
 
     /// Keep `value`, which holds `size` bytes.
@@ -772,12 +818,15 @@ impl<V: Clone> Lru<V> {
             return;
         }
         self.tick += 1;
+        let tick = self.tick;
         self.used += size;
-        if let Some((_, old, _)) = self.entries.insert(key, (value, size, self.tick)) {
+        if let Some((_, old, old_tick)) = self.entries.insert(key.clone(), (value, size, tick)) {
             self.used -= old;
+            self.order.remove(&old_tick);
         }
+        self.order.insert(tick, key);
         while self.used > self.max {
-            let Some(oldest) = self.entries.iter().min_by_key(|(_, (_, _, used))| *used).map(|(k, _)| k.clone()) else { break };
+            let Some((_, oldest)) = self.order.pop_first() else { break };
             if let Some((_, size, _)) = self.entries.remove(&oldest) {
                 self.used -= size;
             }
@@ -941,5 +990,28 @@ mod tests {
         // `a` was used after `b`, so `b` went first.
         assert!(lru.get("b").is_none());
         assert!(lru.get("a").is_some() && lru.get("i").is_some());
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_requests_share_one_manifest_load() {
+        let dir = std::env::temp_dir().join(format!("forkrail-statics-flight-{}", forkrail_common::random_hex(4)));
+        let id = "ab".repeat(32);
+        let manifest_dir = dir.join("static/manifests");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(manifest_dir.join(format!("{id}.json")), r#"{"files":{}}"#).unwrap();
+        let statics = Arc::new(Statics::new(Source::Dir(dir.clone()), 1 << 20));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let statics = statics.clone();
+            let id = id.clone();
+            handles.push(tokio::spawn(async move { statics.manifest(&id).await }));
+        }
+        let mut found = Vec::new();
+        for handle in handles {
+            found.push(handle.await.unwrap().expect("the manifest loads"));
+        }
+        // One load shared by every waiter: all hold the same Arc, not sixteen parses.
+        assert!(found.windows(2).all(|w| Arc::ptr_eq(&w[0], &w[1])));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

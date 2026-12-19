@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Instant;
 
-use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration, Tag as S3Tag, Tagging};
+use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration, PublicAccessBlockConfiguration, Tag as S3Tag, Tagging};
 use aws_sdk_ssm::types::{ParameterTier, ParameterType, Tag as SsmTag};
 use forkrail_common::install::{CHALLENGE_KEY_PARAM, CLOUDFLARE_TOKEN_PARAM, PEER_KEY_PARAM, TAG_KEY, TAG_VALUE};
 
@@ -259,7 +259,7 @@ async fn one(cx: &Cx, id: &str) -> Result<Outputs, Problem> {
 const COPIED_FOR: [&str; 3] = ["services", "analytics", "router"];
 
 /// The install's bucket, `forkrail-artifacts-<account>`, in the home region: state, packages,
-/// static files and logs. Private (S3's default for a new bucket), encrypted at rest (also its
+/// static files and logs. Public access blocked explicitly, encrypted at rest (S3's
 /// default), tagged.
 async fn bucket(cx: &Cx) -> Result<Outputs, Problem> {
     let s3 = aws_sdk_s3::Client::new(&cx.config);
@@ -282,6 +282,24 @@ async fn bucket(cx: &Cx) -> Result<Outputs, Problem> {
         })
         .await;
     created?;
+    // Explicit, not the account default: this bucket holds state, packages and
+    // logs, and a hand install on an account whose default block was turned off
+    // must not come up public. Region code buckets already do this (regions.rs).
+    cx.call("bucket", &format!("blocking public access to {bucket}"), || {
+        s3.put_public_access_block()
+            .bucket(&bucket)
+            .public_access_block_configuration(
+                PublicAccessBlockConfiguration::builder()
+                    .block_public_acls(true)
+                    .ignore_public_acls(true)
+                    .block_public_policy(true)
+                    .restrict_public_buckets(true)
+                    .build(),
+            )
+            .send()
+            .map_err_text()
+    })
+    .await?;
     let tagging = Tagging::builder().tag_set(S3Tag::builder().key(TAG_KEY).value(TAG_VALUE).build().expect("tag")).build().expect("tagging");
     cx.call("bucket", "tagging the bucket", || s3.put_bucket_tagging().bucket(&bucket).tagging(tagging.clone()).send().map_err_text()).await?;
     Ok(Outputs::from([("name".to_owned(), bucket)]))

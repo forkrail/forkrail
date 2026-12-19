@@ -8,7 +8,7 @@
 //!
 //! Checked against Vercel's own answers with `tools/routing-check.py`.
 
-use super::convert::{parse_query, percent_decode};
+use super::convert::{parse_query, percent_decode, query_unescape};
 use super::{Condition, ConditionKind, Matchable, Phase, Program, Route, Transform};
 
 /// What the deployment's files hold, for the engine to check paths against: its static files'
@@ -100,7 +100,12 @@ pub struct Engine {
     hit: PhaseRoutes,
     error: PhaseRoutes,
     has_filesystem: bool,
-    function: Vec<String>,
+    /// The paths that are functions, as a set: `find` probes it per request (thousands of
+    /// per-file functions on big programs).
+    function_set: std::collections::HashSet<String>,
+    /// Route index → `(status, dest, from)`, built once at compile: `status_of`/
+    /// `dest_of`/`rule_name` used to linear-scan every phase per decided request.
+    by_index: std::collections::HashMap<usize, (Option<u16>, Option<String>, Option<String>)>,
     fallback: bool,
     clean_urls: bool,
     trailing_slash: Option<bool>,
@@ -353,10 +358,16 @@ impl Cond {
                 // Cookie names without regard to case, as Vercel matches them (query keys keep it).
                 .find(|(name, _)| name.eq_ignore_ascii_case(key))
                 .map(|(_, value)| percent_decode(value.trim().trim_matches('"'))),
-            ConditionKind::Query => req
-                .query
-                .and_then(|q| parse_query(q).into_iter().find(|(k, _)| k == key))
-                .and_then(|(_, mut values)| (!values.is_empty()).then(|| values.swap_remove(0))),
+            // Scan for the first pair with this key, decoding only keys until
+            // it matches and only that value after: parsing the whole query
+            // (every key and value decoded and grouped) per condition made
+            // `has` checks over long queries pay for all of it, repeatedly.
+            ConditionKind::Query => req.query.and_then(|q| {
+                q.split('&').filter(|p| !p.is_empty()).find_map(|piece| {
+                    let (k, v) = piece.split_once('=').unwrap_or((piece, ""));
+                    (query_unescape(k) == key).then(|| query_unescape(v))
+                })
+            }),
         }
     }
 
@@ -573,7 +584,8 @@ impl Engine {
             hit: PhaseRoutes::default(),
             error: PhaseRoutes::default(),
             has_filesystem: false,
-            function: program.function.clone(),
+            function_set: program.function.iter().cloned().collect(),
+            by_index: std::collections::HashMap::new(),
             fallback: program.fallback,
             clean_urls: program.clean_urls,
             trailing_slash: program.trailing_slash,
@@ -629,6 +641,8 @@ impl Engine {
         for phase in [&mut engine.main, &mut engine.filesystem, &mut engine.miss, &mut engine.hit, &mut engine.error] {
             phase.prefilter = Prefilter::new(&phase.routes);
         }
+        let infos: Vec<(usize, Option<u16>, Option<String>, Option<String>)> = engine.all().map(|c| (c.index, c.status, c.dest.clone(), c.from.clone())).collect();
+        engine.by_index = infos.into_iter().map(|(index, status, dest, from)| (index, (status, dest, from))).collect();
         Ok(engine)
     }
 
@@ -833,15 +847,15 @@ impl Engine {
     /// What to call the route at `index` in the access log: where it came from in `vercel.json`
     /// (`redirects[3]`, `routes[0]`), or its index.
     pub fn rule_name(&self, index: usize) -> String {
-        self.all().find(|c| c.index == index).and_then(|c| c.from.clone()).unwrap_or_else(|| format!("route {index}"))
+        self.by_index.get(&index).and_then(|(_, _, from)| from.clone()).unwrap_or_else(|| format!("route {index}"))
     }
 
     fn status_of(&self, index: usize) -> Option<u16> {
-        self.all().find(|c| c.index == index).and_then(|c| c.status)
+        self.by_index.get(&index).and_then(|(status, _, _)| *status)
     }
 
     fn dest_of(&self, index: usize) -> Option<&str> {
-        self.all().find(|c| c.index == index).and_then(|c| c.dest.as_deref())
+        self.by_index.get(&index).and_then(|(_, dest, _)| dest.as_deref())
     }
 
     fn all(&self) -> impl Iterator<Item = &Compiled> {
@@ -967,8 +981,8 @@ impl Engine {
     /// What serves `path`: the function, or a static file by Vercel's rules for folders and
     /// (with `cleanUrls`) `.html` files.
     fn find(&self, path: &str, files: &dyn Files) -> Option<Hit> {
-        if let Some(f) = self.function.iter().find(|f| *f == path) {
-            return Some(Hit::Function(f.clone()));
+        if self.function_set.contains(path) {
+            return Some(Hit::Function(path.to_owned()));
         }
         let decoded = percent_decode(path);
         // An encoded `/` is part of a segment, which no file or function's path has: decoded, it
@@ -976,10 +990,8 @@ impl Engine {
         if decoded != path && path.to_ascii_lowercase().contains("%2f") {
             return None;
         }
-        if decoded != path
-            && let Some(f) = self.function.iter().find(|f| **f == decoded)
-        {
-            return Some(Hit::Function(f.clone()));
+        if decoded != path && self.function_set.contains(&decoded) {
+            return Some(Hit::Function(decoded));
         }
         static_file(&decoded, files, self.clean_urls, self.trailing_slash).map(Hit::Static)
     }
@@ -1089,8 +1101,63 @@ pub fn merge_query(url: &str, client: Option<&str>) -> String {
 /// The query string as Vercel passes it on: every one is rebuilt (`Query`), whatever the routes
 /// did. `None` when that's what the client sent already.
 pub fn normalize_query(raw: &str) -> Option<String> {
+    // The common case is already canonical, and rebuilding it (parse +
+    // decode every pair + re-encode) is pure allocation for the same string.
+    if canonical_query(raw) {
+        return None;
+    }
     let encoded = Query::parse(raw).encode();
     (encoded != raw).then_some(encoded)
+}
+
+/// Whether `raw` is exactly what `Query::parse(raw).encode()` would produce:
+/// no `+`, no empty pairs, no second `=` in a pair, and every `%XX` already
+/// uppercase-hex encoding a byte that must be escaped (a literal-safe byte
+/// would come back unescaped, lowercase hex would come back uppercase).
+fn canonical_query(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut pair_start = true;
+    let mut has_eq = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'&' => {
+                if pair_start {
+                    return false;
+                }
+                pair_start = true;
+                has_eq = false;
+                i += 1;
+            }
+            b'=' => {
+                if has_eq {
+                    return false;
+                }
+                has_eq = true;
+                pair_start = false;
+                i += 1;
+            }
+            b'+' => return false,
+            b'%' => {
+                let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) else { return false };
+                if !hi.is_ascii_hexdigit() || !lo.is_ascii_hexdigit() || hi.is_ascii_lowercase() || lo.is_ascii_lowercase() {
+                    return false;
+                }
+                let byte = hex_value(hi).unwrap_or(0) * 16 + hex_value(lo).unwrap_or(0);
+                if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+                    return false;
+                }
+                pair_start = false;
+                i += 3;
+            }
+            b if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) => {
+                pair_start = false;
+                i += 1;
+            }
+            _ => return false,
+        }
+    }
+    !pair_start || raw.is_empty()
 }
 
 /// The query string the function gets: the client's with the destinations' parameters set over

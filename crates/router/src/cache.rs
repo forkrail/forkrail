@@ -424,13 +424,15 @@ pub fn sets_cookie(headers: &HeaderMap) -> bool {
 
 // ---- Memory ----
 
-/// Entries by hash, least recently used out first, within `max` bytes.
+/// Entries by hash, least recently used out first, within `max` bytes. Keys are
+/// `Arc<str>` shared between the map and the order index, so a hit's LRU touch
+/// is a refcount bump instead of a fresh `String` allocation under the lock.
 struct Memory {
     max: usize,
     used: usize,
     tick: u64,
-    entries: HashMap<String, (Arc<Entry>, u64, usize)>,
-    order: BTreeMap<u64, String>,
+    entries: HashMap<Arc<str>, (Arc<Entry>, u64, usize)>,
+    order: BTreeMap<u64, Arc<str>>,
 }
 
 impl Memory {
@@ -441,25 +443,27 @@ impl Memory {
     fn get(&mut self, hash: &str) -> Option<Arc<Entry>> {
         self.tick += 1;
         let tick = self.tick;
-        let (entry, used, _) = self.entries.get_mut(hash)?;
+        let key: Arc<str> = self.entries.get_key_value(hash)?.0.clone();
+        let (entry, used, _) = self.entries.get_mut(key.as_ref())?;
         self.order.remove(used);
         *used = tick;
-        self.order.insert(tick, hash.to_owned());
+        self.order.insert(tick, key);
         Some(entry.clone())
     }
 
     /// Whether it was kept (too large is not).
     fn put(&mut self, hash: String, entry: Arc<Entry>) -> bool {
         let size = entry.size();
+        let key: Arc<str> = Arc::from(hash);
         if size > self.max / MAX_MEMORY_SHARE {
-            self.remove(&hash);
+            self.remove(&key);
             return false;
         }
-        self.remove(&hash);
+        self.remove(&key);
         self.tick += 1;
         self.used += size;
-        self.order.insert(self.tick, hash.clone());
-        self.entries.insert(hash, (entry, self.tick, size));
+        self.order.insert(self.tick, key.clone());
+        self.entries.insert(key, (entry, self.tick, size));
         while self.used > self.max {
             let Some((_, oldest)) = self.order.pop_first() else { break };
             if let Some((_, _, size)) = self.entries.remove(&oldest) {
@@ -953,7 +957,7 @@ impl ResponseCache {
             None => {
                 let hot = self.hot.lock().unwrap();
                 let mut found: Vec<(u64, String, String)> =
-                    hot.entries.iter().filter(|(_, (e, _, _))| e.stored_ms > since_ms && !e.local).map(|(h, (e, _, _))| (e.stored_ms, e.deployment.clone(), h.clone())).collect();
+                    hot.entries.iter().filter(|(_, (e, _, _))| e.stored_ms > since_ms && !e.local).map(|(h, (e, _, _))| (e.stored_ms, e.deployment.clone(), h.to_string())).collect();
                 found.sort_unstable();
                 found.into_iter().map(|(_, d, h)| (d, h)).collect()
             }

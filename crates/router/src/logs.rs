@@ -217,6 +217,29 @@ fn write_line(
     }
 }
 
+/// What an app said when it couldn't start (`pool::Crash`), into the deployment's log as the lines
+/// it would have streamed had it started: a line saying so, then the runtime's words, the app's last
+/// output among them, each on `stderr`, for `request` if one was answered with it. Within the
+/// deployment's bucket for what belongs to no request, as start-up output is.
+pub fn app_failed(project: &str, deployment: &str, worker: &str, request: Option<&str>, ts: f64, error: &str, limiter: &LogLimiter) {
+    let direct = sink::get().map(|sink| (&**sink, sink.prefix(project, deployment, worker)));
+    let said = std::iter::once("Error: the app couldn't start, so no request reached it.").chain(error.lines());
+    let now = Instant::now();
+    for line in said {
+        let line = clip(line, MAX_LINE);
+        if !limiter.admit(Kind::Line, request, line.len(), now) {
+            continue;
+        }
+        match &direct {
+            Some((sink, prefix)) => sink.app_line(prefix, ts, request, "stderr", &line),
+            None => info!(project, deployment, worker, request, stream = "stderr", line_ts = ts, line = line.as_str(), "app log"),
+        }
+    }
+}
+
+/// The longest line the runtime sends (Vercel's limit).
+const MAX_LINE: usize = 256 * 1024;
+
 /// What the runtime calls the shims' reports of outgoing calls on the log stream.
 const FETCH_STREAM: &str = "fetch";
 const MAX_LOGGED_URL: usize = 1024;

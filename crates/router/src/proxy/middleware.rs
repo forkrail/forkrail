@@ -274,6 +274,12 @@ async fn call(pool: &Arc<Pool>, head: &UpstreamHead, body: &mut UpstreamBody, fu
         log.queue += queued.elapsed();
         let lease = match acquired {
             Ok(Ok(lease)) => lease,
+            // Its app couldn't start: a failure of the middleware's, and why goes into the log.
+            Ok(Err(Unavailable { crash: Some(crash), .. })) => {
+                crash.log(Some(&log.request_id));
+                log.worker = Some(crash.worker.clone());
+                return Err(failed(log, "MIDDLEWARE_INVOCATION_FAILED"));
+            }
             Ok(Err(unavailable)) => {
                 log.middleware = Some("unavailable");
                 return Err(service_unavailable(unavailable.retry_after));

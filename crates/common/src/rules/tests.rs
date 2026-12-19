@@ -541,6 +541,28 @@ fn cost_of_routing() {
     }
 }
 
+#[test]
+fn normalize_query_fast_path_agrees_with_rebuild() {
+    // Already canonical: no rebuild, no allocation.
+    for raw in ["", "id=2061534107", "a", "=x", "a=%26b", "url=https%3A%2F%2Fwww.example.org%2Fitems%2F123%2F&a=b"] {
+        assert_eq!(normalize_query(raw), None, "{raw:?}");
+    }
+    // Not canonical: rebuilt exactly as the parse+encode path did.
+    for (raw, want) in [
+        ("location=New+York%2C+NY", "location=New%20York%2C%20NY"),
+        ("a=%2fb", "a=%2Fb"),
+        ("a=%41b", "a=Ab"),
+        ("a=b=c", "a=b%3Dc"),
+        ("a=1&&b=2", "a=1&b=2"),
+        ("a=1&", "a=1"),
+        ("&a=1", "a=1"),
+        ("a=%zz", "a=zz"), // a stray % is dropped by the decoder, as before
+        ("a=hello world", "a=hello%20world"),
+    ] {
+        assert_eq!(normalize_query(raw).as_deref(), Some(want), "{raw:?}");
+    }
+}
+
 /// What `tools/routing-check.py` found Vercel doing, request by request (2026-11-13).
 #[test]
 fn as_vercel_answers() {

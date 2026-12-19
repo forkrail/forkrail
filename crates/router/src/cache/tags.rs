@@ -325,8 +325,22 @@ impl TagMarks {
     }
 
     fn save(&self, file: &PathBuf) {
-        self.prune(now_ms());
+        // Prune only when something would fold (a mark past `KEEP_MS`, or a
+        // project over `MAX_MARKS`): sorting every project's tags and cloning
+        // every mark on each save — at most once a second while purges flow —
+        // otherwise holds the write lock `judge` reads behind for the whole
+        // sort. The check itself is one scan of the timestamps, no clones.
+        if self.needs_prune(now_ms()) {
+            self.prune(now_ms());
+        }
         write(file, &self.all());
+    }
+
+    /// Whether `prune` would fold anything at `now`.
+    fn needs_prune(&self, now: u64) -> bool {
+        let marks = self.marks.read().unwrap();
+        let cutoff = now.saturating_sub(KEEP_MS);
+        marks.values().flat_map(|envs| envs.iter()).any(|env| env.len() > MAX_MARKS || env.values().any(|m| m.latest() < cutoff))
     }
 }
 

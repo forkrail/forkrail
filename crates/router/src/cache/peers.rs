@@ -79,6 +79,11 @@ const QUEUE: usize = 1024;
 /// finish out of order, and the last one heard of isn't the last made.
 const SINCE_MARGIN_MS: u64 = 15 * 60 * 1000;
 const MAX_FRAME: usize = super::MAX_PAGE_BYTES + (1 << 20);
+/// Bodies a peer may post that are not pages: a lease or a render ask is a few
+/// hundred bytes; a tags push is the changed marks (bounded well past any
+/// realistic batch, finite so a rogue peer can't stream forever).
+const MAX_SMALL_BODY: usize = 64 << 10;
+const MAX_TAGS_BODY: usize = 16 << 20;
 /// Kinds of frame on `/subscribe`: `[kind][length u32 BE][payload]`.
 const PAGE: u8 = 1;
 const GROUP: u8 = 2;
@@ -782,21 +787,23 @@ impl Link {
                 response
             }
             (Method::POST, "/tags") if self.is_home() => {
-                let Ok(collected) = request.into_body().collect().await else { return plain(StatusCode::BAD_REQUEST) };
+                let Ok(collected) = http_body_util::Limited::new(request.into_body(), MAX_TAGS_BODY).collect().await else { return plain(StatusCode::BAD_REQUEST) };
                 let Ok((from, marks)) = serde_json::from_slice::<(String, Vec<TagMark>)>(&collected.to_bytes()) else { return plain(StatusCode::BAD_REQUEST) };
                 let changed = cache.take_marks(&marks, Some(&from));
                 info!(from = %from, marks = marks.len(), changed = changed.len(), "purge from another router");
                 plain(StatusCode::OK)
             }
             (Method::POST, "/lease") if self.is_home() => {
-                let Ok(collected) = request.into_body().collect().await else { return plain(StatusCode::BAD_REQUEST) };
+                let Ok(collected) = http_body_util::Limited::new(request.into_body(), MAX_SMALL_BODY).collect().await else { return plain(StatusCode::BAD_REQUEST) };
                 let Ok((from, hash, until)) = serde_json::from_slice::<(String, String, u64)>(&collected.to_bytes()) else { return plain(StatusCode::BAD_REQUEST) };
                 cache.lease_heard(&hash, until, Some(&from));
                 plain(StatusCode::OK)
             }
             (Method::POST, "/entry") if self.is_home() => {
                 let from = request.uri().query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("from="))).unwrap_or("").to_owned();
-                let Ok(collected) = request.into_body().collect().await else { return plain(StatusCode::BAD_REQUEST) };
+                // Bounded while reading, not after: an unbounded collect here
+                // would grow without limit before the size check below.
+                let Ok(collected) = http_body_util::Limited::new(request.into_body(), MAX_FRAME).collect().await else { return plain(StatusCode::PAYLOAD_TOO_LARGE) };
                 let bytes = collected.to_bytes();
                 if bytes.len() > MAX_FRAME {
                     return plain(StatusCode::PAYLOAD_TOO_LARGE);
@@ -807,7 +814,7 @@ impl Link {
                 plain(StatusCode::OK)
             }
             (Method::POST, "/page") if self.is_home() => {
-                let Ok(collected) = request.into_body().collect().await else { return plain(StatusCode::BAD_REQUEST) };
+                let Ok(collected) = http_body_util::Limited::new(request.into_body(), MAX_SMALL_BODY).collect().await else { return plain(StatusCode::BAD_REQUEST) };
                 let Some(ask) = Ask::decode(&collected.to_bytes()) else { return plain(StatusCode::BAD_REQUEST) };
                 let answer = renders(ask).await;
                 let (reply, kept_body) = match answer {

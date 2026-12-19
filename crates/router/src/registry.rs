@@ -140,7 +140,9 @@ pub struct Target {
     /// Its image settings, if it has them: `/_vercel/image` is then the router's to answer.
     pub images: Option<String>,
     /// The project's own bulk redirects and routing rules, which every deployment of it runs first.
-    pub project_routing: ProjectRouting,
+    /// Shared (`Arc`): cloned per request under the registry lock only as a refcount bump,
+    /// instead of cloning the whole struct (purges and tags included) per request.
+    pub project_routing: Arc<ProjectRouting>,
     /// The project's protection, when it covers this host.
     pub protection: Option<Guard>,
     /// A Next.js deployment's shape and config (N3, `proxy/nextjs.rs`).
@@ -158,7 +160,7 @@ impl Target {
             static_files,
             rules,
             images,
-            project_routing: ProjectRouting::default(),
+            project_routing: Arc::default(),
             protection: None,
             next: None,
         }
@@ -214,6 +216,10 @@ struct Inner {
     /// The install's routers (`routers.rs`): which regions have one, so a pool is made knowing how
     /// its requests reach its function.
     routers: Arc<Routers>,
+    /// Per-project `Arc<ProjectRouting>` for `routes` as it stands, rebuilt lazily
+    /// when the table is refreshed (a new `Arc<Routes>`): per-request target
+    /// construction then clones a refcount instead of the whole struct.
+    routing_arcs: Option<(Arc<Routes>, HashMap<String, Arc<ProjectRouting>>)>,
 }
 
 #[derive(Default)]
@@ -252,6 +258,7 @@ impl Registry {
                 gates: Gates::default(),
                 kept: HashMap::new(),
                 routers: Arc::new(Routers::alone(&here)),
+                routing_arcs: None,
             }),
             refresh: tokio::sync::Mutex::default(),
             domains: watch::channel(BTreeMap::new()).0,
@@ -451,7 +458,17 @@ impl Registry {
 
     /// Where requests to `host` for deployment `id` go, its pool created on first use.
     fn target(&self, inner: &mut Inner, routes: &Routes, host: &str, id: &str, deployment: &Deployment) -> Target {
-        let project_routing = routes.projects.get(&deployment.project).cloned().unwrap_or_default();
+        // The project's routing, shared as an Arc (rebuilt when the table is
+        // refreshed): cloning the struct per request also cloned its purges
+        // and their tags, under this lock, on every request.
+        if inner.routing_arcs.as_ref().is_none_or(|(cached, _)| !Arc::ptr_eq(cached, &inner.routes)) {
+            inner.routing_arcs = Some((inner.routes.clone(), HashMap::new()));
+        }
+        let (_, cache) = inner.routing_arcs.as_mut().expect("just set");
+        let project_routing = cache
+            .entry(deployment.project.clone())
+            .or_insert_with(|| Arc::new(routes.projects.get(&deployment.project).cloned().unwrap_or_default()))
+            .clone();
         let protection = inner.gates.for_host(routes, host, &deployment.project);
         // What a request is judged by (the firewall's and the cache's environment): production at
         // a production name, whatever the deployment was built as (a preview promoted as it is).

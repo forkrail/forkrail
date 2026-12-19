@@ -108,6 +108,12 @@ pub const TUNNEL_SERVER_NAME: &str = "forkrail-router";
 /// polling the Lambda Runtime API. Used for local testing.
 pub const LOCAL_PAYLOAD_ENV: &str = "FORKRAIL_LOCAL_PAYLOAD";
 
+/// The `errorType` of a worker's invocation whose app couldn't start (it exited, or wasn't
+/// listening in time): its `errorMessage` says why, with the app's last output. The router answers
+/// the requests that waited for it at once and puts that output in the deployment's logs. In local
+/// mode the runtime prints the same `{"errorType", "errorMessage"}` and exits with 1.
+pub const APP_START_FAILED: &str = "AppStartFailed";
+
 /// What the worker returns when its invocation ends.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerReport {

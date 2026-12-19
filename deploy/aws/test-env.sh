@@ -272,7 +272,12 @@ ensure_roles() {
     --arg control "arn:aws:lambda:*:$ACCOUNT:function:forkrail-control" \
     --arg control_versions "arn:aws:lambda:*:$ACCOUNT:function:forkrail-control:*" \
     --arg bucket "arn:aws:s3:::$BUCKET" \
-    --arg objects "arn:aws:s3:::$BUCKET/*" \
+    --arg statics_home "arn:aws:s3:::$BUCKET/static/*" \
+    --arg images "arn:aws:s3:::$BUCKET/images/*" \
+    --arg routes "arn:aws:s3:::$BUCKET/state/routes.json" \
+    --arg binary "arn:aws:s3:::$BUCKET/forkrail-router" \
+    --arg tools "arn:aws:s3:::$BUCKET/tools/*" \
+    --arg analytics_ca "arn:aws:s3:::$BUCKET/state/analytics/ca.pem" \
     --arg statics "arn:aws:s3:::$BUCKET-*/static/*" \
     --arg results "arn:aws:s3:::$BUCKET/results/*" \
     --arg certs "arn:aws:s3:::$BUCKET/state/certs/*" \
@@ -311,7 +316,11 @@ ensure_roles() {
       # Spend pauses, for control to record (deploy/install/control.yaml; router env
       # FORKRAIL_SPEND_QUEUE=<its SpendQueueUrl output>).
       {Effect: "Allow", Action: "sqs:SendMessage", Resource: $spend},
-      {Effect: "Allow", Action: "s3:GetObject", Resource: [$objects, $statics]},
+      # Only what a router serves or reads to serve (deploy/install/install-roles.yaml):
+      # not source archives, uploads, packages or build caches. And what the machine fetches as
+      # root with this role: its binary (`push`, and the unit on every start), files under tools/
+      # (Vector, to_router), the analytics certificate (install_vector, install_sink).
+      {Effect: "Allow", Action: "s3:GetObject", Resource: [$statics_home, $images, $routes, $certs, $challenges, $spend_ledger, $routers, $salts, $statics, $binary, $tools, $analytics_ca]},
       {Effect: "Allow", Action: "s3:ListBucket", Resource: $bucket},
       # state/spend/<region>.json: the month to date, for forkrail-guard (deploy/install/guard.yaml).
       # state/routers/<region>/<host:port>: where it is, for the other routers (crates/router/src/routers.rs).

@@ -243,7 +243,11 @@ impl Disk {
         let mut index = self.index.lock().unwrap();
         if let Some(info) = index.files.get_mut(hash) {
             info.used_ms = now_ms();
-            index.touched.insert(hash.to_owned());
+            // Already touched since the last sweep: `insert` would allocate the
+            // key only to find it there, on every serve of a hot page.
+            if !index.touched.contains(hash) {
+                index.touched.insert(hash.to_owned());
+            }
         }
     }
 

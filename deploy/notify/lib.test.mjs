@@ -91,7 +91,7 @@ test('a webhook that always fails stays well inside Lambda\'s loop limit', () =>
 
 test('webhooks reach public addresses only', () => {
   for (const ok of ['93.184.215.14', '2606:4700::1111', '8.8.8.8', '2001:4860:4860::8888']) assert.equal(isPublicAddress(ok), true, ok)
-  for (const bad of ['127.0.0.1', '10.1.2.3', '172.31.9.153', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', 'fd00::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:169.254.169.254', '::ffff:7f00:1', '0:0:0:0:0:ffff:a9fe:a9fe', '224.0.0.1', 'nope']) {
+  for (const bad of ['127.0.0.1', '10.1.2.3', '172.31.9.153', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', 'fd00::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:169.254.169.254', '::ffff:7f00:1', '0:0:0:0:0:ffff:a9fe:a9fe', '::ffff:0:a9fe:a9fe', '224.0.0.1', 'nope']) {
     assert.equal(isPublicAddress(bad), false, bad)
   }
   assert.equal(urlProblem('https://hooks.example.com/forkrail'), null)

@@ -66,10 +66,31 @@ Resources:
                 Resource:
                   - !Sub arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:forkrail-events
                   - !Sub arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:forkrail-spend
+              # Only what a router serves or reads to serve: static files and their
+              # configs, kept images, the routing table, certificates, ACME
+              # challenges, its own spend/router/salt state. Not tenants' source
+              # archives, uploads, packages or build caches: this role is on an
+              # internet-facing box, so a router compromise must not become a
+              # read of every project's files.
+              # And what the machine itself fetches as root with this role: the
+              # router's binary (deploy/install/box/router.sh, and its unit's
+              # ExecStartPre on every start), the setup files and Vector's tarball
+              # under tools/ (crates/cli/src/install/boxes.rs), and the analytics
+              # box's certificate for a router in another region (test-env.sh).
               - Effect: Allow
                 Action: s3:GetObject
                 Resource:
-                  - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/*
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/static/*
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/images/*
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/state/routes.json
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/state/certs/*
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/state/acme/*
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/state/spend/*
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/state/routers/*
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/state/insights/*
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/state/analytics/ca.pem
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/forkrail-router
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/tools/*
                   - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}-*/static/*
               - Effect: Allow
                 Action: s3:ListBucket
@@ -365,10 +386,22 @@ Resources:
                   - route53:GetHealthCheck
                   - ecr:DescribeImages
               # forkrail's own functions, whose memory the usage page prices (web/src/server/costs.ts).
+              # Named, never forkrail-app-*: GetFunctionConfiguration answers a function's
+              # environment variables in plaintext, and projects' apps keep their secrets
+              # there -- the dashboard role must not be able to read them all.
               - Sid: OwnFunctions
                 Effect: Allow
                 Action: lambda:GetFunctionConfiguration
-                Resource: !Sub arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:forkrail-*
+                Resource:
+                  - !Sub arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:forkrail-control
+                  - !Sub arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:forkrail-notify
+                  - !Sub arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:forkrail-guard
+                  - !Sub arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:forkrail-cost-tags
+                  - !Sub arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:forkrail-image
+                  - !Sub arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:forkrail-builder
+                  - !Sub arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:forkrail-builder-large
+                  - !Sub arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:forkrail-screenshot
+                  - !Sub arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:forkrail-app-forkrail-web
               - Sid: AccountBill
                 Effect: Allow
                 Resource: "*"

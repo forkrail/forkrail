@@ -188,6 +188,8 @@ struct State {
     /// Failed spawns in a row, and when the next spawn may start.
     spawn_failures: u32,
     next_spawn: Option<Instant>,
+    /// The last start whose app couldn't start, until a worker connects.
+    crash: Option<Arc<Crash>>,
     /// Learned memory cost of one request, per route, in KiB.
     routes: HashMap<String, u64>,
     /// Learned CPU share of one request, per route, in thousandths of a core.
@@ -481,10 +483,60 @@ impl Drop for Lease {
     }
 }
 
-/// No worker could take the request in time, or too many are waiting.
-#[derive(Debug)]
+/// No worker could take the request in time, or too many are waiting, or the app couldn't start.
 pub struct Unavailable {
     pub retry_after: Duration,
+    /// The app couldn't start (`Crash`): the request's answer is that, at once.
+    pub crash: Option<Arc<Crash>>,
+}
+
+impl Unavailable {
+    fn later(retry_after: Duration) -> Self {
+        Self { retry_after, crash: None }
+    }
+}
+
+impl std::fmt::Debug for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unavailable").field("retry_after", &self.retry_after).field("crash", &self.crash.as_ref().map(|c| &c.worker)).finish()
+    }
+}
+
+/// A worker whose app couldn't start (`InvokeFailure::app`): an import error, a missing variable,
+/// a crash, a server that never listened. Requests are answered with it at once rather than after
+/// `acquire_timeout` of starts that fail the same way: those that waited for that start, and those
+/// that come while the next start is held back (`spawn_failed`), with no worker up or starting.
+/// The app's output goes into the deployment's log once, for the first request answered with it;
+/// for none if no request was waiting or none took it.
+pub struct Crash {
+    /// The worker whose start it was.
+    pub worker: String,
+    /// The runtime's words for it, the app's last output among them.
+    error: String,
+    /// When the router heard of it, and the same as seconds since the epoch.
+    at: Instant,
+    at_secs: f64,
+    project: String,
+    deployment: String,
+    limiter: Arc<LogLimiter>,
+    logged: AtomicBool,
+}
+
+impl Crash {
+    /// Write what the app said into the deployment's log, the first time only: for `request`,
+    /// when one is answered with it.
+    pub fn log(&self, request: Option<&str>) {
+        if !self.logged.swap(true, Ordering::Relaxed) {
+            logs::app_failed(&self.project, &self.deployment, &self.worker, request, self.at_secs, &self.error, &self.limiter);
+        }
+    }
+}
+
+impl Drop for Crash {
+    /// No request took it: it's written all the same.
+    fn drop(&mut self) {
+        self.log(None);
+    }
 }
 
 /// What a pool's invocations did lately, for keeping environments alive (`Pool::activity`).
@@ -531,6 +583,7 @@ impl Pool {
             waiting_cpu: 0,
             spawn_failures: 0,
             next_spawn: None,
+            crash: None,
             routes: HashMap::new(),
             route_cpu: HashMap::new(),
             cpu_budget: 0,
@@ -628,21 +681,21 @@ impl Pool {
     pub async fn acquire(self: &Arc<Self>, route: &str, avoid: &[String], alone: bool) -> Result<Lease, Unavailable> {
         // A paused project starts nothing, a retry of a request its stopped worker had included.
         if crate::budgets::paused(&self.cfg.project).is_some() {
-            return Err(Unavailable { retry_after: Duration::from_secs(60) });
+            return Err(Unavailable::later(Duration::from_secs(60)));
         }
         if let Some(lease) = self.relay_lease(route, avoid) {
             return Ok(lease);
         }
         let deadline = tokio::time::Instant::now() + self.cfg.acquire_timeout;
-        let mut waiting = Waiting { pool: self, counted: false, alone, avoiding: !avoid.is_empty(), cpu: 0 };
         let asked = Instant::now();
+        let mut waiting = Waiting { pool: self, counted: false, alone, avoiding: !avoid.is_empty(), cpu: 0, since: asked };
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             // Paused while it waited (`stop_all` wakes every waiter).
             if crate::budgets::paused(&self.cfg.project).is_some() {
-                return Err(Unavailable { retry_after: Duration::from_secs(60) });
+                return Err(Unavailable::later(Duration::from_secs(60)));
             }
             if let Some(mut lease) = self.lease_or_spawn(route, avoid, alone, &mut waiting)? {
                 if lease.worker.connected_at > asked {
@@ -651,7 +704,7 @@ impl Pool {
                 return Ok(lease);
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return Err(Unavailable { retry_after: retry_after(&self.state.lock().unwrap()) });
+                return Err(Unavailable::later(retry_after(&self.state.lock().unwrap())));
             }
         }
     }
@@ -707,7 +760,7 @@ impl Pool {
                 state.waiting_cpu -= waiting.cpu;
             }
             (None, false) if state.waiting >= MAX_WAITING => {
-                return Err(Unavailable { retry_after: retry_after(&state) });
+                return Err(Unavailable::later(retry_after(&state)));
             }
             (None, false) => {
                 state.waiting += 1;
@@ -719,8 +772,25 @@ impl Pool {
             _ => {}
         }
         waiting.counted = lease.is_none();
+        if lease.is_none()
+            && let Some(crash) = self.crashed(&state, waiting.since, now)
+        {
+            return Err(Unavailable { retry_after: Duration::ZERO, crash: Some(crash) });
+        }
         self.scale(&mut state, now);
         Ok(lease)
+    }
+
+    /// The app's last failed start, if it's the answer for a request waiting since `since`: no
+    /// worker is up or starting, and it failed while the request waited, or the next start is
+    /// still held back. Once that ends, a request starts the app again, and waits for it.
+    fn crashed(&self, state: &State, since: Instant, now: Instant) -> Option<Arc<Crash>> {
+        let crash = state.crash.as_ref()?;
+        if !state.workers.is_empty() || !state.starting.is_empty() {
+            return None;
+        }
+        let held_back = state.next_spawn.is_some_and(|at| now < at);
+        (crash.at >= since || held_back).then(|| crash.clone())
     }
 
     fn aging(&self, worker: &Worker, now: Instant) -> bool {
@@ -925,6 +995,10 @@ impl Pool {
         }
         state.spawn_failures = 0;
         state.next_spawn = None;
+        // Its app started: the deployment's requests wait for workers again.
+        let crash = state.crash.take();
+        drop(state);
+        drop(crash);
         Some(since)
     }
 
@@ -1085,16 +1159,41 @@ impl Pool {
         }
         state.live -= 1;
         self.cfg.budget.give_back();
+        // Written once the lock is released: the crash this one replaces, if no request took it,
+        // and this one, if none is waiting for it.
+        let (mut log_crash, mut replaced) = (None, None);
         if state.starting.remove(worker_id).is_some() {
             let reason = match &outcome {
                 Err(e) if e.throttled => "throttled",
+                Err(e) if e.app.is_some() => "app failed to start",
                 Err(_) => "invoke failed",
                 Ok(_) => "ended before connecting",
             };
             self.spawn_failed(&mut state, worker_id, reason);
+            if let Err(InvokeFailure { app: Some(error), .. }) = &outcome {
+                let crash = Arc::new(Crash {
+                    worker: worker_id.to_owned(),
+                    error: error.clone(),
+                    at: Instant::now(),
+                    at_secs: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()),
+                    project: self.cfg.project.clone(),
+                    deployment: if self.cfg.name.is_empty() { "default".to_owned() } else { self.cfg.name.clone() },
+                    limiter: self.log_limiter.clone(),
+                    logged: AtomicBool::new(false),
+                });
+                // No request is waiting to take its output into its own log.
+                if state.waiting == 0 {
+                    log_crash = Some(crash.clone());
+                }
+                replaced = state.crash.replace(crash);
+            }
         }
         state.workers.retain(|w| w.id != worker_id);
         drop(state);
+        drop(replaced);
+        if let Some(crash) = log_crash {
+            crash.log(None);
+        }
         self.changed.notify_waiters();
         // The tunnel outlived the invocation, as when Lambda kills the environment and nothing
         // closes the connection: its counts as they stand.
@@ -1470,6 +1569,8 @@ struct Waiting<'a> {
     avoiding: bool,
     /// The CPU share it added to `State::waiting_cpu`.
     cpu: u64,
+    /// When it began waiting.
+    since: Instant,
 }
 
 impl Drop for Waiting<'_> {
@@ -1538,6 +1639,23 @@ pub(crate) mod tests {
         }
         (Spawner::Local { bin, env: Vec::new(), isolated: false }, dir)
     }
+
+    /// Workers that fail after `secs`, as the runtime does: with `printed` on stdout and status 1.
+    fn failing_spawner(secs: f64, printed: &str) -> (Spawner, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("forkrail-pool-{}", random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fail.sh");
+        std::fs::write(&bin, format!("#!/bin/sh\nsleep {secs}\nprintf '%s' '{printed}'\nexit 1\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (Spawner::Local { bin, env: Vec::new(), isolated: false }, dir)
+    }
+
+    /// The runtime's answer when the app couldn't start.
+    const START_FAILED: &str = r#"{"errorType":"AppStartFailed","errorMessage":"app exited before listening for HTTP (exit status: 1). The app\u0027s last output:\nKeyError: \u0027TOKEN\u0027"}"#;
 
     /// A tunnel to a fake worker that answers every request at once.
     async fn tunnel() -> SendRequest<ProxyBody> {
@@ -2037,5 +2155,54 @@ pub(crate) mod tests {
         settle().await;
         assert_eq!(counts(&pool).2, 0);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An app that can't start is said at once: to the request that waited for its start, and to
+    /// those that come while the next start is held back; once it isn't, a request starts it again.
+    #[tokio::test]
+    async fn an_app_that_cannot_start_answers_at_once() {
+        let (spawner, dir) = failing_spawner(0.2, START_FAILED);
+        let pool = Pool::new(single(), spawner);
+        tokio::spawn(pool.clone().reap());
+        let started = Instant::now();
+        let Err(Unavailable { crash: Some(crash), .. }) = pool.acquire("/a", &[], false).await else { panic!("the app's failure, not a worker") };
+        assert!(started.elapsed() < Duration::from_secs(1), "not the 2 s of acquire_timeout: {:?}", started.elapsed());
+        assert!(crash.worker.starts_with("single01."));
+        assert!(crash.error.ends_with("KeyError: 'TOKEN'"), "{}", crash.error);
+        // Left for the request answered with it to write into its own log, once.
+        assert!(!crash.logged.load(Ordering::Relaxed));
+        crash.log(Some("req1"));
+        assert!(crash.logged.load(Ordering::Relaxed));
+
+        // Another request at once: the same answer, without starting the app again.
+        let again = Instant::now();
+        let Err(Unavailable { crash: Some(same), .. }) = pool.acquire("/a", &[], false).await else { panic!("the same failure") };
+        assert!(again.elapsed() < Duration::from_millis(50));
+        assert_eq!(same.worker, crash.worker);
+        assert_eq!(counts(&pool), (0, 0, 0, 0));
+
+        // Past the back-off (100 ms after one failure), the next request starts the app again.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let p = pool.clone();
+        let third = tokio::spawn(async move { p.acquire("/a", &[], false).await });
+        settle().await;
+        assert_eq!(counts(&pool), (1, 1, 0, 1), "a new start, and the request waits for it");
+        let Err(Unavailable { crash: Some(next), .. }) = third.await.unwrap() else { panic!("its failure") };
+        assert_ne!(next.worker, crash.worker);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A start that fails for another reason (Lambda's, the runtime's own) is tried again as
+    /// before: the request waits for a worker until `acquire_timeout`.
+    #[tokio::test]
+    async fn other_failed_starts_keep_the_request_waiting() {
+        let (spawner, dir) = failing_spawner(0.05, "");
+        let pool = Pool::new(PoolConfig { acquire_timeout: Duration::from_millis(400), ..single() }, spawner);
+        tokio::spawn(pool.clone().reap());
+        let started = Instant::now();
+        let Err(unavailable) = pool.acquire("/a", &[], false).await else { panic!("no worker") };
+        assert!(unavailable.crash.is_none());
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

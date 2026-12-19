@@ -162,15 +162,68 @@ export async function transform(buffer, { width, quality, type }) {
 // The fetch elsewhere goes anywhere on the internet, never to this machine or a private network:
 // the Lambda runtime API listens on 127.0.0.1:9001 over plain HTTP. Every name is resolved here,
 // refused if any of its addresses is private, and connected to at the address checked, so a name
-// can't change its answer in between (deploy/screenshot's guard, pinned).
-export const isPrivate = (ip) => {
-  const v4 = ip.replace(/^::ffff:/i, '')
-  if (net.isIPv4(v4)) {
-    const [a, b] = v4.split('.').map(Number)
-    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224
+// can't change its answer in between (deploy/screenshot's guard, pinned). The ranges match the
+// notifier's webhook guard (deploy/notify/lib.mjs), IPv6 embeddings included: an address written
+// as IPv6 is checked as the IPv4 address it stands for.
+const privateV4 = (a, b, c) =>
+  a === 0 || a === 10 || a === 127 || a >= 224 ||
+  (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+  (a === 100 && b >= 64 && b <= 127) || (a === 192 && b === 0 && c === 0) || (a === 192 && b === 0 && c === 2) ||
+  (a === 192 && b === 88 && c === 99) || (a === 198 && (b === 18 || b === 19)) ||
+  (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113)
+
+const segments6 = (x) => {
+  // A dotted-quad tail stands for the last two segments.
+  const dotted = /:(\d+\.\d+\.\d+\.\d+)$/.exec(x)
+  if (dotted) {
+    const [a, b, c, d] = dotted[1].split('.').map(Number)
+    x = `${x.slice(0, dotted.index)}:${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`
   }
-  const x = ip.toLowerCase()
-  return x === '::' || x === '::1' || /^f[cd]/.test(x) || /^fe[89ab]/.test(x) || x.startsWith('::ffff:') || x.startsWith('64:ff9b:')
+  const [head, tail] = x.split('::')
+  const parse = (s) => (s ? s.split(':').filter(Boolean).map((p) => parseInt(p, 16)) : [])
+  const h = parse(head)
+  const t = tail === undefined ? [] : parse(tail)
+  if (tail === undefined) return h.length === 8 ? h : null
+  const missing = 8 - h.length - t.length
+  return missing >= 0 && h.every((v) => Number.isInteger(v)) && t.every((v) => Number.isInteger(v)) ? [...h, ...Array(missing).fill(0), ...t] : null
+}
+
+export const isPrivate = (ip) => {
+  const raw = String(ip)
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(raw)
+  if (mapped) {
+    const [a, b, c] = mapped[1].split('.').map(Number)
+    return privateV4(a, b, c)
+  }
+  if (net.isIPv4(raw)) {
+    const [a, b, c] = raw.split('.').map(Number)
+    return privateV4(a, b, c)
+  }
+  if (!net.isIPv6(raw)) return true
+  const s = segments6(raw.toLowerCase())
+  if (!s) return true
+  if (s.slice(0, 4).every((v) => v === 0)) {
+    // In ::/64 only the IPv4-mapped ::ffff:0:0/96 (hex form) and the old IPv4-compatible ::/96
+    // stand for a real address: judge the embedded IPv4. The rest of ::/64 (the translated
+    // ::ffff:0:0:0/96 included, e.g. ::ffff:0:a9fe:a9fe) is refused, as the old check did.
+    if (s[4] !== 0 || (s[5] !== 0 && s[5] !== 0xffff)) return true
+    if (s[6] === 0 && (s[7] === 0 || s[7] === 1)) return true // :: and ::1
+    return privateV4(s[6] >> 8, s[6] & 255, s[7] >> 8)
+  }
+  if (s[0] === 0x64 && s[1] === 0xff9b) {
+    if (s[2] === 1) return true // 64:ff9b:1::/48 (local-use NAT64)
+    if (s[2] === 0 && s[3] === 0 && s[4] === 0 && s[5] === 0) return privateV4(s[6] >> 8, s[6] & 255, s[7] >> 8)
+    return true
+  }
+  return (
+    (s[0] === 0x100 && s[1] === 0 && s[2] === 0 && s[3] === 0) || // 100::/64 (discard)
+    (s[0] === 0x2001 && (s[1] & 0xfe00) === 0) || // 2001::/23 (Teredo, benchmarking, ORCHID…)
+    (s[0] === 0x2001 && s[1] === 0xdb8) || // 2001:db8::/32 (documentation)
+    s[0] === 0x2002 || // 2002::/16 (6to4: embeds an IPv4)
+    (s[0] & 0xfe00) === 0xfc00 || // fc00::/7 (unique local)
+    (s[0] & 0xffc0) === 0xfe80 || // fe80::/10 (link-local)
+    (s[0] & 0xff00) === 0xff00 // ff00::/8 (multicast)
+  )
 }
 
 async function publicAddress(host) {

@@ -69,6 +69,9 @@ pub struct Images {
     /// The install's one store of optimized images (`images/`), in the home bucket.
     kept: Arc<Statics>,
     configs: Mutex<HashMap<String, ConfigSlot>>,
+    /// Config loads under way, by id: concurrent first requests share one fetch
+    /// and one compile.
+    config_flights: Mutex<HashMap<String, Arc<OnceCell<Option<Arc<Compiled>>>>>>,
     memory: Mutex<Lru<Arc<Optimized>>>,
     /// Misses being made now, by result key: later requests for the same wait for the first.
     flights: Mutex<HashMap<String, Arc<OnceCell<Result<Arc<Optimized>, Failure>>>>>,
@@ -199,7 +202,7 @@ fn yes() -> bool {
 
 impl Images {
     pub fn new(store: Arc<Statics>, kept: Arc<Statics>, optimizer: Optimizer, memory_bytes: usize) -> Self {
-        Self { store, kept, configs: Mutex::new(HashMap::new()), memory: Mutex::new(Lru::new(memory_bytes)), flights: Mutex::new(HashMap::new()), optimizer }
+        Self { store, kept, configs: Mutex::new(HashMap::new()), config_flights: Mutex::new(HashMap::new()), memory: Mutex::new(Lru::new(memory_bytes)), flights: Mutex::new(HashMap::new()), optimizer }
     }
 
     /// A deployment's settings, compiled once (they never change: they're named by content).
@@ -209,9 +212,34 @@ impl Images {
             Some(ConfigSlot::Failed(at)) if at.elapsed() < RETRY_FAILED => return None,
             _ => {}
         }
+        let cell = {
+            let mut flights = self.config_flights.lock().unwrap();
+            flights.entry(id.to_owned()).or_default().clone()
+        };
+        let got = cell.get_or_init(|| self.load_config(id)).await.clone();
+        let mut flights = self.config_flights.lock().unwrap();
+        if flights.get(id).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+            flights.remove(id);
+        }
+        got
+    }
+
+    async fn load_config(&self, id: &str) -> Option<Arc<Compiled>> {
         let key = images_key(id);
         let loaded = match self.store.object(&key).await {
-            Ok(bytes) => serde_json::from_slice::<ImagesConfig>(&bytes).map_err(|e| e.to_string()).and_then(Compiled::new),
+            // Compiling the patterns (regexes) is the expensive part: off the
+            // request threads, as routing programs already are.
+            Ok(bytes) => {
+                let compiled = tokio::task::spawn_blocking(move || -> Result<Compiled, String> {
+                    let config: ImagesConfig = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                    Compiled::new(config)
+                })
+                .await;
+                match compiled {
+                    Ok(loaded) => loaded,
+                    Err(e) => Err(e.to_string()),
+                }
+            }
             Err(e) => Err(e),
         };
         let mut configs = self.configs.lock().unwrap();

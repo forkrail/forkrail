@@ -196,7 +196,11 @@ fn count(keep: KeepWarm, busiest: &Busiest, hour: u64) -> usize {
 /// A deployment nobody has asked for in `unused_after` is paused: no rounds until its next
 /// request (which this router sees in its pool) or until production moves to a new deployment.
 fn due(kept: &mut HashMap<Key, Kept>, remembered: &HashMap<Key, Busiest>, targets: Vec<Target>, now: Instant, hour: u64, every: Duration, unused_after: Duration) -> Vec<(Target, usize)> {
-    kept.retain(|(deployment, region), _| targets.iter().any(|t| t.deployment == *deployment && t.region == *region));
+    // One set lookup per kept deployment, not one scan of every target per kept
+    // deployment: at thousands of deployments the scan is millions of string
+    // compares a second, every second.
+    let wanted: HashSet<(&str, &str)> = targets.iter().map(|t| (t.deployment.as_str(), t.region.as_str())).collect();
+    kept.retain(|(deployment, region), _| wanted.contains(&(deployment.as_str(), region.as_str())));
     let mut rounds = Vec::new();
     for target in targets {
         let key = (target.deployment.clone(), target.region.clone());

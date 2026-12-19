@@ -158,6 +158,8 @@ deploy/aws/test-env.sh logs my-api "10 min ago"
 
 Everything the app prints (`print`, tracebacks, whatever its middlewares log) goes to the router's log on its EC2 instance, as it went to Vercel's logs before. Check what your app prints before sending real traffic.
 
+An app that can't start (an import error, a variable it needs that isn't set, a server that never listens) is answered `500 FUNCTION_INVOCATION_FAILED` as soon as its start fails, and so is every request in the next few seconds, while the router waits before starting it again (at most 5 s). Its last output (the runtime keeps its last 20 lines) goes into the deployment's log once per failed start, on the first request answered with it. Changed variables take effect at the next deploy.
+
 ### APIs that need their own IP per request
 
 By default forkrail runs concurrent compute: the router packs many requests onto each worker (up to 10), so requests in flight at the same time share one Lambda environment and one outbound IP. An API that needs each concurrent request to leave from its own IP (to spread calls to an upstream across addresses, say) should turn concurrent compute off and run one request per worker instead: classic Lambda, or a Vercel project with fluid compute off. Say so in `vercel.json` with `fluid`, Vercel's key for its own version of this, which Vercel reads too:

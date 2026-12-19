@@ -132,7 +132,21 @@ test('the fetch elsewhere refuses this machine and private networks before conne
   for (const ip of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', 'fd00::1', '::ffff:127.0.0.1']) {
     assert.equal(isPrivate(ip), true, ip)
   }
+  // The rest of the special ranges, IPv6 embeddings included (as deploy/notify blocks).
+  for (const ip of [
+    '192.0.0.192', '192.0.2.9', '192.88.99.1', '198.18.0.5', '198.51.100.9', '203.0.113.9', '224.0.0.1',
+    '::', 'fe80::1', 'ff02::1', '100::1', '2001:db8::1', '2001::1', '2002:a9fe:a9fe::1',
+    '64:ff9b::a9fe:a9fe', '64:ff9b:1::1', '::ffff:a9fe:a9fe', '::127.0.0.1',
+    // The translated form ::ffff:0:0:0/96 and the rest of ::/64 stay refused, public IPv4 inside or not.
+    '::ffff:0:a9fe:a9fe', '::ffff:0:808:808', '0:0:0:0:ffff:0:7f00:1', '::1:0:0:1',
+  ]) {
+    assert.equal(isPrivate(ip), true, ip)
+  }
   for (const ip of ['8.8.8.8', '1.1.1.1', '2606:4700::1111']) assert.equal(isPrivate(ip), false, ip)
+  // Just outside the blocked ranges stays public (embeddings of public IPv4 included).
+  for (const ip of ['172.32.0.1', '100.128.0.1', '198.20.0.1', '2001:4860:4860::8888', '64:ff9b::808:808', '::808:808', '::ffff:808:808']) {
+    assert.equal(isPrivate(ip), false, ip)
+  }
   for (const url of ['http://127.0.0.1:9001/2018-06-01/runtime/invocation/next', 'http://localhost/a.png', 'http://[::1]/a.png', 'http://169.254.169.254/latest/meta-data']) {
     await assert.rejects(fetchRemote(url), (e) => e.code === 'OPTIMIZED_EXTERNAL_IMAGE_REQUEST_FAILED', url)
   }

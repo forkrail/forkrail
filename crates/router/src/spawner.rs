@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use aws_sdk_lambda::error::DisplayErrorContext;
 use aws_sdk_lambda::primitives::Blob;
 use aws_sdk_lambda::types::InvocationType;
-use forkrail_common::{InvokePayload, LOCAL_PAYLOAD_ENV, WarmReport, WarmRequest, WorkerReport};
+use forkrail_common::{APP_START_FAILED, InvokePayload, LOCAL_PAYLOAD_ENV, WarmReport, WarmRequest, WorkerReport};
 use tokio::process::Command;
 use tracing::{info, warn};
 
@@ -70,12 +70,37 @@ pub struct InvokeFailure {
     /// Lambda refused to start it: the function's reserved concurrency or the account limit.
     pub throttled: bool,
     pub message: String,
+    /// The app couldn't start: the runtime's words for why, the app's last output among them.
+    /// The deployment's fault, not the router's or Lambda's, so trying again won't help.
+    pub app: Option<String>,
 }
 
 impl InvokeFailure {
     fn other(message: impl ToString) -> Self {
-        Self { throttled: false, message: message.to_string() }
+        Self { throttled: false, message: message.to_string(), app: None }
     }
+
+    /// An invocation that returned an error: `kind` is Lambda's word for it (`Unhandled`), `body`
+    /// the runtime's `{"errorType", "errorMessage"}`.
+    fn returned(kind: &str, body: &str) -> Self {
+        Self { throttled: false, message: format!("{kind}: {body}"), app: app_failed(body) }
+    }
+}
+
+/// What a runtime said when its app couldn't start, from its error's body. Runtimes before
+/// 2026-12-13 have no `errorType` of their own for it: their words for it do.
+fn app_failed(body: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Diagnostic {
+        #[serde(default)]
+        error_type: String,
+        #[serde(default)]
+        error_message: String,
+    }
+    let d: Diagnostic = serde_json::from_str(body).ok()?;
+    let older = [". The app's last output:\n", ". The functions' last output:\n"].iter().any(|said| d.error_message.contains(said));
+    (d.error_type == APP_START_FAILED || older).then_some(d.error_message)
 }
 
 impl Spawner {
@@ -143,10 +168,11 @@ async fn invoke_lambda(
         .map_err(|e| InvokeFailure {
             throttled: e.as_service_error().is_some_and(|e| e.is_too_many_requests_exception()),
             message: DisplayErrorContext(&e).to_string(),
+            app: None,
         })?;
     let body = out.payload().map(|b| String::from_utf8_lossy(b.as_ref()).into_owned()).unwrap_or_default();
     match out.function_error() {
-        Some(kind) => Err(InvokeFailure::other(format!("{kind}: {body}"))),
+        Some(kind) => Err(InvokeFailure::returned(kind, &body)),
         None => Ok(body),
     }
 }
@@ -169,7 +195,35 @@ async fn run_local(bin: &PathBuf, env: &[(String, String)], isolated: bool, json
         .map_err(InvokeFailure::other)?;
     let out = child.wait_with_output().await.map_err(InvokeFailure::other)?;
     if !out.status.success() {
+        // An app that couldn't start: the runtime printed the error as Lambda would return it.
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let printed = printed.trim();
+        if printed.starts_with('{') {
+            return Err(InvokeFailure::returned("Unhandled", printed));
+        }
         return Err(InvokeFailure::other(format!("runtime exited with {}", out.status)));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_app_that_could_not_start_is_told_from_other_failures() {
+        // Runtimes since 2026-12-13 name it.
+        let named = r#"{"errorType":"AppStartFailed","errorMessage":"starting python3: No such file"}"#;
+        assert_eq!(InvokeFailure::returned("Unhandled", named).app.as_deref(), Some("starting python3: No such file"));
+        // Older ones say it in their words, with the app's output.
+        let older = r#"{"errorType":"&alloc::boxed::Box<dyn core::error::Error + core::marker::Send + core::marker::Sync>","errorMessage":"app exited before listening for HTTP (exit status: 1). The app's last output:\n  File \"/var/task/app/api/main.py\", line 19, in <module>\nKeyError: 'TOKEN'"}"#;
+        let app = InvokeFailure::returned("Unhandled", older).app.expect("the app's failure");
+        assert!(app.ends_with("KeyError: 'TOKEN'"));
+        let functions = r#"{"errorType":"x","errorMessage":"the functions weren't all listening for HTTP after 9s. The functions' last output:\n"}"#;
+        assert!(InvokeFailure::returned("Unhandled", functions).app.is_some());
+        // Not the app's: the tunnel, a payload, something that isn't the runtime's JSON.
+        for body in [r#"{"errorType":"x","errorMessage":"dialing the router: connection refused"}"#, "Task timed out after 900.00 seconds", ""] {
+            assert!(InvokeFailure::returned("Unhandled", body).app.is_none(), "{body}");
+        }
+    }
 }

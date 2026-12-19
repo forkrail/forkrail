@@ -321,16 +321,21 @@ impl Sink {
     }
 
     fn row(&self, table: Table, room: usize, write: impl FnOnce(&mut Vec<u8>)) {
+        // Serialize outside the lock: the write closure runs serde_json per
+        // field, and holding the buffer lock through it serialised every
+        // worker's log lines behind one another's escaping. The limit is
+        // checked on the built row's actual size under the lock.
+        let mut built = Vec::with_capacity(room);
+        write(&mut built);
         let full = {
             let mut buffer = self.buffers[table as usize].lock().unwrap();
             // The sender empties this every tick; only a stalled sender lets it grow so far.
-            if buffer.len() + room > MEMORY_LIMIT {
+            if buffer.len() + built.len() > MEMORY_LIMIT {
                 drop(buffer);
                 self.stats.dropped_rows.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            buffer.reserve(room);
-            write(&mut buffer);
+            buffer.extend_from_slice(&built);
             buffer.len() >= FLUSH_BYTES
         };
         self.stats.rows.fetch_add(1, Ordering::Relaxed);

@@ -97,7 +97,7 @@ role() {
     --arg webtable "arn:aws:dynamodb:$STATE_REGION:$ACCOUNT:table/forkrail-web" \
     --arg ddb "dynamodb.$STATE_REGION.amazonaws.com" \
     --arg notify "arn:aws:lambda:$STATE_REGION:$ACCOUNT:function:forkrail-notify" \
-    --arg ownfunctions "arn:aws:lambda:*:$ACCOUNT:function:forkrail-*" \
+    --arg acct "$ACCOUNT" \
     '{Version: "2012-10-17", Statement: [
       {Sid: "State", Effect: "Allow", Action: "s3:GetObject", Resource: $state},
       # The notifier (deploy/install/notify.yaml): test emails and deliveries, address checks, its
@@ -159,7 +159,17 @@ role() {
         "cloudwatch:GetMetricStatistics", "cloudwatch:DescribeAlarms", "cloudwatch:ListMetrics",
         "kms:ListAliases", "route53:GetHealthCheck", "ecr:DescribeImages"]},
       # The functions of forkrail itself, whose memory the usage page prices (web/src/server/costs.ts).
-      {Sid: "OwnFunctions", Effect: "Allow", Action: "lambda:GetFunctionConfiguration", Resource: $ownfunctions},
+      # Named, never forkrail-app-*: GetFunctionConfiguration answers env vars in plaintext.
+      {Sid: "OwnFunctions", Effect: "Allow", Action: "lambda:GetFunctionConfiguration", Resource: [
+        ("arn:aws:lambda:*:\($acct):function:forkrail-control"),
+        ("arn:aws:lambda:*:\($acct):function:forkrail-notify"),
+        ("arn:aws:lambda:*:\($acct):function:forkrail-guard"),
+        ("arn:aws:lambda:*:\($acct):function:forkrail-cost-tags"),
+        ("arn:aws:lambda:*:\($acct):function:forkrail-image"),
+        ("arn:aws:lambda:*:\($acct):function:forkrail-builder"),
+        ("arn:aws:lambda:*:\($acct):function:forkrail-builder-large"),
+        ("arn:aws:lambda:*:\($acct):function:forkrail-screenshot"),
+        ("arn:aws:lambda:*:\($acct):function:forkrail-app-forkrail-web")]},
       # The usage page shares the free allowances with whatever else runs in the account: the
       # accounts use of their kinds each day, from its bill (web/src/server/account-use.ts). Cost
       # Explorer has no resources to name; it reads the whole bill, a call a day at $0.01.

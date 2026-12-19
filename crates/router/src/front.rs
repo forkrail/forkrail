@@ -1,6 +1,7 @@
 //! Requests that come through CloudFront (`FORKRAIL_CLOUDFRONT_SECRET`), for installs that put a
 //! CloudFront distribution in front of their routers. Off by default: without a secret nothing
-//! here reads, changes or removes anything, and the router behaves as it always has.
+//! is trusted, but the edge headers are still taken off: a client must not be able to hand an
+//! app a made-up viewer on an install that has no distribution at all.
 //!
 //! The distribution has one origin, the routers' own name (`origin.forkrail.com`), so every app
 //! shares the same warm connections from each edge. Its viewer-request function puts the viewer's
@@ -121,7 +122,9 @@ impl Front {
     /// The viewer of a request through CloudFront, with its host and JA4 put back as the viewer
     /// sent them; None for anyone else's. Either way the edge's headers are taken off.
     pub fn take<B>(&self, req: &mut Request<B>, peer: SocketAddr) -> Option<Viewer> {
-        let secret = self.secret.as_deref()?;
+        // The edge headers come off whether or not a secret is set (below): with
+        // none set nothing is trusted, but a client's made-up viewer headers
+        // must still never reach the app.
         let headers = req.headers_mut();
         let presented = headers.remove(SECRET_HEADER);
         let host = headers.remove(HOST_HEADER);
@@ -135,6 +138,7 @@ impl Front {
         for name in theirs {
             headers.remove(name);
         }
+        let secret = self.secret.as_deref()?;
         let trusted = presented.is_some_and(|p| constant_time_eq(p.as_bytes(), secret)) && self.from_an_edge(peer.ip());
         let addr = address.filter(|_| trusted)?;
         if let Some(host) = host.as_ref().and_then(|h| h.to_str().ok()).and_then(viewer_host) {
@@ -315,13 +319,19 @@ mod tests {
     }
 
     #[test]
-    fn off_changes_nothing() {
+    fn off_trusts_nothing_but_still_strips_the_edge_headers() {
         let front = Front::default();
         assert!(!front.enabled());
         let mut req = through_cloudfront(&[]);
-        let before = req.headers().clone();
         assert_eq!(front.take(&mut req, edge()), None);
-        assert_eq!(req.headers(), &before);
+        // The made-up viewer goes, everything else (host included) is untouched:
+        // an app on an install without CloudFront must not see client-forged
+        // x-forkrail-viewer/host headers.
+        for gone in [SECRET_HEADER, HOST_HEADER, JA4_HEADER, "cloudfront-viewer-address", "cloudfront-viewer-country"] {
+            assert!(!req.headers().contains_key(gone), "{gone}");
+        }
+        assert_eq!(req.headers()["host"], "origin.forkrail.com");
+        assert_eq!(req.headers()["accept"], "application/json");
         assert!(!front.is_edge(edge().ip()));
         assert!(Front::new("short").is_none());
     }

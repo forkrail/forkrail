@@ -23,8 +23,8 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use forkrail_common::{EndReason, InvokePayload, LOCAL_PAYLOAD_ENV, WARM_HOLD_MAX_MS, WarmReport, WarmRequest, random_hex};
-use lambda_runtime::{Error, LambdaEvent, service_fn};
+use forkrail_common::{APP_START_FAILED, EndReason, InvokePayload, LOCAL_PAYLOAD_ENV, WARM_HOLD_MAX_MS, WarmReport, WarmRequest, random_hex};
+use lambda_runtime::{Diagnostic, Error, LambdaEvent, service_fn};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -92,7 +92,14 @@ async fn main() -> Result<(), Error> {
             return Ok(());
         }
         let payload: InvokePayload = serde_json::from_str(&raw)?;
-        let app = current_app(&supervisor).await?;
+        let app = match current_app(&supervisor).await {
+            Ok(app) => app,
+            // As Lambda's answer would say it, for the router's local spawner; then exits with 1.
+            Err(e) => {
+                println!("{}", serde_json::to_string(&app_start_failed(&e))?);
+                return Err(e);
+            }
+        };
         let report = worker::run(payload, SystemTime::now() + LOCAL_TIMEOUT, app).await?;
         println!("{}", serde_json::to_string(&report)?);
         return Ok(());
@@ -102,21 +109,28 @@ async fn main() -> Result<(), Error> {
         let supervisor = supervisor.clone();
         async move {
             if let Some(request) = warm_request(&event.payload) {
-                return Ok(serde_json::to_value(warm(&supervisor, &request).await)?);
+                return Ok(serde_json::to_value(warm(&supervisor, &request).await).map_err(Error::from)?);
             }
             let deadline = event.context.deadline();
-            let payload: InvokePayload = serde_json::from_value(event.payload)?;
-            let report = worker::run(payload, deadline, current_app(&supervisor).await?).await?;
+            let payload: InvokePayload = serde_json::from_value(event.payload).map_err(Error::from)?;
+            let app = current_app(&supervisor).await.map_err(|e| app_start_failed(&e))?;
+            let report = worker::run(payload, deadline, app).await?;
             if let (EndReason::AppExited, Some(supervisor)) = (report.end_reason, &supervisor) {
                 // Restart now rather than in the next invocation, which then starts warm.
                 if let Err(e) = supervisor.ready().await {
                     warn!(error = %e, "app failed to restart");
                 }
             }
-            Ok::<_, Error>(serde_json::to_value(report)?)
+            Ok::<_, Diagnostic>(serde_json::to_value(report).map_err(Error::from)?)
         }
     }))
     .await
+}
+
+/// The invocation's error when the app couldn't start: named so the router tells it from a
+/// failure of its own (`APP_START_FAILED`).
+fn app_start_failed(error: &Error) -> Diagnostic {
+    Diagnostic { error_type: APP_START_FAILED.to_owned(), error_message: error.to_string() }
 }
 
 /// The payload as a warm request, if it is one.

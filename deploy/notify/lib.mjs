@@ -107,9 +107,10 @@ for (const [net4, bits] of [
   ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4],
 ]) blocked.addSubnet(net4, bits, 'ipv4')
 // (Not ::ffff:0:0/96: Node matches IPv4 addresses against IPv6 rules in that form, so it would
-// refuse them all. An IPv4 address written as IPv6 is checked as itself instead, below.)
+// refuse them all. An IPv4 address written as IPv6 is checked as itself instead, below. The
+// translated ::ffff:0:0:0/96, e.g. ::ffff:0:a9fe:a9fe, is never a real destination: refused.)
 for (const [net6, bits] of [
-  ['::', 128], ['::1', 128], ['64:ff9b::', 96], ['64:ff9b:1::', 48], ['100::', 64],
+  ['::', 128], ['::1', 128], ['::ffff:0:0:0', 96], ['64:ff9b::', 96], ['64:ff9b:1::', 48], ['100::', 64],
   ['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8],
 ]) blocked.addSubnet(net6, bits, 'ipv6')
 

@@ -40,7 +40,7 @@ use tracing::{debug, info, warn};
 
 use crate::BoxError;
 use crate::logs::LogLimiter;
-use crate::pool::{Lease, Pool};
+use crate::pool::{Lease, Pool, Unavailable};
 use crate::firewall::{Firewalls, Judged};
 use forkrail_common::firewall::{ApiCheck, Decision};
 use crate::protection::{self, Access, Guard};
@@ -181,8 +181,8 @@ static PLAIN_STATIC: std::sync::LazyLock<Arc<Engine>> = std::sync::LazyLock::new
 /// values masked in the access log: `api_key`, `accessToken`, `X-Amz-Signature`, but not `keyword`.
 /// `verifier` is OAuth's (`oauth_verifier`, `code_verifier`), `share` a share link's token
 /// (`_vercel_share`).
-const SECRET_PARAMS: [&str; 15] =
-    ["key", "token", "secret", "password", "passwd", "signature", "sig", "auth", "credential", "credentials", "session", "jwt", "bypass", "verifier", "share"];
+const SECRET_PARAMS: [&str; 19] =
+    ["key", "token", "secret", "password", "passwd", "pwd", "signature", "sig", "auth", "credential", "credentials", "session", "sessionid", "jwt", "bypass", "bearer", "verifier", "share", "passphrase"];
 /// And these, as whole names: an OAuth sign-in's `code` (GitHub's, the dashboard's own, any app's)
 /// signs in whoever holds it with the verifier they began the sign-in with, so a team member who
 /// read it in the logs could finish an owner's sign-in as their own; a one-time password; SAML's
@@ -822,6 +822,13 @@ async fn exchange(
             Ok(Err(_)) if crate::budgets::paused(&log.project).is_some() => {
                 let response = paused_response(&head.headers, &log.request_id);
                 return answer(client, log.finish_now(response, "paused"));
+            }
+            // The app couldn't start: said at once, and why goes into the log, for this request.
+            Ok(Err(Unavailable { crash: Some(crash), .. })) => {
+                crash.log(Some(&log.request_id));
+                log.worker = Some(crash.worker.clone());
+                let response = start_failed_response(&head.headers, &log.request_id);
+                return answer(client, log.finish_now(response, "app_failed"));
             }
             Ok(Err(unavailable)) => return answer(client, log.finish_now(service_unavailable(unavailable.retry_after), "unavailable")),
             Err(_) => return answer(client, log.finish_now(timed_out(), "timeout")),
@@ -3600,6 +3607,12 @@ fn paused_response(request: &HeaderMap, request_id: &str) -> Response<ResponseBo
     response
 }
 
+/// The app couldn't start (`pool::Crash`), as Vercel says a function crashed: why is in the
+/// deployment's log, never in the answer.
+fn start_failed_response(request: &HeaderMap, request_id: &str) -> Response<ResponseBody> {
+    error_page(request, request_id, StatusCode::INTERNAL_SERVER_ERROR, "FUNCTION_INVOCATION_FAILED", "The app couldn't start.", Icon::Failed)
+}
+
 /// No deployment answers for the host.
 fn not_found_response(request: &HeaderMap, request_id: &str) -> Response<ResponseBody> {
     error_page(request, request_id, StatusCode::NOT_FOUND, "DEPLOYMENT_NOT_FOUND", "The deployment could not be found.", Icon::Unknown)
@@ -3609,6 +3622,7 @@ fn not_found_response(request: &HeaderMap, request_id: &str) -> Response<Respons
 enum Icon {
     Paused,
     Unknown,
+    Failed,
 }
 
 /// An error as `coded` says it, or for a browser as a small page of its own (`error.html`:
@@ -3623,6 +3637,7 @@ fn error_page(request: &HeaderMap, request_id: &str, status: StatusCode, code: &
         let icon = match icon {
             Icon::Paused => "<i></i><i></i>",
             Icon::Unknown => "<b>?</b>",
+            Icon::Failed => "<b>!</b>",
         };
         let page = PAGE
             .replace("@STATUS@", status.as_str())
@@ -3764,7 +3779,10 @@ pub(crate) fn mask_query(query: &str) -> String {
 }
 
 fn secret_param(name: &str) -> bool {
-    let name: String = name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    // Decode first: `%74oken` is `token` to every downstream reader, and the
+    // filter below would otherwise read it as `74oken` and wave it through.
+    let decoded = forkrail_common::rules::convert::percent_decode(name);
+    let name: String = decoded.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
     SECRET_PARAMS.iter().any(|s| name.ends_with(s)) || SECRET_NAMES.contains(&name.as_str())
 }
 
@@ -3919,6 +3937,9 @@ fn platform_only(name: &str) -> bool {
         // A schedule's run: its cron expression and the CloudEvent fields only Vercel's scheduler
         // sets (other CloudEvents keep the standard `ce-` ones).
         || name.starts_with("ce-vss")
+        // Analytics' server-side `track` marker (`insights.rs`): the router reads it on
+        // the way in; an app must not be trusted with a client's copy of it either.
+        || name == "x-va-server"
         || matches!(name, "x-now-route-matches" | "x-matched-path" | "x-forkrail-cron-schedule")
 }
 
@@ -4203,7 +4224,7 @@ mod tests {
 
     #[test]
     fn platform_headers_come_from_the_router_alone() {
-        for spoofed in ["x-vercel-forwarded-for", "x-vercel-id", "x-vercel-ip-country", "x-vercel-deployment-url", "x-middleware-subrequest", "x-middleware-rewrite", "x-now-route-matches", "x-matched-path"] {
+        for spoofed in ["x-vercel-forwarded-for", "x-vercel-id", "x-vercel-ip-country", "x-vercel-deployment-url", "x-middleware-subrequest", "x-middleware-rewrite", "x-now-route-matches", "x-matched-path", "x-va-server"] {
             assert!(platform_only(spoofed), "{spoofed}");
         }
         for kept in ["x-vercel-protection-bypass", "x-vercel-set-bypass-cookie", "x-vercel-rate-limit-key", "x-forwarded-proto", "x-custom", "authorization"] {
@@ -4867,6 +4888,8 @@ mod tests {
         // An OAuth callback: the code signs in whoever holds it with their own verifier.
         assert_eq!(mask_query("code=4f1c2b&state=n0nce.preview.example"), "code=REDACTED&state=n0nce.preview.example");
         assert_eq!(mask_query("oauth_verifier=v&Code=c&zipcode=02139&otp=123456"), "oauth_verifier=REDACTED&Code=REDACTED&zipcode=02139&otp=REDACTED");
+        // Percent-encoded and less common spellings are secrets to downstream readers too.
+        assert_eq!(mask_query("%74oken=abc&session_id=x&bearer=y&pwd=z&passphrase=w"), "%74oken=REDACTED&session_id=REDACTED&bearer=REDACTED&pwd=REDACTED&passphrase=REDACTED");
         assert_eq!(mask_query("_vercel_share=jwt&SAMLResponse=PHNhbWw%2B"), "_vercel_share=REDACTED&SAMLResponse=REDACTED");
         assert_eq!(mask_url("https://dash.example/auth/github/callback?code=abc&state=s#x"), "https://dash.example/auth/github/callback?code=REDACTED&state=s");
         assert_eq!(truncate("héllo", 2), "h");
