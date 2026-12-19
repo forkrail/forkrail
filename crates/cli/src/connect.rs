@@ -53,15 +53,17 @@ use crate::fetch::{Http, Status as HttpStatus};
 use crate::github::{self, App};
 use crate::package::TempDir;
 use crate::remote::{self, Launched, PublishOptions, Start, Started};
+use crate::source::BuildSource;
 use crate::secrets::Secrets;
 use crate::state::{self, DeploymentRecord, EnvTarget, GitCommit, GitLink, HookRef, Project, Settings, Status, Target, Via, now_ms, now_rfc3339, now_secs};
 use crate::lambda;
 use crate::storage;
 use crate::vercel;
 
-/// A repository's files at one commit, zipped by GitHub, at most. A build's source may be 1 GB
-/// (source.rs); this is what the control function has room to unpack and zip again.
-const MAX_ARCHIVE_BYTES: u64 = 256 << 20;
+/// The whole commit, before selecting a project or applying its ignore files. Directories
+/// count here too. The build's filtered source has its own limits (source.rs).
+const MAX_ARCHIVE_ENTRIES: usize = 200_000;
+const ARCHIVE_MIB_ENV: &str = "FORKRAIL_GITHUB_ARCHIVE_MIB";
 /// How long a list of repositories is kept before GitHub is asked again.
 const REPOS_FOR_MS: u64 = 60_000;
 /// Repositories read per installation at most (GitHub gives 100 a page).
@@ -74,6 +76,16 @@ const MAX_DESCRIPTION: usize = 140;
 const COMMENT_PAGES: u32 = 10;
 /// Deployments looked through, newest first, for a branch's newest.
 const BRANCH_LOOKBACK: usize = 40;
+
+/// Downloaded and unpacked bytes for the control function's two storage sizes (control.yaml).
+/// Older installations have no setting and 2 GiB of temporary storage.
+fn archive_limits(mib: Option<&str>) -> Result<(u64, u64)> {
+    match mib {
+        None | Some("256") => Ok((256 << 20, 1 << 30)),
+        Some("512") => Ok((512 << 20, 2 << 30)),
+        Some(_) => bail!("{ARCHIVE_MIB_ENV} must be 256 or 512"),
+    }
+}
 
 /// GitHub refused a request: its status and what it said.
 #[derive(Debug)]
@@ -394,19 +406,22 @@ impl Api {
 
     /// The repository's files at commit `sha`, unpacked under `tmp`: the folder holding them.
     async fn fetch(&self, token: &str, repo_id: u64, sha: &str, tmp: &Path) -> Result<PathBuf> {
+        let (max_archive_bytes, max_unpacked_bytes) = archive_limits(std::env::var(ARCHIVE_MIB_ENV).ok().as_deref())?;
         let zip = tmp.join("repo.zip");
         let url = format!("{}/repositories/{repo_id}/zipball/{sha}", self.base);
         let authorization = format!("Bearer {token}");
         let headers = [("accept", "application/vnd.github+json"), ("x-github-api-version", "2022-11-28"), ("authorization", authorization.as_str())];
         self.http
-            .download(&url, &headers, &zip, MAX_ARCHIVE_BYTES)
+            .download(&url, &headers, &zip, max_archive_bytes)
             .await
             .map_err(explain)
-            .with_context(|| format!("downloading the commit's files (at most {} MB zipped)", MAX_ARCHIVE_BYTES >> 20))?;
+            .with_context(|| format!("downloading the commit's files (at most {} MiB zipped)", max_archive_bytes >> 20))?;
         let out = tmp.join("repo");
         let (from, to) = (zip.clone(), out.clone());
-        tokio::task::spawn_blocking(move || remote::unzip(&from, &to)).await.context("unpacking the commit's files")??;
-        let _ = std::fs::remove_file(&zip);
+        tokio::task::spawn_blocking(move || remote::unzip_limited(&from, &to, MAX_ARCHIVE_ENTRIES, max_unpacked_bytes))
+            .await
+            .context("unpacking the commit's files")??;
+        std::fs::remove_file(&zip).context("freeing space for the build's source")?;
         top_folder(&out)
     }
 
@@ -563,8 +578,14 @@ fn environment(project: &str, target: Target) -> String {
     }
 }
 
-/// A [`HttpStatus`] from GitHub as a [`Refused`], with GitHub's own message.
+/// Explain an oversized GitHub archive or turn a [`HttpStatus`] into a [`Refused`].
 fn explain(e: anyhow::Error) -> anyhow::Error {
+    if e.is::<crate::fetch::DownloadTooLarge>() {
+        return anyhow::anyhow!(
+            "the GitHub ZIP exceeds forkrail's limit. The download covers the whole repository before the project root or .vercelignore applies. \
+             For a self-contained app, try `forkrail deploy DIR --project NAME` from a clean checkout."
+        );
+    }
     let Some(HttpStatus(status, text)) = e.downcast_ref::<HttpStatus>() else { return e };
     // The text is the start of GitHub's JSON, which may be cut short.
     let message = serde_json::from_str::<Value>(text)
@@ -664,8 +685,13 @@ fn top_folder(out: &Path) -> Result<PathBuf> {
 }
 
 /// The project's folder in the unpacked repository.
-fn project_dir(top: &Path, root: Option<&str>) -> Result<PathBuf> {
+pub(crate) fn project_dir(top: &Path, root: Option<&str>) -> Result<PathBuf> {
     let Some(root) = root else { return Ok(top.to_owned()) };
+    // This may be read from a retained upload on a rebuild. Only accept the stored,
+    // normalized form, never an absolute path or a path with parent components.
+    if check_root(root)?.as_deref() != Some(root) {
+        bail!("invalid project folder {root:?}");
+    }
     let dir = top.join(root);
     if !dir.is_dir() {
         bail!("the repository has no folder {root} at this commit (the project's root directory)");
@@ -690,17 +716,22 @@ pub struct Connect {
     pub branch: Option<String>,
     /// The project's folder in the repository, if not its top.
     pub root: Option<String>,
+    /// Include the whole repository in builds of this folder.
+    pub workspace: bool,
     /// Who asked: their GitHub username.
     pub actor: Option<String>,
 }
 
 /// What connects a project to `repo` (`owner/name`), once GitHub has said the app reaches it and
 /// that it has the branch: `branch`, or the repository's default.
-async fn link_to(api: &Api, repo: &str, branch: Option<&str>, root: Option<&str>, actor: Option<String>) -> Result<GitLink> {
+async fn link_to(api: &Api, repo: &str, branch: Option<&str>, root: Option<&str>, workspace: bool, actor: Option<String>) -> Result<GitLink> {
     let root = match root {
         Some(root) => check_root(root)?,
         None => None,
     };
+    if workspace && root.is_none() {
+        bail!("a workspace build needs a root directory inside the repository, like apps/web");
+    }
     let repo = api.find(repo.trim()).await?;
     let branch = match branch.map(str::trim).filter(|b| !b.is_empty()) {
         Some(branch) => {
@@ -720,6 +751,7 @@ async fn link_to(api: &Api, repo: &str, branch: Option<&str>, root: Option<&str>
         installation_id: repo.installation_id,
         production_branch: branch,
         root,
+        workspace,
         private: repo.private,
         connected_at: now_rfc3339(),
         connected_by: actor,
@@ -730,7 +762,7 @@ async fn link_to(api: &Api, repo: &str, branch: Option<&str>, root: Option<&str>
 pub async fn connect(ctx: &Ctx, api: &Api, c: Connect) -> Result<GitLink> {
     check_project(&c.project)?;
     project_record(ctx, &c.project).await?;
-    let link = link_to(api, &c.repo, c.branch.as_deref(), c.root.as_deref(), c.actor).await?;
+    let link = link_to(api, &c.repo, c.branch.as_deref(), c.root.as_deref(), c.workspace, c.actor).await?;
     ctx.store
         .update::<Project, _>(&state::project_key(&c.project), |current| {
             let mut p = current.with_context(|| format!("no project {}", c.project))?;
@@ -770,6 +802,8 @@ pub struct Create {
     pub branch: Option<String>,
     /// The project's folder in the repository, if not its top.
     pub root: Option<String>,
+    /// Include the whole repository in builds of this folder.
+    pub workspace: bool,
     /// Env vars to start with, for production and previews alike.
     pub env: BTreeMap<String, String>,
     /// Who asked: their GitHub username.
@@ -820,7 +854,7 @@ pub async fn create(ctx: &Ctx, api: &Api, c: Create) -> Result<Created> {
     for region in ctx.store.settings().await?.regions.iter().filter(|r| **r != ctx.install.home_region) {
         ctx.lambda_in(region).check(&function, &c.project).await?;
     }
-    let link = link_to(api, &c.repo, c.branch.as_deref(), c.root.as_deref(), c.actor.clone()).await?;
+    let link = link_to(api, &c.repo, c.branch.as_deref(), c.root.as_deref(), c.workspace, c.actor.clone()).await?;
     let mut project = new_project(&c.project);
     project.git = Some(link.clone());
     project.framework = c.framework.clone();
@@ -1046,7 +1080,14 @@ async fn build(ctx: &Ctx, api: &Api, token: &str, link: &GitLink, push: &Push, c
             return Ok(None);
         }
         let github = vercel::github_keys(&dir);
-        let upload = remote::upload(ctx, &dir, &push.project).await?;
+        // A workspace changes only what we send. Git settings, commands and published
+        // files still belong to the app. A rebuild uses this upload even after a reconnect.
+        let upload = if link.workspace {
+            let root = link.root.clone().context("a workspace build needs a project folder")?;
+            BuildSource::Workspace { root, workspace: remote::upload(ctx, &top, &push.project).await? }
+        } else {
+            BuildSource::Project(remote::upload(ctx, &dir, &push.project).await?)
+        };
         anyhow::Ok(Some((github, upload)))
     }
     .await;
@@ -1528,6 +1569,59 @@ mod tests {
         assert_eq!(push_refused(&dashboard, Some("owner")), None);
     }
 
+    #[test]
+    fn github_archive_presets() {
+        assert_eq!(archive_limits(None).unwrap(), (256 << 20, 1 << 30));
+        assert_eq!(archive_limits(Some("256")).unwrap(), archive_limits(None).unwrap());
+        assert_eq!(archive_limits(Some("512")).unwrap(), (512 << 20, 2 << 30));
+        for invalid in ["", "0", "-1", "255", "257", "1024", "512 MiB"] {
+            assert!(archive_limits(Some(invalid)).unwrap_err().to_string().contains(ARCHIVE_MIB_ENV));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "streams 4.5 GiB over loopback and needs 512 MiB of temporary space"]
+    async fn github_archive_download_boundaries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let http = Http::new().unwrap();
+        let tmp = TempDir::new("archive-download").unwrap();
+        let path = tmp.path().join("repo.zip");
+        for setting in [None, Some("512")] {
+            let (limit, _) = archive_limits(setting).unwrap();
+            for chunked in [false, true] {
+                for size in [limit - 1, limit, limit + 1] {
+                    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+                    let url = format!("http://{}/repo.zip", listener.local_addr().unwrap());
+                    let server = tokio::spawn(async move {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let mut request = Vec::new();
+                        while !request.ends_with(b"\r\n\r\n") {
+                            request.push(stream.read_u8().await.unwrap());
+                        }
+                        let length = if chunked { "Transfer-Encoding: chunked".into() } else { format!("Content-Length: {size}") };
+                        stream.write_all(format!("HTTP/1.1 200 OK\r\n{length}\r\n\r\n").as_bytes()).await.unwrap();
+                        if chunked {
+                            stream.write_all(format!("{size:x}\r\n").as_bytes()).await.unwrap();
+                        }
+                        tokio::io::copy(&mut tokio::io::repeat(0).take(size), &mut stream).await.unwrap();
+                        if chunked {
+                            let _ = stream.write_all(b"\r\n0\r\n\r\n").await;
+                        }
+                    });
+                    let result = http.download(&url, &[], &path, limit).await;
+                    server.await.unwrap();
+                    if size <= limit {
+                        assert_eq!(result.unwrap(), size);
+                        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+                    } else {
+                        assert!(result.unwrap_err().to_string().contains("more than"));
+                        assert!(std::fs::metadata(&path).unwrap().len() <= limit);
+                    }
+                }
+            }
+        }
+    }
+
     /// A key made for this test alone, with openssl; `None` on a machine without it.
     fn test_key() -> Option<String> {
         let out = std::process::Command::new("openssl").args(["genrsa", "-traditional", "2048"]).stderr(std::process::Stdio::null()).output().ok()?;
@@ -1575,6 +1669,16 @@ mod tests {
                             answer.extend_from_slice(&zip);
                             answer
                         }
+                        ("/chunked", false) => {
+                            let mut answer = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n".to_vec();
+                            for part in zip.chunks(8192) {
+                                answer.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+                                answer.extend_from_slice(part);
+                                answer.extend_from_slice(b"\r\n");
+                            }
+                            answer.extend_from_slice(b"0\r\n\r\n");
+                            answer
+                        }
                         _ => {
                             let body = r#"{"message":"Bad token"}"#;
                             format!("HTTP/1.1 401 Unauthorized\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).into_bytes()
@@ -1586,6 +1690,30 @@ mod tests {
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn the_github_archive_limit_is_inclusive_even_without_a_content_length() {
+        let size = 1 << 20;
+        let port = serve_archive(vec![0; size + 1]).await;
+        let http = Http::new().unwrap();
+        let tmp = TempDir::new("archive-size").unwrap();
+        let path = tmp.path().join("download");
+        for endpoint in ["codeload", "chunked"] {
+            let url = format!("http://127.0.0.1:{port}/{endpoint}");
+            let limit = size as u64;
+            assert_eq!(http.download(&url, &[], &path, limit + 1).await.unwrap(), limit + 1);
+            let error = http.download(&url, &[], &path, limit).await.unwrap_err();
+            // Non-GitHub downloads keep the original error.
+            assert_eq!(error.to_string(), "more than 1 MB");
+            let message = explain(error).to_string();
+            for hint in ["GitHub ZIP", "whole repository", "project root", ".vercelignore", "forkrail deploy"] {
+                assert!(message.contains(hint), "{message}");
+            }
+        }
+        // Matching the words alone mustn't turn a different failure into archive advice.
+        let other = explain(anyhow::anyhow!("more than 1 MB"));
+        assert_eq!(other.to_string(), "more than 1 MB");
     }
 
     #[tokio::test]
@@ -1614,6 +1742,7 @@ mod tests {
         let sha = "0123456789abcdef0123456789abcdef01234567";
 
         let top = api.fetch("tok", 7, sha, tmp.path()).await.unwrap();
+        assert!(!tmp.path().join("repo.zip").exists());
         assert!(top.ends_with("repo/ada-engine-0123456"), "{}", top.display());
         assert!(top.join("api/main.py").is_file() && top.join("apps/web/server.mjs").is_file());
         // What a build of the project in apps/web gets: its own files, as a remote build's source.
@@ -1678,6 +1807,21 @@ mod tests {
         assert_eq!(check_root("./web").unwrap().as_deref(), Some("web"));
         for root in ["..", "apps/../..", "apps//web", "apps\\web", "a/./b"] {
             assert!(check_root(root).is_err(), "{root}");
+        }
+    }
+
+    #[test]
+    fn workspace_is_opt_in_and_stored_roots_are_checked_again() {
+        let legacy = json!({"repo_id": 7, "repo": "ada/engine", "installation_id": 1, "production_branch": "main", "connected_at": "now", "root": "apps/web"});
+        let mut link: GitLink = serde_json::from_value(legacy).unwrap();
+        assert!(!link.workspace);
+        assert!(serde_json::to_value(&link).unwrap().get("workspace").is_none());
+        link.workspace = true;
+        assert!(serde_json::from_value::<GitLink>(serde_json::to_value(link).unwrap()).unwrap().workspace);
+        let tmp = TempDir::new("workspace-root").unwrap();
+        std::fs::create_dir_all(tmp.path().join("apps/web")).unwrap();
+        for bad in ["", ".", "..", "apps/..", "/apps/web", "./apps/web", "apps/web/", "apps//web", "apps/missing"] {
+            assert!(project_dir(tmp.path(), Some(bad)).is_err(), "{bad}");
         }
     }
 

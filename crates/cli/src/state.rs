@@ -305,6 +305,9 @@ pub struct GitLink {
     /// The folder of the repository that holds the project, when that isn't its top.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    /// Include the rest of the repository when building this folder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace: bool,
     #[serde(default)]
     pub private: bool,
     pub connected_at: String,
@@ -662,7 +665,7 @@ pub struct DeploymentRecord {
     /// The source a remote build was made from, at `uploads/<project>/<sha256>.zip`: what a rebuild
     /// starts from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upload: Option<crate::source::Archive>,
+    pub upload: Option<crate::source::BuildSource<crate::source::Archive>>,
     /// GitHub's own record of it, for one a push made (connect.rs): the id of the deployment
     /// GitHub shows on the commit and its pull request, told how this one ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]

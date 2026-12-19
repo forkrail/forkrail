@@ -43,7 +43,7 @@ use crate::package::TempDir;
 use crate::progress::{self, Progress};
 use crate::publish::{self, Destination, Files};
 use crate::report::{self, Echo, Endpoint, Line, Report};
-use crate::source::{self, Archive};
+use crate::source::{self, Archive, BuildSource};
 use crate::state::{self, DeploymentRecord, Failure, GitCommit, LargeBuilds, Project, Status, Target, Via, now_ms, now_rfc3339, now_rfc3339_ms};
 use crate::track::{self, Begin, LogEnd};
 use crate::vercel;
@@ -105,7 +105,7 @@ pub struct CacheUrls {
 /// A build's order: what to build, the project's env vars included, and how to publish it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Order {
-    pub request: crate::build::Request,
+    pub request: BuildSource<crate::build::Request>,
     pub publish: PublishOptions,
     /// Build without the project's build cache, and write a new one: Vercel's `--force`.
     #[serde(default)]
@@ -322,7 +322,7 @@ pub async fn deploy(ctx: &Ctx, args: RemoteDeploy) -> Result<()> {
         Start {
             project,
             target,
-            upload: zipped.archive,
+            upload: BuildSource::Project(zipped.archive),
             git: git::commit(&dir),
             deployer: git::deployer(&dir),
             publish: PublishOptions { memory: args.memory, concurrent: args.concurrent, skip_domain: args.skip_domain, same_source: args.same_source, redeploy_of: None },
@@ -384,7 +384,7 @@ pub struct Start {
     pub project: String,
     pub target: Target,
     /// The source, uploaded already (`upload`).
-    pub upload: Archive,
+    pub upload: BuildSource<Archive>,
     pub git: Option<GitCommit>,
     pub deployer: Option<String>,
     pub publish: PublishOptions,
@@ -415,7 +415,7 @@ pub async fn start(ctx: &Ctx, s: Start) -> Result<Started> {
     if s.publish.skip_domain && s.target != Target::Production {
         bail!("--skip-domain is for production deployments");
     }
-    let source_key = upload_key(&s.project, &s.upload.sha256);
+    let source_key = upload_key(&s.project, &s.upload.value().sha256);
     if !ctx.store.exists(&source_key).await? {
         bail!("no source at {source_key}: upload it first");
     }
@@ -447,7 +447,7 @@ pub struct Reserve {
     pub deployer: Option<String>,
     pub git: Option<GitCommit>,
     pub redeploy_of: Option<String>,
-    pub upload: Option<Archive>,
+    pub upload: Option<BuildSource<Archive>>,
     pub github_deployment: Option<u64>,
     pub deploy_hook: Option<state::HookRef>,
 }
@@ -496,7 +496,7 @@ pub async fn reserve(ctx: &Ctx, r: Reserve) -> Result<Reserved> {
 /// was canceled meanwhile, nothing is sent. A failure to send is recorded on the deployment.
 pub async fn launch(ctx: &Ctx, r: &Reserved, s: Start) -> Result<Launched> {
     let id = &r.id;
-    let source_key = upload_key(&s.project, &s.upload.sha256);
+    let source_key = upload_key(&s.project, &s.upload.value().sha256);
     let updated = ctx
         .store
         .update::<DeploymentRecord, _>(&state::deployment_key(id), |current| {
@@ -525,6 +525,7 @@ pub async fn launch(ctx: &Ctx, r: &Reserved, s: Start) -> Result<Launched> {
     request.pushed = s.via == Via::Git;
     request.previous_sha = s.previous_sha.clone();
     let function = rec.builder.clone().unwrap_or_else(|| BUILDER_FUNCTION.to_owned());
+    let request = s.upload.with_request(request);
     if let Err(e) = send(ctx, &r.dest, &function, id, &r.key, &source_key, Order { request, publish: s.publish, no_cache: s.no_cache }).await {
         abandon(ctx, r, &format!("the build couldn't be sent to the builder: {e:#}")).await;
         return Err(e.context(format!("starting deployment {id}'s build")));
@@ -894,7 +895,7 @@ pub(crate) const AGAIN: &str = "The build ran out of the builder's memory: build
 /// builds start on the large builder (`Project::large_builds`).
 async fn again_large(ctx: &Ctx, job: &Job, rec: &DeploymentRecord) -> Result<String> {
     let id = job.id.clone();
-    let source = rec.upload.as_ref().map(|u| upload_key(&job.project, &u.sha256)).context("its source isn't recorded")?;
+    let source = rec.upload.as_ref().map(|u| upload_key(&job.project, &u.value().sha256)).context("its source isn't recorded")?;
     let key = state::deployment_key(&id);
     let moved = |to: &'static str, from: &'static str| {
         let id = id.clone();
@@ -1002,7 +1003,7 @@ async fn ended_with(ctx: &Ctx, job: &Job, rec: &DeploymentRecord, outcome: &Outc
 /// Publish the builder's output, its lines going on in the deployment's log after the builder's.
 async fn publish_built(ctx: &Ctx, job: &Job, rec: &DeploymentRecord, outcome: &Outcome) -> Result<()> {
     let order: Order = ctx.store.get_value(&build_key(&job.project, &job.id, ORDER_FILE)).await?.context("the build's order is gone")?;
-    let env = order.request.env.clone();
+    let env = order.request.value().env.clone();
     // Publishing's lines go to the dashboard with the build's key, after the builder's.
     let settings = ctx.store.settings().await?;
     let endpoint = track::endpoint_url(settings.dashboard.as_deref(), &job.id).map(|url| Endpoint { url, key: job.key.clone() });
@@ -1115,8 +1116,23 @@ async fn cleanup(ctx: &Ctx, project: &str, id: &str) {
 
 /// Unzip `zip` into the folder `out`. Names that would land outside it are refused.
 pub fn unzip(zip: &Path, out: &Path) -> Result<()> {
+    unzip_limited(zip, out, usize::MAX, u64::MAX)
+}
+
+/// GitHub's ZIP includes files the build won't see. Limit the whole extraction independently
+/// of the size of the download, including when the ZIP doesn't say its unpacked size.
+pub(crate) fn unzip_limited(zip: &Path, out: &Path, max_entries: usize, max_bytes: u64) -> Result<()> {
+    use std::io::Read;
     let file = std::fs::File::open(zip).with_context(|| format!("opening {}", zip.display()))?;
     let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).with_context(|| format!("{} isn't a zip", zip.display()))?;
+    if archive.len() > max_entries {
+        bail!("the ZIP has more than {max_entries} entries, including folders");
+    }
+    let too_large = || format!("the ZIP unpacks to more than {} MiB", max_bytes >> 20);
+    if archive.decompressed_size().is_some_and(|n| n > u128::from(max_bytes)) {
+        bail!(too_large());
+    }
+    let mut left = max_bytes;
     std::fs::create_dir_all(out)?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
@@ -1130,7 +1146,11 @@ pub fn unzip(zip: &Path, out: &Path) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
         let mut file = std::fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
-        std::io::copy(&mut entry, &mut file).with_context(|| format!("unzipping {}", path.display()))?;
+        // Count actual bytes too. At the exact limit, check for EOF without writing past it.
+        left -= std::io::copy(&mut entry.by_ref().take(left), &mut file).with_context(|| format!("unzipping {}", path.display()))?;
+        if left == 0 && entry.read(&mut [0])? != 0 {
+            bail!(too_large());
+        }
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
@@ -1320,6 +1340,45 @@ mod tests {
         assert!(!serde_json::from_value::<Outcome>(json!({"ending": "failed", "lines": 1, "bytes": 2})).unwrap().out_of_memory);
         let order = json!({"request": {"id": "a1b2c3d4", "project": "shop", "target": "preview", "base_domain": "example.dev"}, "publish": {}});
         assert!(!serde_json::from_value::<Order>(order).unwrap().no_cache);
+    }
+
+    #[test]
+    fn archive_limits_count_folders_and_all_unpacked_bytes() {
+        use std::io::Write;
+        let dir = TempDir::new("unzip-test").unwrap();
+        let path = dir.path().join("repo.zip");
+        // A streamed ZIP doesn't declare the total size up front.
+        let mut zip = zip::ZipWriter::new_stream(std::fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        zip.add_directory("repo/", options).unwrap();
+        for (name, text) in [("repo/a", "abc"), ("repo/b", "de"), ("repo/empty", "")] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let out = dir.path().join("out");
+        assert!(unzip_limited(&path, &out, 3, 5).unwrap_err().to_string().contains("entries"));
+        assert!(!out.exists());
+        assert!(unzip_limited(&path, &out, 4, 4).unwrap_err().to_string().contains("unpacks"));
+        assert_eq!(std::fs::read(out.join("repo/b")).unwrap(), b"d");
+        unzip_limited(&path, &out, 4, 5).unwrap();
+        assert_eq!(std::fs::read(out.join("repo/b")).unwrap(), b"de");
+        assert!(out.join("repo/empty").is_file());
+    }
+
+    #[test]
+    fn archive_with_known_excess_size_is_refused_before_writing() {
+        let dir = TempDir::new("unzip-test").unwrap();
+        let path = dir.path().join("repo.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        zip.start_file("repo/file", zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut zip, b"ab").unwrap();
+        zip.finish().unwrap();
+        let out = dir.path().join("out");
+        assert!(unzip_limited(&path, &out, 1, 1).unwrap_err().to_string().contains("unpacks"));
+        assert!(!out.exists());
+        unzip(&path, &out).unwrap();
+        assert_eq!(std::fs::read(out.join("repo/file")).unwrap(), b"ab");
     }
 
     #[test]

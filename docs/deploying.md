@@ -813,6 +813,25 @@ Files answer GET and HEAD; OPTIONS gets a 204, anything else a 405, whether or n
 
 An API keeps its `public/` folder the same way: its files are served before the function.
 
+#### Deploy a static site built in CI
+
+If your CI job has already built the site into `dist/`, give forkrail a clean folder containing only the finished site and its routing settings. For a preview of an existing project named `example-site`, install the CLI and set `FORKRAIL_API` to the dashboard URL and `FORKRAIL_TOKEN` from a CI secret in the deploy step (section 10).
+
+```bash
+set -eu
+stage=$(mktemp -d)
+mkdir "$stage/public"
+cp -R dist/. "$stage/public/"
+printf '%s\n' '{"framework":null}' > "$stage/vercel.json"
+forkrail deploy "$stage" --project example-site
+```
+
+Check that everything in `dist/` is meant to be public. Keep `vercel.json` beside `public/` and add any headers or redirects there. The "Other" preset serves `public/` with no install or build command in this example. A folder containing just `dist/` would serve the parent instead unless you set `outputDirectory`. Leave the checkout's ignore files behind, since a rule excluding `public/` would also exclude the site from the upload.
+
+This direct upload uses the source limits in section 3 (100,000 files and 1 GiB before compression). It skips the GitHub repository ZIP download in section 11. You don't need `--prebuilt` for plain files. Use that option to import framework output such as `.vercel/output/` with AWS credentials.
+
+Open the preview URL the CLI prints. Check `/`, a stylesheet and a nested page (`public/docs/index.html` answers both `/docs` and `/docs/`). A flat `public/about.html` answers `/about.html` by default. Set `cleanUrls` for `/about`. A missing path should return HTTP 404, using `public/404.html` if present.
+
 ### Redirects, rewrites and headers
 
 Every routing key of `vercel.json` works as on Vercel, for APIs, websites and static sites: `redirects`, `rewrites`, `headers`, `cleanUrls`, `trailingSlash`, and the older `routes` (with `handle: filesystem`, `miss`, `hit` and `error`). Patterns are Vercel's: `/blog/:slug`, `/docs/:path*`, `/(.*)`, inline regexes (`/:id(\\d+)`), lookaheads (`/((?!uk/).*)`), and `has`/`missing` conditions on headers, cookies, the host and the query, with comparisons (`eq`, `neq`, `inc`, `ninc`, `pre`, `suf`, `re`, `gt`, `gte`, `lt`, `lte`).
@@ -1174,6 +1193,16 @@ forkrail git deploy shop                             # deploy the production bra
 forkrail git disconnect shop
 ```
 
+**Shared workspace files.** By default, `--root apps/shop` sends only that folder to the builder. If the app uses a lockfile or packages elsewhere in the same repository, opt in when connecting the project (also works with `--create`).
+
+```bash
+forkrail git connect shop acme/mono --root apps/shop --workspace
+```
+
+- The builder receives the whole filtered repository. The regular upload rules now start at the repository's top. Root and nested `.gitignore`, `.ignore` and `.vercelignore` files apply. Dependency folders, caches, `.env.local` and `.env.*.local` stay out. Review what the build can read, including any committed `.env` or `.npmrc` files outside the app. The GitHub archive size limit still applies before filtering.
+- The app's `vercel.json`, install and build commands, output directory and dashboard source view stay relative to `apps/shop`. The nearest lockfile wins, from the app up to the repository's top. To run an install at the top, set `"installCommand": "cd ../.. && npm ci"` in the app's `vercel.json`. The build command starts back in the app. The app-only build cache is skipped for workspace builds.
+- A rebuild uses the original upload and app folder. Reconnect without `--workspace` for folder-only builds going forward. The control actions `git_connect` and `project_create` accept `"workspace": true` alongside `"root"`. Connecting without that option, including through a dashboard that omits it, uses the folder-only default. Update the CLI, control function and builders before enabling this option. Older versions cannot read workspace deployments or build requests.
+
 **A new project from a repository.** A project needn't exist first. On the dashboard's **New project** page, **Import** one of the listed repositories, then give the project its name (it can't be changed later), its production branch, its root directory, and any env vars its build and its app need (they're set for production and previews alike; paste a `.env` file into a key to fill them in). **Deploy** makes the project, connected from the start, and builds its production branch at once: you land on that build's log. If the build can't be started the project is there all the same, and its next push deploys; if its env vars couldn't be saved, nothing is deployed until you add them.
 
 **What a push does.** GitHub tells the dashboard (a signed webhook; anything unsigned is refused), which hands the push to forkrail's control function. That function fetches the pushed commit's files from GitHub, and they're built in your account's builder exactly like `forkrail deploy`: the build log is live in the dashboard, the project's env vars for the target apply, and the build cache is used. On GitHub the commit shows a status, `forkrail/<project>`: pending while it builds, then a link to the deployment, or to its build log if it failed. GitHub is also told of the deployment itself, under an environment named `Production – <project>` or `Preview – <project>`: that is what puts **View deployment** on the commit's pull request once it's ready.
@@ -1181,7 +1210,11 @@ forkrail git disconnect shop
 - Two pushes to the production branch close together both build; if the older one finishes last it keeps its own URL and production stays on the newer one.
 - A deployment made by a push can be redeployed, promoted and rolled back like any other.
 - The app's private key, which is what can read your code, is readable only by the control function's role and whoever administers the AWS account: not by the dashboard, the routers, the builder or your apps. A build gets the commit's files and never a GitHub token.
-- A repository's files at one commit may be up to 256 MB zipped. Submodules and Git LFS files aren't fetched.
+- forkrail downloads the whole commit from GitHub before selecting the root directory or applying ignore rules. Submodules and Git LFS files aren't fetched.
+
+**Larger repositories.** By default the ZIP can be up to 256 MiB and unpack to 1 GiB. To allow 512 MiB zipped and 2 GiB unpacked, run `deploy/aws/control.sh release GitHubArchiveMiB=512` in the home region to update the control function and its [stack](../deploy/install/control.yaml). This doubles its temporary storage from 2 to 4 GiB. Set it back to `256` to restore the defaults. Both sizes allow 200,000 ZIP entries including directories. The selected project's upload still has the limits in section 3 (100,000 files and 1 GiB).
+
+For `forkrail git deploy` or `forkrail git connect --create` running on your machine, set `FORKRAIL_GITHUB_ARCHIVE_MIB=512` there. That setting has no effect on pushes handled by the control function. A direct `forkrail deploy DIR` from a clean checkout skips the GitHub download altogether.
 
 **A branch's own address.** Besides each deployment's own URL, a branch's previews share one that follows the branch: `<project>-git-<branch>.<base domain>`, the branch in lowercase with anything but letters and digits as dashes (`feature/Logs` is `shop-git-feature-logs.example.dev`; a name too long for a host is cut and given a few digits of its hash). It points at the branch's newest preview that is ready: a build that fails, is canceled or is skipped leaves it where it was, and so does an older build that finishes after a newer one. A redeploy of the deployment that holds it takes it over. The deployment's page lists it under Domains.
 

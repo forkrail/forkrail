@@ -45,6 +45,11 @@ Parameters:
     MinValue: 256
     MaxValue: 10240
     Description: MB. Less only where the account allows less (new accounts start low).
+  GitHubArchiveMiB:
+    Type: String
+    Default: "256"
+    AllowedValues: ["256", "512"]
+    Description: Maximum size of GitHub's ZIP for one commit in MiB. The larger preset doubles the function's temporary storage.
   EdgeDistribution:
     Type: String
     Default: ""
@@ -55,6 +60,7 @@ Parameters:
       (crates/cli/src/edge.rs). Empty: no distribution, and the function may call none.
 
 Conditions:
+  LargeGitHubArchive: !Equals [!Ref GitHubArchiveMiB, "512"]
   Reserved: !Not [!Equals [!Ref ReservedConcurrency, 0]]
   HasEdgeDistribution: !Not [!Equals [!Ref EdgeDistribution, ""]]
 
@@ -485,10 +491,10 @@ Resources:
       MemorySize: !Ref MemorySize
       # A publish waits for another of the same project to finish, and publishes in every region.
       Timeout: 900
-      # A remote build's output is unzipped here to publish: a package of up to 250 MB and its
-      # static files.
+      # GitHub pushes unpack here. The downloaded ZIP is removed before the filtered source
+      # is zipped again. Publishing a remote build also uses this space for its output.
       EphemeralStorage:
-        Size: 2048
+        Size: !If [LargeGitHubArchive, 4096, 2048]
       Role: !GetAtt Role.Arn
       ReservedConcurrentExecutions: !If [Reserved, !Ref ReservedConcurrency, !Ref AWS::NoValue]
       Code:
@@ -497,13 +503,12 @@ Resources:
       LoggingConfig:
         LogGroup: !Ref LogGroup
         LogFormat: Text
-      # The distribution's id for the function itself (crates/cli/src/edge.rs reads it before the
-      # install's settings, which an older CLI rewriting them would drop it from).
-      Environment: !If
-        - HasEdgeDistribution
-        - Variables:
-            FORKRAIL_EDGE_DISTRIBUTION: !Ref EdgeDistribution
-        - !Ref AWS::NoValue
+      Environment:
+        Variables:
+          FORKRAIL_GITHUB_ARCHIVE_MIB: !Ref GitHubArchiveMiB
+          # The distribution's id for the function itself (crates/cli/src/edge.rs reads it before the
+          # install's settings, which an older CLI rewriting them would drop it from).
+          FORKRAIL_EDGE_DISTRIBUTION: !If [HasEdgeDistribution, !Ref EdgeDistribution, !Ref AWS::NoValue]
 
   # The dashboard's role may invoke it. The builder stack lets the builds topic in too; nothing else
   # is let in by the function's policy.

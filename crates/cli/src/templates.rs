@@ -123,7 +123,7 @@ async fn deploy(ctx: &Ctx, project: &str, t: &Template, actor: Option<String>) -
         Start {
             project: project.to_owned(),
             target: Target::Production,
-            upload,
+            upload: crate::source::BuildSource::Project(upload),
             git: None,
             deployer: actor,
             publish: PublishOptions::default(),

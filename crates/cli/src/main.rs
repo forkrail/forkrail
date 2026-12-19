@@ -731,6 +731,9 @@ enum GitCommand {
         /// The project's folder in the repository, if not its top (a monorepo).
         #[arg(long, value_name = "DIR")]
         root: Option<String>,
+        /// Include the filtered repository in the build, running commands in --root.
+        #[arg(long, requires = "root")]
+        workspace: bool,
         /// Make PROJECT from the repository: a new project, connected, with its production
         /// branch deployed at once. Refused if PROJECT exists.
         #[arg(long)]
@@ -1522,11 +1525,11 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Git { command: GitCommand::Status } => github::status(&ctx).await,
         Command::Git { command: GitCommand::Repos { query } } => connect::print_repos(&ctx, query.as_deref()).await,
-        Command::Git { command: GitCommand::Connect { project, repo, branch, root, create: true } } => {
+        Command::Git { command: GitCommand::Connect { project, repo, branch, root, workspace, create: true } } => {
             let api = connect::Api::connect(&ctx).await?;
             let actor = git::deployer(&std::env::current_dir()?);
-            let made = connect::create(&ctx, &api, connect::Create { project: project.clone(), repo, branch, root, env: Default::default(), actor, framework: None }).await?;
-            let root = made.git.root.as_deref().map(|r| format!(" (the folder {r})")).unwrap_or_default();
+            let made = connect::create(&ctx, &api, connect::Create { project: project.clone(), repo, branch, root, workspace, env: Default::default(), actor, framework: None }).await?;
+            let root = made.git.root.as_deref().map(|r| if workspace { format!(" (the folder {r}, with the whole workspace)") } else { format!(" (the folder {r})") }).unwrap_or_default();
             log(&format!("{project} is made, and deploys from {}{root}: pushes to {} go to production, other branches to previews", made.git.repo, made.git.production_branch));
             match (made.deployment, made.env_error, made.deploy_error) {
                 (Some(started), _, _) => remote::watch(&ctx, &started, &Progress::new(false), None).await,
@@ -1534,11 +1537,11 @@ async fn run(cli: Cli) -> Result<()> {
                 (None, None, error) => bail!("its first deployment couldn't be started: {}", error.unwrap_or_else(|| "no reason given".to_owned())),
             }
         }
-        Command::Git { command: GitCommand::Connect { project, repo, branch, root, create: false } } => {
+        Command::Git { command: GitCommand::Connect { project, repo, branch, root, workspace, create: false } } => {
             let api = connect::Api::connect(&ctx).await?;
             let actor = git::deployer(&std::env::current_dir()?);
-            let link = connect::connect(&ctx, &api, connect::Connect { project: project.clone(), repo, branch, root, actor }).await?;
-            let root = link.root.as_deref().map(|r| format!(" (the folder {r})")).unwrap_or_default();
+            let link = connect::connect(&ctx, &api, connect::Connect { project: project.clone(), repo, branch, root, workspace, actor }).await?;
+            let root = link.root.as_deref().map(|r| if workspace { format!(" (the folder {r}, with the whole workspace)") } else { format!(" (the folder {r})") }).unwrap_or_default();
             log(&format!("{project} deploys from {}{root}: pushes to {} go to production, other branches to previews", link.repo, link.production_branch));
             Ok(())
         }
@@ -2294,6 +2297,14 @@ async fn fill_project_settings(ctx: &Ctx) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_workspace_requires_a_root() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["forkrail", "git", "connect", "shop", "acme/mono"], args].concat());
+        assert!(parse(&["--workspace"]).is_err());
+        assert!(matches!(parse(&["--root", "apps/shop"]).unwrap().command, Command::Git { command: GitCommand::Connect { workspace: false, .. } }));
+        assert!(matches!(parse(&["--root", "apps/shop", "--workspace", "--create"]).unwrap().command, Command::Git { command: GitCommand::Connect { workspace: true, create: true, .. } }));
+    }
 
     #[test]
     fn max_workers_values() {
