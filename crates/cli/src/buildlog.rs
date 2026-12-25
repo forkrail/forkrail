@@ -176,6 +176,71 @@ impl Mask {
 /// them (`stop_commands`).
 static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
+/// Tests only: the test of `stop_commands` runs alone. It waits until no other test's command runs,
+/// and none starts until it's done, so stopping every command running can't end another test's
+/// (a test's `npm install` was ended mid-way so). Its own command, on its thread, isn't counted.
+#[cfg(test)]
+pub(crate) mod turns {
+    use std::sync::{Condvar, Mutex};
+
+    /// Commands running, and whether the stopping test has the turn.
+    static STATE: Mutex<(usize, bool)> = Mutex::new((0, false));
+    static CHANGED: Condvar = Condvar::new();
+
+    thread_local! {
+        static ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn state() -> std::sync::MutexGuard<'static, (usize, bool)> {
+        STATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A command runs while this lives.
+    pub struct Command(bool);
+
+    pub fn command() -> Command {
+        if ALONE.get() {
+            return Command(false);
+        }
+        let mut s = state();
+        while s.1 {
+            s = CHANGED.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        s.0 += 1;
+        Command(true)
+    }
+
+    impl Drop for Command {
+        fn drop(&mut self) {
+            if self.0 {
+                state().0 -= 1;
+                CHANGED.notify_all();
+            }
+        }
+    }
+
+    /// The stopping test's turn while this lives.
+    pub struct Alone;
+
+    pub fn alone() -> Alone {
+        let mut s = state();
+        while s.0 > 0 || s.1 {
+            s = CHANGED.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        s.1 = true;
+        ALONE.set(true);
+        Alone
+    }
+
+    impl Drop for Alone {
+        fn drop(&mut self) {
+            ALONE.set(false);
+            state().1 = false;
+            CHANGED.notify_all();
+        }
+    }
+}
+
 /// Run one of the project's commands, its output into `log`. `env` (the build's: system variables
 /// and the project's own) is added to this process's environment, less every `AWS_*` variable of
 /// the machine's: a build has no business with its credentials, and in a shared builder they
@@ -191,6 +256,8 @@ pub fn run(command: &mut Command, what: &str, env: &BTreeMap<String, String>, lo
 
 /// `run`, for a command whose way of ending is its answer: how it exited, whatever that was.
 pub fn run_to_end(command: &mut Command, what: &str, env: &BTreeMap<String, String>, log: &dyn BuildLog) -> Result<std::process::ExitStatus> {
+    #[cfg(test)]
+    let _turn = turns::command();
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("AWS_") {
             command.env_remove(&key);
@@ -306,6 +373,7 @@ mod tests {
     #[test]
     fn stopping_ends_a_command_and_what_it_started() {
         let _turn = COMMANDS.lock().unwrap_or_else(|e| e.into_inner());
+        let _alone = turns::alone();
         let log = Collect::default();
         let started = std::time::Instant::now();
         let stopper = std::thread::spawn(|| {

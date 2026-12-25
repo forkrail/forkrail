@@ -1,4 +1,4 @@
-import type { AllowedPropertyValues } from './index'
+import type { AllowedPropertyValues } from './index.js'
 
 /**
  * Send a custom event from a function. Pass the request being answered (or its headers), so the

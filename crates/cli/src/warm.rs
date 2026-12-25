@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use aws_sdk_lambda::error::DisplayErrorContext;
 use aws_sdk_lambda::primitives::Blob;
 use aws_sdk_lambda::types::InvocationType;
-use forkrail_common::routes::KeepWarm;
+use forkrail_common::routes::{KeepWarm, Routes};
 use forkrail_common::{WarmReport, WarmRequest};
 use serde::Serialize;
 
@@ -57,7 +57,8 @@ enum Outcome {
     AppFailed(String),
     /// An older runtime: the environment was created and its app started, with no word on how.
     Older,
-    /// Lambda had no room: the function's or the account's concurrency.
+    /// Lambda refused it for concurrency: the function's (0 while its project is paused, spend.rs)
+    /// or the account's.
     Throttled,
     Failed(String),
 }
@@ -114,6 +115,17 @@ async fn invoke(client: aws_sdk_lambda::Client, function: String, qualifier: Str
     }
 }
 
+/// Whether a region took none of the invocations for lack of concurrency: what a paused project's
+/// function answers, and a full account.
+fn all_refused(outcomes: &[Outcome]) -> bool {
+    !outcomes.is_empty() && outcomes.iter().all(|o| *o == Outcome::Throttled)
+}
+
+/// Why nothing of a paused project's new deployment was started.
+fn paused_words(project: &str) -> String {
+    format!("{project} is paused, so visitors get the paused page; this deployment starts when the project does")
+}
+
 /// One region's outcomes in a line, and what to warn of.
 fn describe(region: &str, outcomes: &[Outcome], secs: f64) -> (String, Vec<String>) {
     let ready = outcomes.iter().filter(|o| matches!(o, Outcome::Ready { .. })).count();
@@ -137,7 +149,7 @@ fn describe(region: &str, outcomes: &[Outcome], secs: f64) -> (String, Vec<Strin
     }
     let throttled = outcomes.iter().filter(|o| matches!(o, Outcome::Throttled)).count();
     if throttled > 0 {
-        warnings.push(format!("in {region} Lambda had no room for {throttled} of the warm-up's environments (the account's concurrency); those requests will start cold"));
+        warnings.push(format!("in {region} there was no room for {throttled} of the warm-up's environments; those requests will start cold"));
     }
     if let Some(error) = outcomes.iter().find_map(|o| if let Outcome::Failed(e) = o { Some(e) } else { None }) {
         warnings.push(format!("in {region} the warm-up didn't go through, so its first requests start cold: {}", error.trim()));
@@ -145,9 +157,15 @@ fn describe(region: &str, outcomes: &[Outcome], secs: f64) -> (String, Vec<Strin
     (line, warnings)
 }
 
-/// Warm `function`'s versions, one per region (`region`, `qualifier`), all at once. Never an
-/// error: what didn't work is logged as a warning.
-pub async fn versions(ctx: &Ctx, function: &str, versions: &[(String, String)], concurrent: bool) -> Warmed {
+/// Whether `project` is paused, as the routing table has it. Not known: not paused.
+async fn paused(ctx: &Ctx, project: &str) -> bool {
+    let routes = ctx.store.get_value::<Routes>(ROUTES_KEY).await.ok().flatten().unwrap_or_default();
+    crate::spend::is_paused(&routes, project)
+}
+
+/// Warm the versions of `project`'s `function`, one per region (`region`, `qualifier`), all at
+/// once. Never an error: what didn't work is logged as a warning.
+pub async fn versions(ctx: &Ctx, project: &str, function: &str, versions: &[(String, String)], concurrent: bool) -> Warmed {
     let each = count(concurrent, std::env::var(COUNT_ENV).ok().as_deref());
     if each == 0 || versions.is_empty() {
         return Warmed::default();
@@ -166,8 +184,21 @@ pub async fn versions(ctx: &Ctx, function: &str, versions: &[(String, String)], 
     });
     // Every region's invocations are in flight already (spawned above); they're only read in turn.
     let mut warmed = Warmed::default();
+    let mut said_paused = false;
     for region in regions {
         let (region, outcomes, secs) = region.await;
+        // A paused project's function takes no invocation at all, which isn't a lack of room. The
+        // table is read only then: a deploy that warms up waits for nothing more.
+        if !said_paused && all_refused(&outcomes) {
+            said_paused = paused(ctx, project).await;
+            if said_paused {
+                warn(&paused_words(project));
+            }
+        }
+        if said_paused {
+            warmed.asked += outcomes.len();
+            continue;
+        }
         let (line, warnings) = describe(region, &outcomes, secs);
         log(&line);
         for warning in &warnings {
@@ -191,13 +222,13 @@ pub async fn deployment(ctx: &Ctx, record: &DeploymentRecord) -> Warmed {
     let home = record.region.clone().unwrap_or_else(|| ctx.install.home_region.clone());
     let mut all = vec![(home, record.version.clone())];
     all.extend(record.replicas.iter().map(|(region, version)| (region.clone(), version.clone())));
-    versions(ctx, &record.function, &all, record.concurrent).await
+    versions(ctx, &record.project, &record.function, &all, record.concurrent).await
 }
 
 /// How many environments the routers keep alive per region for `project`'s production
 /// deployment: its own setting, or None for the routers' default (`FORKRAIL_KEEP_WARM`, 0: off).
 pub async fn keep_get(ctx: &Ctx, project: &str) -> anyhow::Result<Option<KeepWarm>> {
-    let routes = ctx.store.get_value::<forkrail_common::routes::Routes>(ROUTES_KEY).await?.unwrap_or_default();
+    let routes = ctx.store.get_value::<Routes>(ROUTES_KEY).await?.unwrap_or_default();
     Ok(routes.projects.get(project).and_then(|p| p.keep_warm))
 }
 
@@ -207,7 +238,7 @@ pub async fn keep_set(ctx: &Ctx, project: &str, count: Option<KeepWarm>) -> anyh
     crate::deploy::project_record(ctx, project).await?;
     let routes = ctx
         .store
-        .update::<forkrail_common::routes::Routes, _>(ROUTES_KEY, |routes| {
+        .update::<Routes, _>(ROUTES_KEY, |routes| {
             let mut routes = routes.unwrap_or_default();
             let entry = routes.projects.entry(project.to_owned()).or_default();
             entry.keep_warm = count;
@@ -304,6 +335,14 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_is_looked_for_only_when_all_were_refused() {
+        assert!(all_refused(&[Outcome::Throttled, Outcome::Throttled]));
+        assert!(!all_refused(&[Outcome::Throttled, Outcome::Older]) && !all_refused(&[]));
+        let words = paused_words("shop");
+        assert!(words.starts_with("shop is paused") && !words.contains("Lambda") && !words.contains("room"), "{words}");
+    }
+
+    #[test]
     fn a_region_in_a_line() {
         let ready = Outcome::Ready { new: true, app_start_ms: 640 };
         let (line, warnings) = describe("us-east-1", &[ready.clone(), ready.clone(), Outcome::Ready { new: true, app_start_ms: 700 }], 1.42);
@@ -313,7 +352,7 @@ mod tests {
         assert_eq!(line, "warm-up in us-west-1: 2 of 2 environments ready in 0.2 s (they were there already)");
         let (line, warnings) = describe("us-east-1", &[Outcome::Older, Outcome::Older, Outcome::Throttled], 1.9);
         assert!(line.starts_with("warm-up in us-east-1: 2 of 3 environments ready in 1.9 s") && line.contains("predates warm-ups"), "{line}");
-        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings, ["in us-east-1 there was no room for 1 of the warm-up's environments; those requests will start cold"]);
         let (line, warnings) = describe("us-east-1", &[Outcome::AppFailed("ModuleNotFoundError: No module named 'x'".into()), Outcome::Failed("AccessDenied".into())], 0.4);
         assert!(line.starts_with("warm-up in us-east-1: 0 of 2 environments ready"));
         assert!(warnings[0].contains("didn't start") && warnings[0].contains("ModuleNotFoundError") && warnings[1].contains("AccessDenied"), "{warnings:?}");

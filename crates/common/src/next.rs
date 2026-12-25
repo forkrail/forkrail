@@ -50,6 +50,11 @@ pub const REVALIDATE_HEADER: &str = "x-prerender-revalidate";
 pub const CACHE_HEADER: &str = "x-nextjs-cache";
 /// What Vercel sends on an App Router page, for its client and any cache in between.
 pub const APP_VARY: &str = "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch";
+/// The router's resume of a partly prerendered page whose shell it has sent from its store: a
+/// POST of the page with the shell's postponed state as its body, naming the build's preview id.
+/// The H server makes Next's own resume request of it (`next-resume`) and answers what comes
+/// after the shell. No visitor may send it (`internal_request_header`).
+pub const RESUME_HEADER: &str = "x-forkrail-resume";
 /// Next's `didPostponeHeader` (`routes-manifest.json`'s `rsc`): `2` on a segment prefetch's
 /// answer says it came from the per-segment prerender; `1` on a page's, that it has a PPR shell.
 pub const DID_POSTPONE_HEADER: &str = "x-nextjs-postponed";
@@ -137,6 +142,23 @@ pub struct NextConfig {
     pub known: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub known_dynamic: Vec<String>,
+    /// Patterns of Next's own redirects that take a trailing slash off (`internal` in
+    /// `routes-manifest.json`: `/:path+/` with `trailingSlash: false`, a file's `/manual.txt/`
+    /// with `true`; none with `skipTrailingSlashRedirect`). They come before the files, so a file
+    /// found only by dropping the slash (`/manual.txt/` for `public/manual.txt`) is Next's to
+    /// redirect, as on Vercel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strip_slash: Vec<String>,
+    /// Pages Router routes with `fallback: true` (`/blog/[slug]`): a path of theirs with no page
+    /// in the store is answered with the route's fallback shell, as Vercel serves it (a file of
+    /// the build: `public, max-age=0, must-revalidate`), until the shell's request for the page's
+    /// data makes the page. A bot is given Next's blocking render, as Next gives it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_shells: Vec<String>,
+    /// The build's `htmlLimitedBots` pattern (JavaScript source), when it set one: what a bot
+    /// that must have a page's metadata in its `<head>` sends. None: Next's own list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_limited_bots: Option<String>,
 }
 
 /// The build's not-found page: App Router's `/_not-found` or the Pages Router's `/404`.
@@ -285,6 +307,8 @@ pub struct Site {
     server_files: std::collections::HashSet<String>,
     known: std::collections::HashSet<String>,
     known_dynamic: Vec<Option<Re>>,
+    strip_slash: Vec<Option<Re>>,
+    html_bots: Option<Re>,
 }
 
 /// Which part of a Next entry a request wants.
@@ -465,6 +489,8 @@ impl Site {
             server_files: config.server_files.iter().cloned().collect(),
             known: config.known.iter().cloned().collect(),
             known_dynamic: config.known_dynamic.iter().map(|r| compile_re(r)).collect(),
+            strip_slash: config.strip_slash.iter().map(|r| compile_re(r)).collect(),
+            html_bots: Re::new(config.html_limited_bots.as_deref().unwrap_or(HTML_LIMITED_BOTS), false).ok(),
             headers,
             static_prefix: format!("{base}/_next/static/"),
             image_path: format!("{base}/_next/image"),
@@ -582,6 +608,17 @@ impl Site {
         self.prerenders.get(page).map(|&(_, n)| &self.config.prerenders[n])
     }
 
+    /// Whether the router may send a page's PPR shell from its store and have a worker resume
+    /// the rest: a path the build prerendered as a shell. Next resumes only what its build
+    /// prerendered so: a page built whole that a revalidation made partial it doesn't resume, and
+    /// a path of a dynamic route made since (a fallback shell made specific in the background) it
+    /// resumes with the route's fallback parameters open unless the platform says which still are
+    /// (Vercel's minimal mode), so the rest would repeat the shell. Next sends those whole.
+    pub fn resumable(&self, page: &str) -> bool {
+        // A route's own fallback shell (`/blog/[slug]`) is no visitor's page.
+        !page.contains('[') && self.prerender_of(page).is_some_and(|p| p.shell)
+    }
+
     /// The route a page path (without the base path) belongs to, and whether it's dynamic.
     pub fn route(&self, page: &str) -> Option<(&Route, bool)> {
         if let Some(&(i, _)) = self.prerenders.get(page) {
@@ -608,6 +645,52 @@ impl Site {
     /// The route's own `maxDuration` for a request's path, if it has one.
     pub fn max_duration(&self, path: &str) -> Option<u64> {
         self.route_of_path(path)?.max_duration_s
+    }
+
+    /// Whether `req` is an `OPTIONS` for a page or route handler the build prerendered (a path
+    /// the store would answer a `GET` for from the build's own prerender): Vercel's CDN answers
+    /// such a preflight itself with a bare 204, without the function
+    /// (`use-cache-route-handler-only`), as it does for any of a deployment's files.
+    pub fn prerendered_options(&self, req: &Request<'_>) -> bool {
+        if req.method != "OPTIONS" {
+            return false;
+        }
+        let get = Request { method: "GET", ..*req };
+        self.lookup(&get).is_some_and(|found| self.prerender_of(&found.page).is_some())
+    }
+
+    /// Whether Next redirects `path` (as the client sent it) to itself without its trailing slash
+    /// before it looks at the files (`NextConfig::strip_slash`).
+    pub fn strips_slash(&self, path: &str) -> bool {
+        path.len() > 1 && path.ends_with('/') && self.strip_slash.iter().any(|re| matches(re, path))
+    }
+
+    /// Whether `agent` is a bot that must find a page's metadata in the first HTML's `<head>`
+    /// (Next's `shouldServeStreamingMetadata` says no): a kept page whose metadata streams later
+    /// (`x-next-prelude-metadata: 0`) is Next's to render for it whole.
+    pub fn html_limited_bot(&self, agent: &str) -> bool {
+        agent.len() <= MAX_BOT_AGENT && self.html_bots.as_ref().is_some_and(|re| re.is_match(agent))
+    }
+
+    /// The fallback shell to answer `lookup` with (`NextConfig::fallback_shells`): a Pages Router
+    /// page of a route with `fallback: true` the build didn't make. Whether the store has a page
+    /// for the path, and whether the visitor is a bot, are the caller's to check.
+    pub fn fallback_shell(&self, lookup: &Lookup) -> Option<Lookup> {
+        if lookup.kind != "PAGES" || lookup.part != Part::Html || self.prerender_of(&lookup.page).is_some() {
+            return None;
+        }
+        let (route, dynamic) = self.route(&lookup.page)?;
+        if !dynamic || route.path == lookup.page || !self.config.fallback_shells.contains(&route.path) {
+            return None;
+        }
+        Some(Lookup {
+            keys: [scoped_key("PAGES", &route.path, &route.path), normalize_page_path(&route.path)],
+            page: route.path.clone(),
+            part: Part::Html,
+            kind: "PAGES",
+            app: false,
+            fully_static: false,
+        })
     }
 
     /// Whether a rule of Next's config that comes before its pages (a redirect, a `beforeFiles`
@@ -714,12 +797,31 @@ fn data_page(file: &str) -> Option<String> {
 /// nothing). Safe: it only makes Next skip a prefetch's data; middleware still runs.
 pub const CLIENT_MAY_SEND: [&str; 1] = ["x-middleware-prefetch"];
 
+/// Next's `HTML_LIMITED_BOT_UA_RE` (`html-bots.ts`, 16.5), as JavaScript source: bots that read
+/// metadata only from the first HTML's `<head>`, so Next renders their page whole. A build's
+/// `htmlLimitedBots` replaces it (`NextConfig::html_limited_bots`).
+pub const HTML_LIMITED_BOTS: &str = concat!(
+    r"[\w-]-Google|Google-[\w-]|Chrome-Lighthouse|Slurp|DuckDuckBot|baiduspider|yandex|sogou|bitlybot|tumblr|vkShare|quora link preview",
+    r"|redditbot|ia_archiver|Bingbot|BingPreview|applebot|facebookexternalhit|facebookcatalog|Twitterbot|LinkedInBot|Slackbot|Discordbot",
+    r"|WhatsApp|SkypeUriPreview|Yeti|googleweblight",
+);
+/// Next reads no agent past this (`MAX_USER_AGENT_LENGTH`, `is-bot.ts`): never a bot.
+const MAX_BOT_AGENT: usize = 1024;
+
+/// Whether Next gives `agent` a blocking render instead of a fallback shell: its own `isBot`
+/// (`is-bot.ts`: the HTML-limited bots by Next's default list, and Googlebot).
+pub fn next_bot(agent: &str) -> bool {
+    static BOTS: std::sync::LazyLock<Option<Re>> = std::sync::LazyLock::new(|| Re::new(&format!("{HTML_LIMITED_BOTS}|Googlebot(?:[^-]|$)"), false).ok());
+    agent.len() <= MAX_BOT_AGENT && BOTS.as_ref().is_some_and(|re| re.is_match(agent))
+}
+
 /// A request header no visitor may send to a Next deployment: Next's internal invocation and
-/// resume protocol, and its own markers (except the data-request marker its client sends). The
+/// resume protocol, the router's own resume (`RESUME_HEADER`), and Next's markers (except the
+/// data-request marker its client sends). The
 /// router takes `x-middleware-*` (but `CLIENT_MAY_SEND`), `x-matched-path`, `x-now-route-matches`
 /// and `x-vercel-*` off every request already.
 pub fn internal_request_header(name: &str) -> bool {
-    matches!(name, "next-resume" | "x-next-resume-state-length" | "x-invocation-id" | "x-next-revalidate-tag-token" | "x-next-revalidated-tags")
+    matches!(name, "next-resume" | "x-next-resume-state-length" | "x-invocation-id" | "x-next-revalidate-tag-token" | "x-next-revalidated-tags" | RESUME_HEADER)
         || name.starts_with("x-invoke-")
         || (name.starts_with("x-nextjs-") && name != "x-nextjs-data")
 }
@@ -741,6 +843,30 @@ pub fn middleware_header_to_client(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn bots_as_next_reads_them() {
+        for bot in [
+            "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+            "Googlebot",
+            "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+            "facebookexternalhit/1.1",
+            "AdsBot-Google (+http://www.google.com/adsbot.html)",
+            "Slackbot-LinkExpanding 1.0",
+        ] {
+            assert!(next_bot(bot), "{bot}");
+        }
+        for visitor in [
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+            "node-fetch",
+            "curl/8.5.0",
+            "Googlebot-Image/1.0",
+        ] {
+            assert!(!next_bot(visitor), "{visitor}");
+        }
+        assert!(!next_bot(&format!("{} Googlebot", "x".repeat(1024))), "past 1 KiB Next doesn't look");
+    }
+
     use super::*;
     use crate::rules::{ConditionKind, Matchable};
 
@@ -795,6 +921,9 @@ mod tests {
             not_found: None,
             known: vec![],
             known_dynamic: vec![],
+            strip_slash: vec![],
+            fallback_shells: vec![],
+            html_limited_bots: None,
         }
     }
 
@@ -834,6 +963,24 @@ mod tests {
         let mut without = next_app();
         without.middleware = None;
         assert!(!Site::compile(without).unwrap().middleware_runs(&req("GET", "/isr", &none)));
+    }
+
+    /// The router resumes a page the build prerendered as a PPR shell; one built whole, a path
+    /// of a dynamic route made since, or a page the build didn't prerender is Next's to send whole.
+    #[test]
+    fn a_shell_the_build_made_is_resumed_from_the_store() {
+        let mut config = next_app();
+        for prerender in config.prerenders.iter_mut().filter(|p| p.path != "/isr") {
+            prerender.shell = true;
+        }
+        config.prerenders.push(Prerender { path: "/blog/[slug]".into(), route: "/blog/[slug]".into(), revalidate: None, expire: None, allow_query: None, shell: true });
+        let site = Site::compile(config).unwrap();
+        for page in ["/", "/blog/first"] {
+            assert!(site.resumable(page), "{page}");
+        }
+        for page in ["/isr", "/ssr", "/blog/second", "/blog/[slug]", "/nowhere"] {
+            assert!(!site.resumable(page), "{page}");
+        }
     }
 
     #[test]
@@ -954,6 +1101,21 @@ mod tests {
         assert!(Site::compile(without).unwrap().not_found(&req("GET", "/nowhere", &none)).is_none());
     }
 
+    /// A preflight for a page the build prerendered is the router's bare 204 (Vercel's CDN
+    /// answers it); one for a page rendered per request, or one Next's config may take, isn't.
+    #[test]
+    fn preflights_for_prerendered_pages() {
+        let site = Site::compile(next_app()).unwrap();
+        let none = http::HeaderMap::new();
+        for path in ["/", "/isr", "/blog/first"] {
+            assert!(site.prerendered_options(&req("OPTIONS", path, &none)), "{path}");
+            assert!(!site.prerendered_options(&req("GET", path, &none)), "{path}: only OPTIONS");
+        }
+        for path in ["/ssr", "/blog/other", "/api/hello", "/old-blog/x", "/nowhere"] {
+            assert!(!site.prerendered_options(&req("OPTIONS", path, &none)), "{path}");
+        }
+    }
+
     #[test]
     fn config_headers_go_on_what_the_router_answers() {
         let mut config = next_app();
@@ -968,7 +1130,7 @@ mod tests {
 
     #[test]
     fn headers_between_visitors_and_next() {
-        for name in ["next-resume", "x-next-resume-state-length", "x-invoke-path", "x-invoke-query", "x-invocation-id", "x-nextjs-rewrite", "x-nextjs-internal"] {
+        for name in ["next-resume", "x-next-resume-state-length", "x-invoke-path", "x-invoke-query", "x-invocation-id", "x-nextjs-rewrite", "x-nextjs-internal", "x-forkrail-resume"] {
             assert!(internal_request_header(name), "{name}");
         }
         for name in ["x-nextjs-data", "rsc", "next-router-state-tree", "next-url", "x-middleware-prefetch"] {

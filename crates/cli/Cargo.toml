@@ -1,6 +1,6 @@
 [package]
 name = "forkrail-cli"
-version = "0.1.6"
+version = "0.2.0"
 edition = "2024"
 
 [[bin]]
@@ -35,7 +35,7 @@ clap = { version = "4.6.7", features = ["derive", "env"] }
 # Next's middleware matchers are JavaScript patterns, with look-ahead (next.rs).
 fancy-regex = "0.16"
 flate2 = "1.1.11"
-forkrail-common = { version = "0.1.0", path = "../common", features = ["rules", "domains", "envfile", "images"] }
+forkrail-common = { version = "0.1.0", path = "../common", features = ["rules", "domains", "envfile", "images", "codecache"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 http-body-util = "0.1.5"
 hyper = { version = "1.12.0", features = ["client", "http1", "server"] }

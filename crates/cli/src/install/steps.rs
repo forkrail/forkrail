@@ -92,7 +92,7 @@ pub const CLICKHOUSE_PARAMS: [&str; 3] = ["/forkrail/clickhouse/ingest", "/forkr
 
 type Outputs = BTreeMap<String, String>;
 
-fn title(id: &str) -> &'static str {
+pub(super) fn title(id: &str) -> &'static str {
     ALL.iter().find(|(i, _)| *i == id).map_or("A step", |(_, t)| t)
 }
 
@@ -224,7 +224,9 @@ pub async fn run(cx: &mut Cx) -> Result<(), Problem> {
         return Err(problem);
     }
     cx.record.finished_ms = Some(now_ms());
-    cx.save().await.inspect_err(|problem| cx.report.send(Event::Failed(problem.clone())))
+    cx.save().await.inspect_err(|problem| cx.report.send(Event::Failed(problem.clone())))?;
+    // Which release runs, for `forkrail upgrade` and the dashboard's Updates page.
+    super::upgrade::record_install(cx).await.inspect_err(|problem| cx.report.send(Event::Failed(problem.clone())))
 }
 
 /// The first failure: shown at once, while the steps already running finish.
@@ -257,6 +259,15 @@ async fn one(cx: &Cx, id: &str) -> Result<Outputs, Problem> {
 /// The steps that take what the release step copied: until they've all run, a newer release is
 /// copied again.
 const COPIED_FOR: [&str; 3] = ["services", "analytics", "router"];
+
+/// The router's binary, as routers take it at every start (deploy/install/box/router.sh).
+pub const ROUTER_KEY: &str = "forkrail-router";
+
+/// Where a router binary is kept by its SHA-256, to start or go back to (as deploy/aws/release.sh
+/// keeps them).
+pub fn router_key(sha256: &str) -> String {
+    format!("releases/router/forkrail-router-{}", &sha256[..16.min(sha256.len())])
+}
 
 /// The install's bucket, `forkrail-artifacts-<account>`, in the home region: state, packages,
 /// static files and logs. Public access blocked explicitly, encrypted at rest (S3's
@@ -387,11 +398,11 @@ where
     }
 }
 
-fn problem(step: &str, action: &str, said: impl Into<String>, cause: &str, fix: &str) -> Problem {
+pub(super) fn problem(step: &str, action: &str, said: impl Into<String>, cause: &str, fix: &str) -> Problem {
     Problem { step: title(step).to_owned(), action: action.to_owned(), said: said.into(), cause: cause.to_owned(), fix: fix.to_owned(), link: None }
 }
 
-fn open_release(cx: &Cx, step: &str) -> Result<Release, Problem> {
+pub(super) fn open_release(cx: &Cx, step: &str) -> Result<Release, Problem> {
     let Some(dir) = &cx.release else {
         return Err(problem(step, "finding forkrail's release", "no release folder", "forkrail's release wasn't downloaded.", "Run `forkrail install` again."));
     };
@@ -407,7 +418,7 @@ async fn release(cx: &Cx) -> Result<Outputs, Problem> {
     let registry = cx.stack("release", "registry", &[]).await?;
     let repository_uri = registry.get("RepositoryUri").cloned().unwrap_or_else(|| format!("{}.dkr.ecr.{}.amazonaws.com/forkrail-builder", cx.account(), cx.region()));
     if cx.release.is_some() {
-        return upload_folder(cx, &open_release(cx, "release")?, &repository_uri).await;
+        return upload_folder(cx, &open_release(cx, "release")?, &repository_uri, false).await;
     }
     let version = super::download::version();
     let (url, sha256) = super::download::published().await.map_err(|e| {
@@ -420,7 +431,7 @@ async fn release(cx: &Cx) -> Result<Outputs, Problem> {
         )
     })?;
     let mut outputs = match super::copier::copy(cx, &url, version, &sha256).await {
-        Ok(copied) => from_copy(cx, &copied, &repository_uri).await?,
+        Ok(copied) => from_copy(cx, &copied, &repository_uri, false).await?,
         Err(why) => {
             cx.report.note(format!("     Your account couldn't download forkrail itself ({why}), so this computer downloads it and copies it up instead."));
             let dir = super::download::fetch(&cx.report, &url, &sha256).await.map_err(|e| {
@@ -433,7 +444,7 @@ async fn release(cx: &Cx) -> Result<Outputs, Problem> {
                 )
             })?;
             let release = Release::open(&dir).map_err(|e| problem("release", "reading the downloaded release", format!("{e:#}"), "The download is incomplete.", "Run `forkrail install` again."))?;
-            upload_folder(cx, &release, &repository_uri).await?
+            upload_folder(cx, &release, &repository_uri, false).await?
         }
     };
     outputs.insert("release_sha256".into(), sha256);
@@ -442,7 +453,9 @@ async fn release(cx: &Cx) -> Result<Outputs, Problem> {
 
 /// What the account copied, where the steps after take it from: the files go from where the copy
 /// put them to their keys (named by content, as an upload names them), in the bucket itself.
-async fn from_copy(cx: &Cx, copied: &super::copier::Copied, repository_uri: &str) -> Result<Outputs, Problem> {
+/// An upgrade (`upgrading`) leaves the router's binary at [`router_key`]: the routers take
+/// `forkrail-router` at every start, and the upgrade swaps them over itself (upgrade.rs).
+pub(super) async fn from_copy(cx: &Cx, copied: &super::copier::Copied, repository_uri: &str, upgrading: bool) -> Result<Outputs, Problem> {
     let s3 = aws_sdk_s3::Client::new(&cx.config);
     let bucket = cx.bucket();
     let broken = |what: String| problem("release", "reading the copied release", what, "forkrail's published release is incomplete.", "Open an issue: this is a bug in forkrail's release.");
@@ -466,7 +479,8 @@ async fn from_copy(cx: &Cx, copied: &super::copier::Copied, repository_uri: &str
     outputs.insert("version".into(), manifest.version.clone());
     outputs.insert("commit".into(), manifest.commit.clone());
     let router_sha = sha(&manifest.router)?;
-    let mut copies = vec![(manifest.router.clone(), "forkrail-router".to_owned(), Some(router_sha.clone()))];
+    let router_at = if upgrading { router_key(&router_sha) } else { ROUTER_KEY.to_owned() };
+    let mut copies = vec![(manifest.router.clone(), router_at, Some(router_sha.clone()))];
     for (name, file) in [("control", &manifest.control), ("notify", &manifest.notify), ("guard", &manifest.guard), ("image", &manifest.image), ("screenshot", &manifest.screenshot)] {
         let key = rel::zip_key(name, &sha(file)?);
         outputs.insert(format!("{name}_key"), key.clone());
@@ -518,7 +532,7 @@ async fn from_copy(cx: &Cx, copied: &super::copier::Copied, repository_uri: &str
 
 /// The release folder `release`, uploaded from here, everything side by side: the files to the
 /// bucket, the builder's image to ECR.
-async fn upload_folder(cx: &Cx, release: &Release, repository_uri: &str) -> Result<Outputs, Problem> {
+pub(super) async fn upload_folder(cx: &Cx, release: &Release, repository_uri: &str, upgrading: bool) -> Result<Outputs, Problem> {
     let s3 = aws_sdk_s3::Client::new(&cx.config);
     let bucket = cx.bucket();
     let mut outputs = Outputs::new();
@@ -527,17 +541,18 @@ async fn upload_folder(cx: &Cx, release: &Release, repository_uri: &str) -> Resu
 
     let router = release.path(&release.manifest.router);
     let router_sha = rel::sha256_file(&router).map_err(|e| problem("release", "reading the router's binary", format!("{e:#}"), "The release folder is incomplete.", "Make it again."))?;
+    let router_at = if upgrading { router_key(&router_sha) } else { ROUTER_KEY.to_owned() };
     let router_up = cx.call("release", "uploading the router's binary", || {
         let s3 = s3.clone();
-        let (bucket, router, sha) = (bucket.clone(), router.clone(), router_sha.clone());
+        let (bucket, router, sha, key) = (bucket.clone(), router.clone(), router_sha.clone(), router_at.clone());
         async move {
             // The router's own key isn't named by content: replaced when it differs.
-            let current = s3.head_object().bucket(&bucket).key("forkrail-router").send().await.ok().and_then(|h| h.metadata().and_then(|m| m.get("sha256").cloned()));
+            let current = s3.head_object().bucket(&bucket).key(&key).send().await.ok().and_then(|h| h.metadata().and_then(|m| m.get("sha256").cloned()));
             if current.as_deref() == Some(sha.as_str()) {
                 return Ok(());
             }
             let body = aws_sdk_s3::primitives::ByteStream::from_path(&router).await.map_err(|e| e.to_string())?;
-            s3.put_object().bucket(&bucket).key("forkrail-router").metadata("sha256", &sha).body(body).send().await.map(drop).map_err(|e| aws_text(&e))
+            s3.put_object().bucket(&bucket).key(&key).metadata("sha256", &sha).body(body).send().await.map(drop).map_err(|e| aws_text(&e))
         }
     });
 
@@ -606,12 +621,15 @@ pub const ALERTS_TOPIC: &str = "forkrail-alerts";
 
 /// Optimized images are deleted this many days after they're made (deploy/aws/image.sh).
 const IMAGE_DAYS: i32 = 31;
+/// Build caches are deleted this many days after they were last written: a build that used one as
+/// it was has control copy it onto itself (cache.rs), so only a cache nobody builds with goes.
+const CACHE_DAYS: i32 = 7;
 
-/// The bucket's rule that deletes optimized images (`images/`) after [`IMAGE_DAYS`], as image.sh
-/// sets it. A bucket's lifecycle rules are replaced together, so any others are read and kept.
-async fn images_expire(cx: &Cx, bucket: &str) -> Result<(), Problem> {
-    use aws_sdk_s3::types::{BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter};
-    const ID: &str = "forkrail-optimized-images";
+/// The bucket's rules that delete optimized images (`images/`) after [`IMAGE_DAYS`], as image.sh
+/// sets it, and build caches (`cache/`) [`CACHE_DAYS`] after their last use. A bucket's lifecycle
+/// rules are replaced together, so any others are read and kept.
+pub(super) async fn bucket_rules(cx: &Cx, bucket: &str) -> Result<(), Problem> {
+    use aws_sdk_s3::types::BucketLifecycleConfiguration;
     let s3 = aws_sdk_s3::Client::new(&cx.config);
     let current = cx
         .call("services", "reading the bucket's lifecycle rules", || {
@@ -625,19 +643,31 @@ async fn images_expire(cx: &Cx, bucket: &str) -> Result<(), Problem> {
             }
         })
         .await?;
-    let mut rules: Vec<LifecycleRule> = current.into_iter().filter(|r| r.id() != Some(ID)).collect();
-    rules.push(
-        LifecycleRule::builder()
-            .id(ID)
-            .status(ExpirationStatus::Enabled)
-            .filter(LifecycleRuleFilter::builder().prefix("images/").build())
-            .expiration(LifecycleExpiration::builder().days(IMAGE_DAYS).build())
-            .build()
-            .expect("a rule"),
-    );
-    let config = BucketLifecycleConfiguration::builder().set_rules(Some(rules)).build().expect("rules");
-    cx.call("services", "deleting optimized images after a month", || s3.put_bucket_lifecycle_configuration().bucket(bucket).lifecycle_configuration(config.clone()).send().map_err_text()).await?;
+    let config = BucketLifecycleConfiguration::builder().set_rules(Some(with_own_rules(current))).build().expect("rules");
+    cx.call("services", "deleting optimized images after a month and unused build caches after a week", || {
+        s3.put_bucket_lifecycle_configuration().bucket(bucket).lifecycle_configuration(config.clone()).send().map_err_text()
+    })
+    .await?;
     Ok(())
+}
+
+/// The bucket's lifecycle rules with forkrail's own in place: any other rule is kept as it is.
+fn with_own_rules(current: Vec<aws_sdk_s3::types::LifecycleRule>) -> Vec<aws_sdk_s3::types::LifecycleRule> {
+    use aws_sdk_s3::types::{ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter};
+    let own = [("forkrail-optimized-images", "images/", IMAGE_DAYS), ("forkrail-build-caches", "cache/", CACHE_DAYS)];
+    let mut rules: Vec<LifecycleRule> = current.into_iter().filter(|r| !own.iter().any(|(id, ..)| r.id() == Some(*id))).collect();
+    for (id, prefix, days) in own {
+        rules.push(
+            LifecycleRule::builder()
+                .id(id)
+                .status(ExpirationStatus::Enabled)
+                .filter(LifecycleRuleFilter::builder().prefix(prefix).build())
+                .expiration(LifecycleExpiration::builder().days(days).build())
+                .build()
+                .expect("a rule"),
+        );
+    }
+    rules
 }
 
 /// forkrail's own functions and their tables, queues and schedules, as stacks, in the order they
@@ -660,6 +690,10 @@ async fn services(cx: &Cx) -> Result<Outputs, Problem> {
         .topic_arn()
         .unwrap_or_default()
         .to_owned();
+    // Before anyone is subscribed: SNS's own policy lets every principal in the account in, the
+    // roles that run apps and builds among them.
+    let policy = alerts_topic_policy(&topic, cx.account(), &cx.caller.partition).to_string();
+    cx.call("services", "keeping the alerts topic to its alarms", || sns.set_topic_attributes().topic_arn(&topic).attribute_name("Policy").attribute_value(&policy).send().map_err_text()).await?;
     if let Some(email) = &cx.record.email {
         cx.call("services", "subscribing your email to alerts", || sns.subscribe().topic_arn(&topic).protocol("email").endpoint(email).send().map_err_text()).await?;
         cx.report.note(format!("     AWS sent {email} a message to confirm alerts: click its link."));
@@ -681,14 +715,19 @@ async fn services(cx: &Cx) -> Result<Outputs, Problem> {
     // retention's schedule calls it, so those two wait for control.
     let control_first = async {
         let control = cx.stack("services", "control", &control_parameters).await?;
-        let (retention, builder) = tokio::join!(cx.stack("services", "retention", &[]), cx.stack("services", "builder", &builder_parameters));
+        let retention = async {
+            cx.stack("services", "retention", &[]).await?;
+            // The upgrader: control's code, whose daily check is in retention's schedule group.
+            cx.stack("services", "upgrade", &[("CodeKey", key("control"))]).await
+        };
+        let (retention, builder) = tokio::join!(retention, cx.stack("services", "builder", &builder_parameters));
         retention?;
         builder?;
         Ok::<_, Problem>(control)
     };
     let optimizer = async {
         let optimizer = cx.stack("services", "image", &image_parameters).await?;
-        images_expire(cx, &bucket).await?;
+        bucket_rules(cx, &bucket).await?;
         Ok::<_, Problem>(optimizer)
     };
     let (control, notify, state, web, schedules, optimizer, screenshot, guard) = tokio::join!(
@@ -731,6 +770,7 @@ const MEMORY: &[(&str, &str, u32)] = &[
     ("builder", "MemorySize", 4096),
     ("builder", "LargeMemorySize", 8192),
     ("install-fetch", "MemorySize", 1024),
+    ("upgrade", "MemorySize", 1024),
 ];
 
 /// `parameters` with the stack's memory fitted to `cap`: each function gets what it asks for or the
@@ -772,7 +812,7 @@ fn short(commit: &str) -> &str {
 }
 
 /// The step's output `key`, or a problem saying the record lacks it.
-fn need(cx: &Cx, step: &str, from: &str, key: &str) -> Result<String, Problem> {
+pub(super) fn need(cx: &Cx, step: &str, from: &str, key: &str) -> Result<String, Problem> {
     cx.record.output(from, key).map(str::to_owned).ok_or_else(|| {
         problem(
             step,
@@ -798,7 +838,7 @@ async fn machine(cx: &Cx, step: &str, name: &str, mut parameters: Vec<(&str, Str
 
 /// Sets a machine up: `files` to the bucket, then `script` on it through SSM, with `env`.
 #[allow(clippy::too_many_arguments)]
-async fn set_up(cx: &Cx, step: &str, instance: &str, dir: &str, files: Vec<(&str, String)>, script: &str, env: &[(&str, String)], minutes: u64) -> Result<String, Problem> {
+pub(super) async fn set_up(cx: &Cx, step: &str, instance: &str, dir: &str, files: Vec<(&str, String)>, script: &str, env: &[(&str, String)], minutes: u64) -> Result<String, Problem> {
     let s3 = aws_sdk_s3::Client::new(&cx.config);
     let bucket = cx.bucket();
     cx.call(step, "copying the machine's setup files", || boxes::upload(&s3, &bucket, dir, &files)).await?;
@@ -866,7 +906,7 @@ async fn analytics(cx: &Cx) -> Result<Outputs, Problem> {
 }
 
 /// The router's settings: the install's queues, the analytics box, the domain and its zone.
-fn router_env(cx: &Cx) -> Result<String, Problem> {
+pub(super) fn router_env(cx: &Cx) -> Result<String, Problem> {
     let bucket = cx.bucket();
     let region = cx.region();
     let analytics = need(cx, "router", "analytics", "private_ip")?;
@@ -1030,7 +1070,7 @@ async fn forkrail(cx: &Cx, step: &str, action: &str, args: &[&str]) -> Result<()
 }
 
 /// The dashboard's memory: what it asks for, or less where the account allows less.
-const DASHBOARD_MEMORY_MB: u32 = 1024;
+pub(super) const DASHBOARD_MEMORY_MB: u32 = 1024;
 
 /// The dashboard, deployed like any site: the forkrail-web project with its role and the
 /// analytics egress, served at `dashboard.<domain>`. A release built it already (`web_built`):
@@ -1088,7 +1128,7 @@ async fn dashboard(cx: &Cx) -> Result<Outputs, Problem> {
 
     forkrail(cx, "dashboard", "giving the dashboard its role and the analytics box", &["project", project, "--role", "forkrail-dashboard", "--egress", "analytics"]).await?;
     let deployed = if built {
-        match fresh_build(&unpacked) {
+        match fresh_build(&unpacked, "forkrail install") {
             Ok(()) => forkrail(cx, "dashboard", "putting the dashboard online", &["publish", &dir, "--memory", &memory]).await,
             Err(e) => Err(problem("dashboard", "reading the dashboard's build", e.to_string(), "The release's built dashboard isn't a forkrail build.", "Make the release folder again.")),
         }
@@ -1114,10 +1154,10 @@ async fn dashboard(cx: &Cx) -> Result<Outputs, Problem> {
 }
 
 /// The install bucket's object `key`, into the file `into`.
-async fn download_object(cx: &Cx, key: &str, into: &std::path::Path) -> Result<(), Problem> {
+pub(super) async fn download_object(cx: &Cx, key: &str, into: &std::path::Path) -> Result<(), Problem> {
     let s3 = aws_sdk_s3::Client::new(&cx.config);
     let bucket = cx.bucket();
-    cx.call("dashboard", "downloading the dashboard's build", || {
+    cx.call("dashboard", &format!("downloading {key}"), || {
         let (s3, bucket) = (s3.clone(), bucket.clone());
         async move {
             let out = s3.get_object().bucket(&bucket).key(key).send().await.map_err(|e| aws_text(&e))?;
@@ -1129,7 +1169,7 @@ async fn download_object(cx: &Cx, key: &str, into: &std::path::Path) -> Result<(
 }
 
 /// Deletes what the install's bucket has under `prefix`, as far as it can.
-async fn clear_prefix(cx: &Cx, prefix: &str) {
+pub(super) async fn clear_prefix(cx: &Cx, prefix: &str) {
     let s3 = aws_sdk_s3::Client::new(&cx.config);
     let bucket = cx.bucket();
     let Ok(listed) = s3.list_objects_v2().bucket(&bucket).prefix(prefix).send().await else { return };
@@ -1141,7 +1181,7 @@ async fn clear_prefix(cx: &Cx, prefix: &str) {
 }
 
 /// Unpacks a .tar.gz with one top folder into `into`: that folder.
-fn unpack(tarball: &std::path::Path, into: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+pub(super) fn unpack(tarball: &std::path::Path, into: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     std::fs::create_dir_all(into)?;
     let file = std::fs::File::open(tarball)?;
     tar::Archive::new(flate2::read::GzDecoder::new(file)).unpack(into)?;
@@ -1151,12 +1191,12 @@ fn unpack(tarball: &std::path::Path, into: &std::path::Path) -> std::io::Result<
 
 /// A release's built dashboard is one build for every install: each publishes it as a deployment
 /// of its own, with a new id (an id is only in the build's build.json), made by the installer.
-fn fresh_build(dir: &std::path::Path) -> anyhow::Result<()> {
+pub(super) fn fresh_build(dir: &std::path::Path, deployer: &str) -> anyhow::Result<()> {
     let path = dir.join("build.json");
     let mut build: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     let object = build.as_object_mut().ok_or_else(|| anyhow::anyhow!("{} isn't an object", path.display()))?;
     object.insert("id".into(), forkrail_common::random_hex(4).into());
-    object.insert("deployer".into(), "forkrail install".into());
+    object.insert("deployer".into(), deployer.into());
     std::fs::write(&path, serde_json::to_vec_pretty(&build)?)?;
     Ok(())
 }
@@ -1205,26 +1245,87 @@ async fn protection(cx: &Cx) -> Result<Outputs, Problem> {
     Ok(outputs)
 }
 
-/// The alerts topic's policy, with AWS Budgets allowed to publish to it (as AWS's guide for budget
-/// notifications gives it). What else the policy allows stays.
-async fn let_budgets_publish(cx: &Cx, topic: &str) -> Result<(), Problem> {
-    const SID: &str = "ForkrailBudgetsPublish";
-    let sns = aws_sdk_sns::Client::new(&cx.config);
-    let attributes = cx.call("protection", "reading the alerts topic's policy", || sns.get_topic_attributes().topic_arn(topic).send().map_err_text()).await?;
-    let current = attributes.attributes().and_then(|a| a.get("Policy")).cloned().unwrap_or_default();
-    let mut policy: serde_json::Value = serde_json::from_str(&current).unwrap_or_else(|_| serde_json::json!({"Version": "2012-10-17", "Statement": []}));
-    let account = cx.account();
-    let statement = serde_json::json!({
-        "Sid": SID,
+/// The roles that run code forkrail didn't write (apps, builds, page previews): the alerts topic
+/// refuses them everything.
+const NEVER_ON_ALERTS: [&str; 3] = [forkrail_common::install::WORKER_ROLE, "forkrail-builder", "forkrail-screenshot"];
+/// Every action on a topic: SNS refuses the `sns:*` wildcard in a topic policy.
+const TOPIC_ACTIONS: [&str; 13] = [
+    "sns:Publish",
+    "sns:Subscribe",
+    "sns:GetTopicAttributes",
+    "sns:SetTopicAttributes",
+    "sns:AddPermission",
+    "sns:RemovePermission",
+    "sns:DeleteTopic",
+    "sns:ListSubscriptionsByTopic",
+    "sns:GetDataProtectionPolicy",
+    "sns:PutDataProtectionPolicy",
+    "sns:TagResource",
+    "sns:UntagResource",
+    "sns:ListTagsForResource",
+];
+const BUDGETS_SID: &str = "ForkrailBudgetsPublish";
+
+/// The alerts topic's policy, in place of SNS's own (which lets every principal in the account
+/// publish, subscribe and change it): the account's CloudWatch alarms and AWS Budgets publish;
+/// administrators manage it by their own IAM policies; the roles that run code forkrail didn't
+/// write are refused everything. As deploy/aws/test-env.sh `alerts_topic_policy` gives it, with
+/// Budgets (`let_budgets_publish`) already in. An install made before this has SNS's own policy
+/// on its topic: an upgrade puts this one there in its place.
+pub(crate) fn alerts_topic_policy(topic: &str, account: &str, partition: &str) -> serde_json::Value {
+    let never: Vec<String> = NEVER_ON_ALERTS.iter().map(|role| format!("arn:{partition}:iam::{account}:role/{role}")).collect();
+    serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "AlarmsPublish",
+                "Effect": "Allow",
+                "Principal": {"Service": "cloudwatch.amazonaws.com"},
+                "Action": "sns:Publish",
+                "Resource": topic,
+                "Condition": {
+                    "StringEquals": {"aws:SourceAccount": account},
+                    "ArnLike": {"aws:SourceArn": format!("arn:{partition}:cloudwatch:*:{account}:alarm:*")},
+                },
+            },
+            budgets_publish(topic, account, partition),
+            {
+                "Sid": "NeverCodeForkrailDidntWrite",
+                "Effect": "Deny",
+                "Principal": "*",
+                "Action": TOPIC_ACTIONS,
+                "Resource": topic,
+                "Condition": {"ArnLike": {"aws:PrincipalArn": never}},
+            },
+        ],
+    })
+}
+
+/// The statement that lets AWS Budgets publish to the alerts topic, as AWS's guide for budget
+/// notifications gives it.
+fn budgets_publish(topic: &str, account: &str, partition: &str) -> serde_json::Value {
+    serde_json::json!({
+        "Sid": BUDGETS_SID,
         "Effect": "Allow",
         "Principal": {"Service": "budgets.amazonaws.com"},
         "Action": "SNS:Publish",
         "Resource": topic,
         "Condition": {
             "StringEquals": {"aws:SourceAccount": account},
-            "ArnLike": {"aws:SourceArn": format!("arn:{}:budgets::{account}:*", cx.caller.partition)},
+            "ArnLike": {"aws:SourceArn": format!("arn:{partition}:budgets::{account}:*")},
         },
-    });
+    })
+}
+
+/// The alerts topic's policy, with AWS Budgets allowed to publish to it: for an install whose topic
+/// still has another policy. What else the policy allows stays.
+async fn let_budgets_publish(cx: &Cx, topic: &str) -> Result<(), Problem> {
+    const SID: &str = BUDGETS_SID;
+    let sns = aws_sdk_sns::Client::new(&cx.config);
+    let attributes = cx.call("protection", "reading the alerts topic's policy", || sns.get_topic_attributes().topic_arn(topic).send().map_err_text()).await?;
+    let current = attributes.attributes().and_then(|a| a.get("Policy")).cloned().unwrap_or_default();
+    let mut policy: serde_json::Value = serde_json::from_str(&current).unwrap_or_else(|_| serde_json::json!({"Version": "2012-10-17", "Statement": []}));
+    let statement = budgets_publish(topic, cx.account(), &cx.caller.partition);
     let Some(statements) = policy.get_mut("Statement").and_then(|s| s.as_array_mut()) else {
         return Err(problem("protection", "reading the alerts topic's policy", current, "The alerts topic's policy isn't one forkrail can read.", "Run `forkrail install` again; if it stops here again, open an issue."));
     };
@@ -1264,11 +1365,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_alerts_topic_lets_in_its_alarms_alone() {
+        let topic = "arn:aws:sns:us-east-1:123456789012:forkrail-alerts";
+        let policy = alerts_topic_policy(topic, "123456789012", "aws");
+        let statements = policy["Statement"].as_array().unwrap();
+        // No statement lets in every principal of the account, as SNS's own does.
+        for s in statements.iter().filter(|s| s["Effect"] == "Allow") {
+            assert!(s["Principal"]["Service"].is_string(), "{s}");
+            assert_eq!(s["Condition"]["StringEquals"]["aws:SourceAccount"], "123456789012");
+        }
+        let services: Vec<&str> = statements.iter().filter(|s| s["Effect"] == "Allow").map(|s| s["Principal"]["Service"].as_str().unwrap()).collect();
+        assert_eq!(services, ["cloudwatch.amazonaws.com", "budgets.amazonaws.com"]);
+        let deny = statements.iter().find(|s| s["Effect"] == "Deny").unwrap();
+        assert_eq!(deny["Principal"], "*");
+        assert_eq!(deny["Action"].as_array().unwrap().len(), 13);
+        assert_eq!(
+            deny["Condition"]["ArnLike"]["aws:PrincipalArn"],
+            serde_json::json!(["arn:aws:iam::123456789012:role/forkrail-worker", "arn:aws:iam::123456789012:role/forkrail-builder", "arn:aws:iam::123456789012:role/forkrail-screenshot"])
+        );
+        // `let_budgets_publish` finds its statement there by its Sid, and puts it back once.
+        assert_eq!(statements.iter().filter(|s| s["Sid"] == BUDGETS_SID).count(), 1);
+    }
+
+    #[test]
     fn every_step_says_what_it_does() {
         for (id, title) in ALL {
             assert!(!about(id).is_empty(), "{id}");
             assert!(title.len() < 40, "{title}");
         }
+    }
+
+    #[test]
+    fn the_buckets_own_rules_replace_theirs_and_keep_every_other() {
+        use aws_sdk_s3::types::{ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter};
+        let rule = |id: &str, prefix: &str, days: i32| {
+            LifecycleRule::builder()
+                .id(id)
+                .status(ExpirationStatus::Enabled)
+                .filter(LifecycleRuleFilter::builder().prefix(prefix).build())
+                .expiration(LifecycleExpiration::builder().days(days).build())
+                .build()
+                .unwrap()
+        };
+        // analytics.sh's backups rule stays; an older image rule is replaced, not doubled.
+        let rules = with_own_rules(vec![rule("forkrail-box-backups", "backups/", 14), rule("forkrail-optimized-images", "images/", 90)]);
+        let seen: Vec<(Option<&str>, Option<&str>, Option<i32>)> = rules.iter().map(|r| (r.id(), r.filter().and_then(|f| f.prefix()), r.expiration().and_then(|e| e.days()))).collect();
+        assert_eq!(
+            seen,
+            [
+                (Some("forkrail-box-backups"), Some("backups/"), Some(14)),
+                (Some("forkrail-optimized-images"), Some("images/"), Some(IMAGE_DAYS)),
+                (Some("forkrail-build-caches"), Some("cache/"), Some(CACHE_DAYS)),
+            ]
+        );
+        // Applied again, the same rules.
+        assert_eq!(with_own_rules(rules.clone()), rules);
     }
 
     #[test]
@@ -1287,6 +1438,36 @@ mod tests {
         let builder = fit_memory("builder", &[], Some(512));
         assert_eq!((get(&builder, "MemorySize").as_deref(), get(&builder, "LargeMemorySize").as_deref()), (Some("512"), Some("0")));
         assert_eq!(get(&fit_memory("screenshot", &[], Some(512)), "MemorySize").as_deref(), Some("512"));
+    }
+
+    #[test]
+    fn every_function_that_asks_for_more_than_a_new_account_allows_is_fitted() {
+        // Each template's memory parameters (MemorySize, LargeMemorySize) and their defaults: any
+        // over 512 MB, the lowest limit seen on a new account, must be in MEMORY, or that stack
+        // can't be made there.
+        for name in [
+            "builder", "control", "cost-tags", "guard", "image", "install-analytics", "install-fetch", "install-network", "install-roles", "install-secrets", "notify", "registry", "retention",
+            "schedules", "screenshot", "secrets", "spend-backstop", "state", "upgrade", "web",
+        ] {
+            let body = super::super::stacks::template(name).unwrap();
+            let mut lines = body.lines().skip_while(|l| *l != "Parameters:").skip(1).take_while(|l| l.is_empty() || l.starts_with(' ') || l.starts_with('#'));
+            let mut parameter: Option<String> = None;
+            while let Some(line) = lines.next() {
+                if let Some(p) = line.strip_prefix("  ").filter(|p| !p.starts_with(' ')).and_then(|p| p.strip_suffix(':')) {
+                    parameter = p.ends_with("MemorySize").then(|| p.to_owned());
+                } else if let (Some(p), Some(value)) = (&parameter, line.trim().strip_prefix("Default:")) {
+                    let wanted: u32 = value.trim().trim_matches('"').parse().unwrap_or_else(|_| panic!("{name}'s {p} default {value:?} isn't a number"));
+                    if wanted > 512 {
+                        assert!(MEMORY.contains(&(name, p.as_str(), wanted)), "{name}'s {p} asks for {wanted} MB: list it in MEMORY so it fits a new account's limit");
+                    }
+                }
+            }
+        }
+        assert_eq!(get_memory("upgrade", 512), Some("512".to_owned()));
+    }
+
+    fn get_memory(stack: &str, cap: u32) -> Option<String> {
+        fit_memory(stack, &[], Some(cap)).into_iter().find(|(k, _)| k == "MemorySize").map(|(_, v)| v)
     }
 
     #[test]
@@ -1319,7 +1500,7 @@ mod tests {
         let into = dir.path().join("unpacked");
         let top = unpack(&tarball, &into).unwrap();
         assert_eq!(top, into.join("forkrail-web-built"));
-        fresh_build(&top).unwrap();
+        fresh_build(&top, "forkrail install").unwrap();
         let build: serde_json::Value = serde_json::from_slice(&std::fs::read(top.join("build.json")).unwrap()).unwrap();
         assert_ne!(build["id"], "00000000");
         assert_eq!(build["id"].as_str().map(str::len), Some(8));

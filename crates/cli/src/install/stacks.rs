@@ -33,6 +33,7 @@ pub fn template(name: &str) -> Option<&'static str> {
         "secrets" => include_str!("../../../../deploy/install/secrets.yaml"),
         "spend-backstop" => include_str!("../../../../deploy/install/spend-backstop.yaml"),
         "state" => include_str!("../../../../deploy/install/state.yaml"),
+        "upgrade" => include_str!("../../../../deploy/install/upgrade.yaml"),
         "web" => include_str!("../../../../deploy/install/web.yaml"),
         _ => return None,
     })
@@ -59,6 +60,7 @@ pub fn purpose(name: &str) -> &'static str {
         "screenshot" => "page previews",
         "spend-backstop" => "the spending limit",
         "state" => "the install's tables",
+        "upgrade" => "the upgrader",
         "web" => "the dashboard's tables",
         _ => "a part of forkrail",
     }
@@ -317,10 +319,70 @@ mod tests {
 
     #[test]
     fn every_template_is_built_in_and_small_enough() {
-        for name in ["builder", "control", "cost-tags", "guard", "image", "install-analytics", "install-network", "install-roles", "install-secrets", "notify", "registry", "retention", "schedules", "screenshot", "secrets", "spend-backstop", "state", "web"] {
+        for name in ALL {
             let body = template(name).unwrap();
             assert!(body.len() <= 51_200, "{name} is {} bytes, over what CloudFormation takes inline", body.len());
         }
+    }
+
+    /// Every template's names, for the checks below.
+    const ALL: [&str; 20] = [
+        "builder", "control", "cost-tags", "guard", "image", "install-analytics", "install-fetch", "install-network", "install-roles", "install-secrets", "notify", "registry", "retention", "schedules",
+        "screenshot", "secrets", "spend-backstop", "state", "upgrade", "web",
+    ];
+
+    /// The plain (unquoted) values in `body` that YAML can't read: one holding ": " (a second
+    /// mapping on the line, "mapping values are not allowed here") or ending in ":". Block
+    /// scalars (| and >) and their lines are left alone. Not a YAML parser: CloudFormation's is the
+    /// judge, but it only speaks when a stack is applied, in someone's account.
+    fn unreadable_values(body: &str) -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        let mut block: Option<usize> = None;
+        for (i, line) in body.lines().enumerate() {
+            let indent = line.len() - line.trim_start().len();
+            let text = line.trim_start();
+            if let Some(at) = block {
+                if text.is_empty() || indent > at {
+                    continue;
+                }
+                block = None;
+            }
+            if text.is_empty() || text.starts_with('#') {
+                continue;
+            }
+            let item = text.strip_prefix("- ").unwrap_or(text);
+            let Some((key, value)) = item.split_once(": ") else { continue };
+            if key.starts_with(['"', '\'', '!', '{', '[']) || key.contains(' ') {
+                continue;
+            }
+            let value = value.split(" #").next().unwrap_or("").trim();
+            if value.starts_with(['|', '>']) {
+                block = Some(indent);
+                continue;
+            }
+            if value.is_empty() || value.starts_with(['"', '\'', '[', '{', '&', '*']) {
+                continue;
+            }
+            // A tag's value (!Sub "...", !Ref X): what follows the tag is checked the same way.
+            let plain = if value.starts_with('!') { value.split_once(' ').map_or("", |(_, rest)| rest.trim()) } else { value };
+            if plain.starts_with(['"', '\'', '[', '{']) {
+                continue;
+            }
+            if plain.contains(": ") || plain.ends_with(':') {
+                found.push((i + 1, line.to_owned()));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn every_value_reads_as_yaml() {
+        for name in ALL {
+            let bad = unreadable_values(template(name).unwrap());
+            assert!(bad.is_empty(), "{name}.yaml has values YAML can't read (quote them): {bad:?}");
+        }
+        assert_eq!(unreadable_values("    Description: Control's zip: the upgrader\n").len(), 1);
+        assert!(unreadable_values("    Description: \"Control's zip: the upgrader\"\n    Cmd: |\n      a: b\n").is_empty());
     }
 
     #[test]

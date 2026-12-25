@@ -184,7 +184,7 @@ fn scheduler(ctx: &Ctx) -> aws_sdk_scheduler::Client {
     aws_sdk_scheduler::Client::from_conf(config)
 }
 
-fn sqs(ctx: &Ctx) -> aws_sdk_sqs::Client {
+pub(crate) fn sqs(ctx: &Ctx) -> aws_sdk_sqs::Client {
     let config = aws_sdk_sqs::config::Builder::from(&ctx.config).region(aws_sdk_sqs::config::Region::new(ctx.install.home_region.clone())).build();
     aws_sdk_sqs::Client::from_conf(config)
 }

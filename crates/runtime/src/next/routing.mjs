@@ -9,6 +9,8 @@
 //   5. @next/routing's resolveRoutes (server.mjs)
 //   6. `routeParams`, `handlerQuery`, `location`: what the entrypoint is told
 
+import querystring from 'node:querystring';
+
 /// Request headers that carry Next's own routing verdicts between its layers. A client that sends
 /// one would be speaking for the platform: `next-resume: 1` makes a page read the request body as
 /// trusted postponed state, `x-matched-path` and `x-now-route-matches` choose the page and its
@@ -70,6 +72,19 @@ export function publicOrigin(headers) {
   );
   const host = named.find((value) => /^[A-Za-z0-9.\-_\[\]:]+$/.test(value)) ?? 'localhost';
   return { proto, host, origin: `${proto}://${host}` };
+}
+
+/// A config redirect's target with the request's own query taken along, as Next's server writes
+/// it (`prepareDestination`, then `stringifyQuery`): the request's keys first, the destination's
+/// own over them, `_rsc` left out. `@next/routing` adds the request's query only to a destination
+/// that has none. `target` is a URL; returns a new one.
+export function withRequestQuery(target, requestSearch) {
+  const asked = querystring.parse(String(requestSearch ?? '').replace(/^\?/, ''));
+  delete asked._rsc;
+  if (!Object.keys(asked).length) return target;
+  const merged = new URL(target);
+  merged.search = querystring.stringify({ ...asked, ...querystring.parse(merged.search.slice(1)) });
+  return merged;
 }
 
 /// Next answers a path with `//` or `\` with a 308 to the cleaned path (base-server's
@@ -315,11 +330,23 @@ export function urlSpelling(pathname) {
   }
 }
 
+/// A prerendered path's name (`decodedPath`'s spelling: `/closed/100%`, `/closed/literal%20value`
+/// for a param that reads `literal%20value`) as a URL writes it: `urlSpelling`, but an encoded
+/// slash the build kept in the name (`%2F`) stays one, where any other `%` is the name's own.
+export function prerenderSpelling(name) {
+  return name
+    .split(/%2F/i)
+    .map((part) => urlSpelling(part))
+    .join('%2F');
+}
+
 /// Every pathname routing may land on: the functions, the static files, and the paths the build
 /// prerendered. The last are how a route with `fallback: false` (or `dynamicParams = false`)
 /// works at all: its pattern only matches in Draft Mode, so a path is found only if the build
-/// made it. With `trailingSlash: true` a page's address ends in a slash, so each page is known
-/// under that form too.
+/// made it. Each page is known with a trailing slash too: with `trailingSlash: true` that is its
+/// address, and without it Next's own server still serves `/about/` as `/about` wherever its
+/// trailing-slash redirect doesn't send it there first (`skipTrailingSlashRedirect`, a rewrite
+/// onto `/about/`), as its filesystem check drops the slash.
 export function routablePathnames(manifest) {
   const base = manifest.basePath || '';
   const names = new Set([...Object.keys(manifest.functions), ...Object.keys(manifest.statics), ...Object.keys(manifest.prerenders ?? {})]);
@@ -327,9 +354,7 @@ export function routablePathnames(manifest) {
     if (name === `${base}/index`) names.add(base || '/');
     else if (name.endsWith('/index')) names.add(name.slice(0, -'/index'.length));
   }
-  if (manifest.trailingSlash) {
-    for (const name of [...names]) if (!name.endsWith('/') && !/\.[^/]+$/.test(name)) names.add(`${name}/`);
-  }
+  for (const name of [...names]) if (!name.endsWith('/') && !/\.[^/]+$/.test(name)) names.add(`${name}/`);
   return [...names];
 }
 
@@ -386,7 +411,9 @@ function rscInput(prefetch, segment, stateTree, nextUrl) {
 /// base64url. Empty when none of the four headers is there.
 export async function rscHash(headers) {
   const prefetch = headers['next-router-prefetch'];
-  const input = rscInput(['1', '2', '3'].includes(prefetch) ? prefetch : undefined, headers['next-router-segment-prefetch'], headers['next-router-state-tree'], headers['next-url']);
+  // The prefetch kinds Next's client sends (16.5 added 4, RUNTIME_NAVIGATION); any other value
+  // is left out, as Next's base-server leaves it.
+  const input = rscInput(['1', '2', '3', '4'].includes(prefetch) ? prefetch : undefined, headers['next-router-segment-prefetch'], headers['next-router-state-tree'], headers['next-url']);
   if (input === null) return { hash: '', legacy: '' };
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input))).subarray(0, 12);
   const hash = Buffer.from(digest).toString('base64url');

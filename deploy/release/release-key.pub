@@ -1,0 +1,4 @@
+# forkrail's release key, public half (Ed25519, base64): installs' upgraders take only releases
+# signed with its private half (crates/cli/src/install/sign.rs). Made once with
+# `forkrail release-key new DIR`; the private half stays on the machine that publishes.
+h5EJPr+9UJ2+iBO+xTjNVCR/4PAVHBzqOg2rn7nvAp0=

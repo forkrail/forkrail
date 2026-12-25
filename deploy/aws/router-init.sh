@@ -13,6 +13,9 @@ FORKRAIL_HOME_REGION=@STATE_REGION@
 FORKRAIL_ROUTES=s3://@BUCKET@/state/routes.json
 FORKRAIL_FUNCTION=@FUNCTION@
 RUST_LOG=info
+# The tester's port from the tester's machine too (the router's own default is 127.0.0.1); the
+# security group opens it to the tester's IP only.
+FORKRAIL_LISTEN=0.0.0.0:8080
 EOF
 
 # Workers outside a VPC dial the router's public IP: its Elastic IP once test-env.sh has attached one.

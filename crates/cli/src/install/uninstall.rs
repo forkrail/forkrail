@@ -34,7 +34,7 @@ use super::{DEFAULT_REGION, NEVER_ENV, aws, checks, find, stacks};
 ///    the builder, the guard, the retention and the schedules stacks point at;
 /// 3. the roles everything above ran as, and the stacks of the keys (which keep their keys).
 const STACK_WAVES: &[&[&str]] = &[
-    &["install-router", "install-analytics", "guard", "screenshot", "image", "builder", "retention", "schedules", "web", "state", "notify", "registry", "install-fetch"],
+    &["install-router", "install-analytics", "upgrade", "guard", "screenshot", "image", "builder", "retention", "schedules", "web", "state", "notify", "registry", "install-fetch"],
     &["install-network", "control"],
     &["install-roles", "install-secrets", "secrets"],
 ];
@@ -42,8 +42,9 @@ const STACK_WAVES: &[&[&str]] = &[
 const BILLING_STACKS: &[&str] = &["spend-backstop", "cost-tags"];
 const ALIASES: &[&str] = &["alias/forkrail-env", "alias/forkrail-install", "alias/forkrail-state", "alias/forkrail-notify", "alias/forkrail-web"];
 const TABLES: &[&str] = &[forkrail_common::install::STATE_TABLE, forkrail_common::install::WEB_TABLE];
-/// The apps' env layers, `forkrail-env-<project>` (`forkrail_common::envfile::layer_name`).
-const ENV_LAYER_PREFIX: &str = "forkrail-env-";
+/// The apps' layers: env, `forkrail-env-<project>` (`forkrail_common::envfile::layer_name`), and
+/// code cache, `forkrail-cache-<project>` (`forkrail_common::codecache::layer_name`).
+const LAYER_PREFIXES: [&str; 2] = ["forkrail-env-", forkrail_common::codecache::LAYER_PREFIX];
 
 pub struct Options {
     pub profile: Option<String>,
@@ -338,7 +339,7 @@ async fn found_in(config: &SdkConfig, code_bucket: &str) -> Result<Vec<String>, 
         Err(e) => return Err(aws_text(&e)),
     }
     let layers = lambda.list_layers().send().await.map_err(|e| aws_text(&e))?;
-    if layers.layers().iter().any(|l| l.layer_name().is_some_and(|n| n.starts_with(ENV_LAYER_PREFIX))) {
+    if layers.layers().iter().any(|l| l.layer_name().is_some_and(|n| LAYER_PREFIXES.iter().any(|p| n.starts_with(p)))) {
         found.push("env layers".into());
     }
     let kms = aws_sdk_kms::Client::new(config);
@@ -392,15 +393,15 @@ async fn stacks_in(config: &SdkConfig) -> Result<Vec<String>, String> {
     Ok(found.into_iter().map(|(name, _)| name).collect())
 }
 
-/// Every version of the apps' env layers (`forkrail-env-<project>`). A publish deletes its own;
-/// these are what an interrupted one left.
+/// Every version of the apps' layers (`LAYER_PREFIXES`): what an interrupted publish left of the
+/// env ones, and the projects' code caches.
 async fn delete_layers(config: &SdkConfig) -> Result<(), String> {
     let lambda = aws_sdk_lambda::Client::new(config);
     let mut marker = None;
     loop {
         let page = lambda.list_layers().set_marker(marker).send().await.map_err(|e| aws_text(&e))?;
         for layer in page.layers() {
-            let Some(name) = layer.layer_name().filter(|n| n.starts_with(ENV_LAYER_PREFIX)) else { continue };
+            let Some(name) = layer.layer_name().filter(|n| LAYER_PREFIXES.iter().any(|p| n.starts_with(p))) else { continue };
             let mut versions_marker = None;
             loop {
                 let versions = lambda.list_layer_versions().layer_name(name).set_marker(versions_marker).send().await.map_err(|e| aws_text(&e))?;
@@ -626,13 +627,13 @@ mod tests {
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), count, "a stack is in two waves");
-        assert_eq!(count, 18);
+        assert_eq!(count, 19);
         for name in &all {
             assert!(super::super::stacks::template(name).is_some(), "no template {name}");
         }
         let wave = |name: &str| STACK_WAVES.iter().position(|w| w.contains(&name)).unwrap();
         assert!(wave("install-network") > wave("install-router") && wave("install-network") > wave("install-analytics"));
-        for user in ["builder", "guard", "retention", "schedules"] {
+        for user in ["builder", "guard", "retention", "schedules", "upgrade"] {
             assert!(wave("control") > wave(user));
         }
         assert!(STACK_WAVES[..2].iter().all(|w| !w.contains(&"install-roles")));

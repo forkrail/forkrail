@@ -1,5 +1,6 @@
 //! Types and helpers shared by the router, the Lambda worker runtime and the CLI.
 
+pub mod codecache;
 pub mod domains;
 #[cfg(feature = "envfile")]
 pub mod envfile;
@@ -21,6 +22,7 @@ pub mod routes;
 pub mod rules;
 pub mod schedules;
 pub mod statics;
+pub mod unknown;
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -100,6 +102,62 @@ pub struct WarmReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
+
+/// Asks a Node deployment's function for its app's code cache (V8's compiled code of the modules it
+/// loaded, made after it ran): the deploy ships it with the project's next deployment, whose cold
+/// starts read compiled code instead of compiling it again (the runtime's codecache.rs; Vercel's
+/// "bytecode caching"). Sent by the CLI's codecache.rs, once a deployment is live.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeCacheRequest {
+    /// Always true: what tells this payload from a worker's.
+    pub code_cache: bool,
+    /// The function version's `codecache::TOKEN_ENV`: without it, the runtime answers with nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+/// What a code cache invocation answers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CodeCacheReport {
+    pub code_cache: bool,
+    /// The cache, a pack (codecache.rs) zipped and in base64; empty with `error`.
+    #[serde(default)]
+    pub pack: String,
+    #[serde(default)]
+    pub files: u64,
+    /// Modules' caches that didn't fit in the answer, the smallest.
+    #[serde(default)]
+    pub left_out: u64,
+    /// The Node that made it (`v24.13.0`): V8 takes a cache only from its own.
+    #[serde(default)]
+    pub node: String,
+    /// How many requests the app had answered in this environment: with none, it has only what
+    /// starting it compiled.
+    #[serde(default)]
+    pub requests: u64,
+    /// The app didn't start with the caches it was given, so this environment started it without:
+    /// what's kept of the deployment's isn't to be added to but replaced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh: bool,
+    /// How long the app took to start, when this invocation started it.
+    #[serde(default)]
+    pub app_start_ms: u64,
+    /// What the app's start said of the cache it was shipped (`120 of 130 modules read compiled`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_with: Option<String>,
+    /// Why there's none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// There's none because the project turned it off: what's kept of its caches goes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+}
+
+/// Where a code cache's file is in its layer's zip, and so under `/opt`: `cjs.pack`.
+pub const CODE_CACHE_ZIP_DIR: &str = "forkrail-cache/";
+
+/// A Node app's module pack (the CLI's modulepack.rs), beside `app/` in its package.
+pub const MODULE_PACK_FILE: &str = "modules.pack";
 
 /// TLS server name of the router's self-signed tunnel certificate.
 pub const TUNNEL_SERVER_NAME: &str = "forkrail-router";
@@ -317,6 +375,11 @@ pub const RETRY_APP_EXITED: &str = "app-exited";
 pub const RETRY_APP_CONNECTION: &str = "app-connection";
 /// With `app-connection`: what failed, for the router's log.
 pub const APP_ERROR_HEADER: &str = "x-forkrail-app-error";
+/// On a worker's 500: the app died of an error this request threw (its shim named the request).
+/// The router answers it as Vercel answers a function that crashed, 500 `FUNCTION_INVOCATION_FAILED`,
+/// and never runs it again: the same request would only kill another worker. The worker goes with
+/// the app, as after any death.
+pub const CRASHED_HEADER: &str = "x-forkrail-crashed";
 
 /// Worker side: announce ourselves on a fresh tunnel connection and wait for the ack.
 pub async fn send_preface<S>(io: &mut S, preface: &Preface) -> std::io::Result<()>

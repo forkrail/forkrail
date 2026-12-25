@@ -333,6 +333,11 @@ impl Registry {
         self.inner.lock().unwrap().routes.domain(host).is_some()
     }
 
+    /// The install's base domain (`FORKRAIL_BASE_DOMAIN`), where every project has its host.
+    pub fn base_domain(&self) -> Option<&str> {
+        self.base_domain.as_deref()
+    }
+
     /// Where a run of `project`'s schedule `key` goes: its production deployment
     /// (`<project>.<base>`), if that has a schedule of that key.
     pub fn schedule(&self, project: &str, key: &str) -> Option<crate::schedules::Found> {
@@ -945,6 +950,7 @@ mod tests {
             created: None,
             skew_id: None,
             next: None,
+            unknown: Default::default(),
         }
     }
 

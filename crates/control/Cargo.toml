@@ -10,7 +10,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.104"
 aws-config = "1.13.0"
-forkrail-cli = { version = "0.1.0", path = "../cli" }
+aws-sdk-lambda = "1.156.0"
+forkrail-cli = { path = "../cli" }
 forkrail-common = { version = "0.1.0", path = "../common" }
 lambda_runtime = "1.5.0"
 serde = { version = "1.0.229", features = ["derive"] }

@@ -4,9 +4,12 @@
 # Python 3.13 (Amazon Linux 2023, arm64), with Node 24, npm and corepack taken from AWS's Lambda
 # Node 24 image and forkrail's builder and runtime added: the same Linux, Python and Node that
 # deployments run on. Beside them, the other versions Lambda runs (Python 3.12 and 3.14 from AWS's
-# Python images, Node 22 from its Node image in /opt/node22), Go in /opt/go, and Rust with zig and
-# cargo-zigbuild in /opt/rust and /opt/zig (zig links and compiles C: the image has no C compiler),
-# each pinned below by version and SHA-256. No Docker: crane (Homebrew's) assembles it from layers
+# Python images, Node 22 from its Node image in /opt/node22), Go in /opt/go, Bun in /opt/bun (for
+# projects whose lockfile is Bun's), and Rust with zig and cargo-zigbuild in /opt/rust and /opt/zig
+# (zig links and compiles C for it), each pinned below by version and SHA-256, and in /opt/gcc GCC and
+# make from AWS's own Amazon Linux 2023 build image, pinned by digest: on PATH only while a Node
+# project's packages are installed (npm compiles those without a binary for arm64), so to pip and the
+# rest the image has no C compiler. No Docker: crane (Homebrew's) assembles it from layers
 # and pushes it to the install's ECR repository (stack forkrail-registry).
 #
 #   deploy/aws/builder.sh repo [--yes]      create or update the image repository (stack registry)
@@ -41,6 +44,12 @@ REPO=forkrail-builder
 # Toolchains, by version and SHA-256 (go.dev/dl, static.rust-lang.org, ziglang.org, GitHub).
 GO_URL=https://go.dev/dl/go1.27.4.linux-arm64.tar.gz
 GO_SHA=3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92
+# Bun 1.x, as Vercel installs with (its SHASUMS256.txt on the release).
+BUN_URL=https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-aarch64.zip
+BUN_SHA=18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84
+# Its licence (the release zip holds the program alone): MIT, and LGPL-2 for the JavaScriptCore it links.
+BUN_LICENSE_URL=https://raw.githubusercontent.com/oven-sh/bun/bun-v1.4.5/LICENSE.md
+BUN_LICENSE_SHA=362fe32c954ec829240bd7429c53d705eef08c6bfa45ffc2d02005f857cba4dd
 RUSTC_URL=https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-aarch64-unknown-linux-gnu.tar.xz
 RUSTC_SHA=fcbfa5b8a0cb28f0c4edfb6dda6910ee910993db31f05258613f5cd5b851263a
 CARGO_URL=https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-aarch64-unknown-linux-gnu.tar.xz
@@ -49,6 +58,9 @@ RUST_STD_URL=https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch
 RUST_STD_SHA=c73f62fbe5d837f9807ed9e0076575dd8d3475c79af2b30e3570d328e6713f8f
 ZIG_URL=https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz
 ZIG_SHA=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+# GCC, binutils and make: AWS SAM's build image for Amazon Linux 2023 (1.176.0-arm64), whose C
+# and C++ libraries are the versions Lambda's images run.
+GCC_IMAGE=public.ecr.aws/sam/build-provided.al2023@sha256:cfe481dcf5eacb93c39dedb90c0a9b8ca76ce4902f7a2e387b59bbb598c24231
 ZIGBUILD_URL=https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/cargo-zigbuild-aarch64-unknown-linux-gnu.tar.xz
 
 log() { echo "==> $*" >&2; }
@@ -133,6 +145,10 @@ image() {
   local go rustc cargo rust_std zig zigbuild
   go="$(fetch go.tar.gz "$GO_URL" "$GO_SHA")"
   layer go "$GO_SHA" bash -c '"$1" -I "$2" go "$LAYER_OUT" "$3"' - "$PYTHON3" "$LAYERS_PY" "$go"
+  local bun bun_licence
+  bun="$(fetch bun.zip "$BUN_URL" "$BUN_SHA")"
+  bun_licence="$(fetch bun-LICENSE.md "$BUN_LICENSE_URL" "$BUN_LICENSE_SHA")"
+  layer bun "$BUN_SHA $BUN_LICENSE_SHA" bash -c '"$1" -I "$2" bun "$LAYER_OUT" "$3" "$4"' - "$PYTHON3" "$LAYERS_PY" "$bun" "$bun_licence"
   rustc="$(fetch rustc.tar.xz "$RUSTC_URL" "$RUSTC_SHA")"
   cargo="$(fetch cargo.tar.xz "$CARGO_URL" "$CARGO_SHA")"
   rust_std="$(fetch rust-std.tar.xz "$RUST_STD_URL" "$RUST_STD_SHA")"
@@ -140,6 +156,15 @@ image() {
   zigbuild="$(fetch cargo-zigbuild.tar.xz "$ZIGBUILD_URL")"
   layer rust "$RUSTC_SHA $CARGO_SHA $RUST_STD_SHA $ZIG_SHA $(shasum -a 256 "$zigbuild" | cut -d' ' -f1)" \
     bash -c '"$1" -I "$2" rust "$LAYER_OUT" "$3" "$4" "$5" "$6" "$7"' - "$PYTHON3" "$LAYERS_PY" "$rustc" "$cargo" "$rust_std" "$zig" "$zigbuild"
+  # The build image goes to a file first: its package database says which files are GCC's.
+  local spawn="$ROOT/deploy/aws/builder/make-spawn.c"
+  layer gcc "$GCC_IMAGE $(shasum -a 256 "$spawn" | cut -d' ' -f1)" bash -ec '
+    trap "rm -f \"$2\"" EXIT
+    cargo-zigbuild zig cc -- -target "$6.2.34" -shared -fPIC -O2 -s -o "$3" "$1"
+    crane export "$4" "$2"
+    "$5" -I "$7" gcc "$LAYER_OUT" "$2" "$3" "$4"' - \
+    "$spawn" "$OUT/gcc-image.tar" "$OUT/make-spawn.so" "$GCC_IMAGE" "$PYTHON3" "aarch64-linux-gnu" "$LAYERS_PY"
+  labels+=(--label "dev.forkrail.gcc=$GCC_IMAGE")
   # Cached layers no image uses any more.
   local file kept path
   for file in "$CACHE"/*.tar; do
@@ -162,9 +187,10 @@ image() {
   crane append --base "${PYTHON_IMAGE%:*}@$python_digest" "${appends[@]}" -t "$registry/$REPO:layers-$tag" >&2
   crane mutate "$registry/$REPO:layers-$tag" -t "$registry/$REPO:$tag" \
     --entrypoint /opt/forkrail/forkrail-builder \
-    --env "PATH=/var/lang/bin:/usr/local/bin:/usr/bin/:/bin:/opt/bin:/opt/forkrail/bin:/opt/go/bin:/opt/rust/bin:/opt/zig" \
+    --env "PATH=/var/lang/bin:/usr/local/bin:/usr/bin/:/bin:/opt/bin:/opt/forkrail/bin:/opt/go/bin:/opt/bun/bin:/opt/rust/bin:/opt/zig" \
     --env FORKRAIL_NODE_22=/opt/node22/bin \
     --env FORKRAIL_RUST_CC=/opt/rust/cc-bin \
+    --env FORKRAIL_NODE_CC=/opt/gcc/cc-bin \
     "${labels[@]}" \
     --env FORKRAIL_BOOTSTRAP=/opt/forkrail/forkrail-runtime \
     --env FORKRAIL_PYTHON=/var/lang/bin/python3.13 \

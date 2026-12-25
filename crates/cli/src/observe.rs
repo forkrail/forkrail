@@ -28,7 +28,6 @@ const FOLLOW_OVERLAP_US: i64 = 20_000_000;
 const LAMBDA_GB_SECOND: f64 = 0.000_013_333_4; // arm64
 const LAMBDA_REQUEST: f64 = 0.20 / 1e6;
 const EGRESS_GB: f64 = 0.09;
-const GA_PREMIUM_GB: f64 = 0.015; // Global Accelerator, US/EU
 const LAMBDA_ROUTER_GB: f64 = 0.01; // each direction
 const VERCEL_ACTIVE_CPU_HOUR: f64 = 0.128;
 const VERCEL_MEMORY_GB_HOUR: f64 = 0.0106;
@@ -969,9 +968,9 @@ pub async fn usage(ctx: &Ctx, project: Option<&str>, since: &str, daily: bool) -
         print_usage("total", &sum);
     }
     println!();
-    println!("LAMBDA: GB-seconds at ${LAMBDA_GB_SECOND}/GB-s (arm64) and invocations at $0.20/M. EGRESS: ${EGRESS_GB}/GB plus");
-    println!("Global Accelerator's ${GA_PREMIUM_GB}/GB. HOP: Lambda to router, ${LAMBDA_ROUTER_GB}/GB each way. Not included: the");
-    println!("routers, Global Accelerator's hourly fee and the analytics box, shared by every project.");
+    println!("LAMBDA: GB-seconds at ${LAMBDA_GB_SECOND}/GB-s (arm64) and invocations at $0.20/M. EGRESS: ${EGRESS_GB}/GB to the");
+    println!("internet (an accelerator in front of the routers would add its own). HOP: Lambda to router, ${LAMBDA_ROUTER_GB}/GB");
+    println!("each way. Not included: the routers and the analytics box, shared by every project.");
     println!("VERCEL: fluid compute (active CPU from each path's measured CPU, 2 GB while workers were open),");
     println!("$0.60/M invocations, $2/M CDN requests, $0.15/GB Fast Data Transfer (no included TB) and $0.06/GB");
     println!("Fast Origin Transfer, at iad1 prices. A rough estimate.");
@@ -1017,7 +1016,7 @@ impl UsageRow {
     }
 
     fn egress(&self) -> f64 {
-        self.bytes_out as f64 / GB * (EGRESS_GB + GA_PREMIUM_GB)
+        self.bytes_out as f64 / GB * EGRESS_GB
     }
 
     fn hop(&self) -> f64 {

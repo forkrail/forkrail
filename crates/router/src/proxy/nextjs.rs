@@ -220,6 +220,9 @@ pub(super) fn label(headers: &HeaderMap) -> Option<Status> {
         b"STALE" => Some(Status::Stale),
         b"MISS" => Some(Status::Miss),
         b"REVALIDATED" => Some(Status::Revalidated),
+        // Our server's own word for a partly prerendered page's shell that came from the build's
+        // fallback (Next never sends it): Vercel's label for it.
+        b"PRERENDER" => Some(Status::Prerender),
         _ => None,
     }
 }
@@ -305,6 +308,8 @@ mod tests {
         assert_eq!(names, ["x-middleware-cache", "x-middleware-ran", "x-middleware-skip", "x-nextjs-matched-path"]);
         h.insert("x-nextjs-cache", HeaderValue::from_static("STALE"));
         assert_eq!(take_label(&mut h), Some(Status::Stale));
+        h.insert("x-nextjs-cache", HeaderValue::from_static("PRERENDER"));
+        assert_eq!(take_label(&mut h), Some(Status::Prerender));
         assert!(!h.contains_key("x-nextjs-cache"));
         // Vercel's vary and a weak ETag.
         let mut page = HeaderMap::new();

@@ -4,7 +4,7 @@
 // role alone invoke it). Given a source and what to make of it, it resizes and re-encodes it as
 // Next.js's optimizer does, which Vercel's follows: turned by its EXIF orientation, scaled to the
 // width without enlarging, AVIF quality scaled to look like WebP's, PNG to a palette. What Vercel
-// doesn't optimize (anything but JPEG, PNG, WebP and AVIF, and animations) is passed on as it is.
+// doesn't optimize (anything but JPEG, PNG and WebP, and animations) is passed on as it is.
 // The result goes to the install's one store of optimized images (the home bucket's images/, for
 // every region's routers) under the key the router chose, and back to the router in base64 when it
 // fits in Lambda's 6 MB answer.
@@ -38,10 +38,13 @@ import zlib from 'node:zlib'
 
 import sharp from 'sharp'
 
+import { sanitizeExif } from './sanitize-exif.mjs'
+
 // Only the decoders for what's optimized: libvips can read many formats, and each is code an
 // image from anywhere would reach.
+// No HEIF/AVIF decoder: see OPTIMIZED.
 sharp.block({ operation: ['VipsForeignLoad'] })
-sharp.unblock({ operation: ['VipsForeignLoadJpeg', 'VipsForeignLoadPng', 'VipsForeignLoadWebp', 'VipsForeignLoadHeif'] })
+sharp.unblock({ operation: ['VipsForeignLoadJpeg', 'VipsForeignLoadPng', 'VipsForeignLoadWebp'] })
 // One image per invocation: libvips's cache of decoded images would only hold memory.
 sharp.cache(false)
 
@@ -50,8 +53,11 @@ const BUCKET = process.env.FORKRAIL_BUCKET
 const STORE_BUCKET = process.env.FORKRAIL_STORE_BUCKET || BUCKET
 const STORE_REGION = process.env.FORKRAIL_STORE_REGION || undefined
 const DIR = process.env.FORKRAIL_IMAGE_DIR
-/// What Vercel optimizes; anything else is served as it is.
-const OPTIMIZED = ['image/jpeg', 'image/png', 'image/webp', 'image/avif']
+/// What Vercel optimizes; anything else is served as it is. An AVIF source too: Vercel's image
+/// CDN passes them through unchanged since libheif's decoder let an image run code
+/// (GHSA-2xp9-vwfh-vxw4), and so no image from anywhere reaches that decoder here either, in a
+/// function every team's images share. AVIF is still made from the others when asked for.
+const OPTIMIZED = ['image/jpeg', 'image/png', 'image/webp']
 const FORMATS = ['image/avif', 'image/webp', 'image/jpeg', 'image/png']
 /// The widest or tallest source Vercel optimizes.
 const MAX_SIDE = 8192
@@ -384,11 +390,15 @@ export async function handler(event) {
     let contentType = type
     let optimized = false
     if (OPTIMIZED.includes(type) && !animated(buffer, type)) {
-      const { width = 0, height = 0 } = await sharp(buffer).metadata().catch(() => ({}))
+      // sharp reads a copy whose EXIF can't stall it (`sanitize-exif.mjs`); what can't be
+      // optimized goes out as the source was.
+      const clean = Buffer.from(buffer)
+      await sanitizeExif(clean)
+      const { width = 0, height = 0 } = await sharp(clean).metadata().catch(() => ({}))
       if (width > MAX_SIDE || height > MAX_SIDE) throw notAnImage(`the source is ${width}x${height}, over ${MAX_SIDE} pixels a side`)
       const wanted = outputType(type, event.format)
       try {
-        out = await transform(buffer, { width: event.width, quality: event.quality, type: wanted })
+        out = await transform(clean, { width: event.width, quality: event.quality, type: wanted })
         contentType = wanted
         optimized = true
       } catch (e) {

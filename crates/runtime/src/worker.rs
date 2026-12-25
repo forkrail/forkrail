@@ -46,7 +46,7 @@ fn cron_authorization() -> Option<HeaderValue> {
 const ENV_HEADER: HeaderName = HeaderName::from_static("x-forkrail-env");
 
 /// Compares secrets without stopping at the first difference.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 

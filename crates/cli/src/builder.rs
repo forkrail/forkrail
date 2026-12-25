@@ -108,13 +108,24 @@ impl Builder {
         report.step(buildlog::PREPARING);
         report.info(&self.about);
         let work = self.root.join("work");
+        // Set once the build has used the dependencies' cache as it was (`Outcome::cache_used`).
+        let mut cache_used = false;
         let ended = async {
             let order = order?;
             if self.canceled(&job).await {
                 return Ok(Ending::Canceled);
             }
             let source = work.join("source.zip");
-            let size = self.http.get_to_file(&job.source_url, &source).await.context("reading the source")?.context("the source is gone")?;
+            let size = match self.http.get_to_file(&job.source_url, &source).await.context("reading the source")? {
+                Some(size) => Some(size),
+                // Its upload went once a build of the same source was published: the dashboard's
+                // copy is the same bytes.
+                None => match &job.source_fallback_url {
+                    Some(url) => self.http.get_to_file(url, &source).await.context("reading the source")?,
+                    None => None,
+                },
+            }
+            .context("the source is gone")?;
             let src = work.join("src");
             let (from, to) = (source.clone(), src.clone());
             tokio::task::spawn_blocking(move || crate::remote::unzip(&from, &to)).await.context("unzipping the source")??;
@@ -170,10 +181,15 @@ impl Builder {
                 bytes as f64 / 1e6,
                 took.as_secs_f64()
             ));
-            if let Some(keep) = keeps.deps.filter(|k| !k.current) {
-                let keeping = Instant::now();
-                self.keep(keep, deadline_ms, &report).await;
-                timings.keep_ms = keeping.elapsed().as_millis() as u64;
+            match keeps.deps {
+                Some(keep) if !keep.current => {
+                    let keeping = Instant::now();
+                    self.keep(keep, deadline_ms, &report).await;
+                    timings.keep_ms = keeping.elapsed().as_millis() as u64;
+                }
+                // Used as it was: control copies it onto itself, so the bucket's week starts again.
+                Some(Keep { own: true, .. }) => cache_used = true,
+                _ => {}
             }
             Ok::<_, anyhow::Error>(Ending::Built)
         }
@@ -202,7 +218,8 @@ impl Builder {
         // Whatever the build started is stopped before anything else can run here.
         kill_others();
         let _ = std::fs::remove_dir_all(&work);
-        Outcome { ending, error, lines: closed.lines.last().map_or(after, |l| l.seq), bytes: closed.bytes, cut: closed.cut, log_kept, timings, out_of_memory }
+        let cache_used = cache_used && ending == Ending::Built;
+        Outcome { ending, error, lines: closed.lines.last().map_or(after, |l| l.seq), bytes: closed.bytes, cut: closed.cut, log_kept, timings, out_of_memory, cache_used }
     }
 
     /// How far the deployment's log has got, as the dashboard counts it: its last line's number and
@@ -295,7 +312,7 @@ impl Builder {
 
     /// `restore` for one archive: the first of `urls.read` that's there, if `plan` accepts it.
     async fn restore_one(&self, urls: &CacheUrls, plan: Plan, order: &Order, report: &Report) -> Keep {
-        let mut keep = Keep { plan: plan.clone(), url: urls.write.clone(), current: false };
+        let mut keep = Keep { plan: plan.clone(), url: urls.write.clone(), current: false, since_ms: None, own: false };
         if order.no_cache {
             return keep;
         }
@@ -327,6 +344,8 @@ impl Builder {
             match restored {
                 Ok(Ok(Restored::Done(manifest, counts))) => {
                     keep.current = manifest.key == keep.plan.key;
+                    keep.since_ms = Some(manifest.since());
+                    keep.own = i == 0;
                     report.info(&format!(
                         "build cache: {whose}{what} restored ({} files, {:.1} MB, from {:.1} MB) in {:.1} s",
                         counts.files,
@@ -338,6 +357,8 @@ impl Builder {
                 }
                 Ok(Ok(Restored::Refused(manifest, why))) if why == HERE_ALREADY => {
                     keep.current = manifest.key == keep.plan.key;
+                    keep.since_ms = Some(manifest.since());
+                    keep.own = i == 0;
                     return keep;
                 }
                 Ok(Ok(Restored::Refused(_, why))) => {
@@ -378,6 +399,7 @@ impl Builder {
         let what = kept_name(keep.plan.kind);
         let archive = self.root.join("work").join(format!("{}-out.tar.zst", file_name(keep.plan.kind)));
         let platform = self.platform.clone();
+        let since_ms = keep.since_ms;
         let kept = async {
             let (plan, to) = (keep.plan.clone(), archive.clone());
             let saved = tokio::task::spawn_blocking(move || {
@@ -386,7 +408,9 @@ impl Builder {
                     return Ok(None);
                 }
                 let key = plan.holds_actions_key(&dirs);
-                cache::save(&to, &plan.manifest(&platform, dirs), &plan.base).map(|counts| Some((counts, key)))
+                let mut manifest = plan.manifest(&platform, dirs);
+                manifest.since_ms = since_ms;
+                cache::save(&to, &manifest, &plan.base).map(|counts| Some((counts, key)))
             })
             .await
             .context("packing stopped")??;
@@ -456,7 +480,16 @@ impl Builder {
         }
         let _ = std::fs::remove_dir_all(self.root.join("work"));
         for dir in ["work", "home", "cache", "tmp"] {
-            std::fs::create_dir_all(self.root.join(dir))?;
+            let path = self.root.join(dir);
+            std::fs::create_dir_all(&path)?;
+            // Not writable by the group or others, whatever the umask: some tools refuse such a
+            // folder for their caches (@swc/core 1.16 refuses XDG_CACHE_HOME and TMPDIR).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .with_context(|| format!("setting {}'s permissions", path.display()))?;
+            }
         }
         Ok(())
     }
@@ -477,6 +510,10 @@ struct Keep {
     url: String,
     /// The cache as it's stored already holds what this build installs: nothing to write.
     current: bool,
+    /// When the restored cache was started (`Manifest::since`): what's kept from it carries it on.
+    since_ms: Option<u64>,
+    /// It was the target's own cache that was restored (a preview may start from production's).
+    own: bool,
 }
 
 fn kept_name(kind: Kind) -> &'static str {
@@ -514,7 +551,7 @@ fn kill_others() {
 }
 
 fn early(failure: Failure, timings: Timings) -> Outcome {
-    Outcome { ending: Ending::Failed, error: Some(failure), lines: 0, bytes: 0, cut: false, log_kept: false, timings, out_of_memory: false }
+    Outcome { ending: Ending::Failed, error: Some(failure), lines: 0, bytes: 0, cut: false, log_kept: false, timings, out_of_memory: false, cache_used: false }
 }
 
 /// A command's version, or `?`.
@@ -759,6 +796,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(src.join(".next/cache/.rscinfo")).unwrap(), r#"{"encryption.key":"k1"}"#);
         assert!(src.join("node_modules/next/package.json").is_file());
         assert!(keeps.deps.as_ref().unwrap().current, "the dependencies' archive is as they are");
+        // Its own (not production's): control copies it onto itself, so the bucket keeps it a week
+        // from this build.
+        assert!(keeps.deps.as_ref().unwrap().own);
+        let started = keeps.next.as_ref().unwrap().since_ms.expect("a restored cache says when it was started");
         next_build(&src, &[(".next/cache/images/a.webp", "img")]);
         builder.keep(keeps.next.unwrap(), deadline, &report).await;
         assert_eq!((bucket.puts(deps_path), bucket.puts(next_path)), (1, 2));
@@ -766,6 +807,8 @@ mod tests {
         // A build that leaves no `.next/cache` writes nothing.
         let src = checkout(&builder);
         let keeps = builder.restore(&job(&url, true), &order, &src, &report).await;
+        // Kept again, the cache carries on when it was started: none is used past cache::MAX_AGE.
+        assert_eq!(keeps.next.as_ref().unwrap().since_ms, Some(started));
         std::fs::remove_dir_all(src.join(".next/cache")).unwrap();
         next_build(&src, &[]);
         builder.keep(keeps.next.unwrap(), deadline, &report).await;
@@ -893,6 +936,14 @@ mod tests {
         assert!(!planted.exists(), "and the one after it");
         builder.clean("shop", Some(Target::Production)).unwrap();
         assert!(builder.root.join("home").is_dir() && builder.root.join("work").is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for dir in ["work", "home", "cache", "tmp"] {
+                let mode = std::fs::metadata(builder.root.join(dir)).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o755, "{dir} isn't writable by the group or others, whatever the umask");
+            }
+        }
     }
 
     #[test]

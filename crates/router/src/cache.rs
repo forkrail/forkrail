@@ -323,7 +323,32 @@ pub fn encodings(headers: &HeaderMap) -> String {
 /// A CDN answer's key, before the headers its `Vary` names.
 pub fn cdn_key(deployment: &str, method: &Method, host: &str, path_and_query: &str, headers: &HeaderMap) -> String {
     let accept = joined(headers, &ACCEPT).unwrap_or_default();
-    format!("cdn\n{deployment}\n{method}\n{host}\n{path_and_query}\n{}\n{accept}", encodings(headers))
+    format!("cdn\n{deployment}\n{method}\n{host}\n{path_and_query}\n{}\n{accept}{}", encodings(headers), edge_key_extras(headers))
+}
+
+/// The rest of what CloudFront keeps copies apart by (`forkrail_common::EDGE_KEY_HEADERS` and
+/// `EDGE_KEY_COOKIES`, beyond `Accept`, and `Authorization`, whose requests are never kept), one
+/// `name=value` line each for those the request has. Routes may choose a function by them
+/// without counting as asking about the visitor (`rules::Decision::varies`), so the routers'
+/// copies are kept apart by them as CloudFront's are. A request with none has the key it always
+/// had.
+fn edge_key_extras(headers: &HeaderMap) -> String {
+    let mut out = String::new();
+    for name in forkrail_common::EDGE_KEY_HEADERS {
+        if matches!(name, "accept" | "authorization") {
+            continue;
+        }
+        let values: Vec<&str> = headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+        if !values.is_empty() {
+            out.push_str(&format!("\nh:{name}={}", values.join(", ")));
+        }
+    }
+    for name in forkrail_common::EDGE_KEY_COOKIES {
+        if let Some(value) = cookie(headers, name) {
+            out.push_str(&format!("\nc:{name}={value}"));
+        }
+    }
+    out
 }
 
 /// A CDN key with the values of the request headers named.
@@ -1162,6 +1187,36 @@ mod tests {
         assert_ne!(page_key("dpl_a", "a.example", "/fn", ""), page_key("dpl_b", "a.example", "/fn", ""));
         assert_ne!(page_key("dpl_a", "a.example", "/fn", ""), page_key("dpl_a", "b.example", "/fn", ""));
         // (Fields are joined by newlines, which no host, path or header value can hold.)
+    }
+
+    /// What CloudFront keeps copies apart by, the routers' cache keeps them apart by too: a route
+    /// may send `rsc: 1` or a Draft Mode cookie to another function without counting as asking
+    /// about the visitor. Nothing else of the visitor's makes a key of its own.
+    #[test]
+    fn keys_hold_what_cloudfronts_hold() {
+        let plain = headers(&[("accept", "text/html"), ("accept-encoding", "gzip")]);
+        let key = |extra: &[(&'static str, &'static str)]| {
+            let mut h = plain.clone();
+            for (name, value) in extra {
+                h.append(*name, HeaderValue::from_static(value));
+            }
+            cdn_key("d", &Method::GET, "h", "/", &h)
+        };
+        // A request with none of them has the key it had before.
+        assert_eq!(key(&[]), format!("cdn\nd\nGET\nh\n/\ngzip\ntext/html"));
+        assert_eq!(key(&[("cookie", "session=a; theme=dark"), ("user-agent", "x"), ("x-custom", "1")]), key(&[]));
+        for (name, value) in [("rsc", "1"), ("next-router-prefetch", "1"), ("next-router-state-tree", "%5B%22%22%5D"), ("next-router-segment-prefetch", "/_tree"), ("next-url", "/a"), ("origin", "https://a.example"), ("x-deployment-id", "dpl_1")] {
+            assert_ne!(key(&[(name, value)]), key(&[]), "{name}");
+        }
+        assert_ne!(key(&[("origin", "https://a.example")]), key(&[("origin", "https://b.example")]));
+        for cookie in ["__vdpl=dpl_1", "__prerender_bypass=tok", "__next_preview_data=x"] {
+            assert_ne!(key(&[("cookie", cookie)]), key(&[]), "{cookie}");
+            let among_others: &'static str = format!("a=1; {cookie}; b=2").leak();
+            assert_eq!(key(&[("cookie", cookie)]), key(&[("cookie", among_others)]), "{cookie}: only its own value counts");
+        }
+        assert_ne!(key(&[("cookie", "__vdpl=dpl_1")]), key(&[("cookie", "__vdpl=dpl_2")]));
+        // `Authorization`'s requests are never kept, so it isn't in the key.
+        assert_eq!(key(&[("authorization", "Bearer x")]), key(&[]));
     }
 
     #[test]

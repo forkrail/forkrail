@@ -195,9 +195,11 @@ peers_env() {
   echo "sed -i '/^FORKRAIL_PEERS=/d' /etc/forkrail/router.env && echo 'FORKRAIL_PEERS=$spec' >> /etc/forkrail/router.env"
 }
 
-# Routers launched before projects existed have no FORKRAIL_ROUTES; add it.
+# Routers launched before projects existed have no FORKRAIL_ROUTES; add it. Ones launched before
+# the router's tester port listened on 127.0.0.1 by default keep it open to the tester's machine.
 ROUTES_ENV="grep -q '^FORKRAIL_ROUTES=' /etc/forkrail/router.env || echo 'FORKRAIL_ROUTES=s3://$BUCKET/state/routes.json' >> /etc/forkrail/router.env
-grep -q '^FORKRAIL_STATE_REGION=' /etc/forkrail/router.env || printf 'FORKRAIL_STATE_REGION=%s\\nFORKRAIL_HOME_REGION=%s\\n' $STATE_REGION $STATE_REGION >> /etc/forkrail/router.env"
+grep -q '^FORKRAIL_STATE_REGION=' /etc/forkrail/router.env || printf 'FORKRAIL_STATE_REGION=%s\\nFORKRAIL_HOME_REGION=%s\\n' $STATE_REGION $STATE_REGION >> /etc/forkrail/router.env
+grep -q '^FORKRAIL_LISTEN=' /etc/forkrail/router.env || echo 'FORKRAIL_LISTEN=0.0.0.0:8080' >> /etc/forkrail/router.env"
 
 build() {
   build_binaries
@@ -255,6 +257,12 @@ ensure_roles() {
       --assume-role-policy-document "$(assume_role_policy lambda.amazonaws.com)" \
       --tags "Key=$TAG_KEY,Value=$TAG_VALUE" >/dev/null
   fi
+  # Applied on every run. Its one right: the code caches of its function's own project, which
+  # `aws:userid` (the role's id and the function's name) is the folder of (crates/common/src/codecache.rs).
+  aws iam put-role-policy --role-name "$WORKER_ROLE" --policy-name "$WORKER_ROLE" --policy-document "$(jq -n \
+    --arg home "arn:aws:s3:::$BUCKET/code-cache/\${aws:userid}/*" \
+    --arg regions "arn:aws:s3:::$BUCKET-*/code-cache/\${aws:userid}/*" \
+    '{Version: "2012-10-17", Statement: [{Sid: "OwnCodeCaches", Effect: "Allow", Action: "s3:GetObject", Resource: [$home, $regions]}]}')"
   if ! aws iam get-role --role-name "$NAME" >/dev/null 2>&1; then
     log "creating role $NAME"
     aws iam create-role --role-name "$NAME" \
@@ -302,6 +310,7 @@ ensure_roles() {
     --arg screenshot "arn:aws:lambda:*:$ACCOUNT:function:forkrail-screenshot*" \
     --arg cost_tags "arn:aws:lambda:*:$ACCOUNT:function:forkrail-cost-tags*" \
     --arg install_fetch "arn:aws:lambda:*:$ACCOUNT:function:forkrail-install-fetch*" \
+    --arg upgrader "arn:aws:lambda:*:$ACCOUNT:function:forkrail-upgrade*" \
     --arg keys "arn:aws:kms:$STATE_REGION:$ACCOUNT:key/*" \
     --arg ssm "ssm.$STATE_REGION.amazonaws.com" \
     --arg install_key "$INSTALL_KEY" \
@@ -310,8 +319,8 @@ ensure_roles() {
       # Not control, and not the notifier (it sends email as the team): the router sends events to
       # its queue instead, below. Nor the rest of forkrail itself, which it never calls: the
       # builders (a job of its making would run anything and report to control), the spend guard,
-      # the screenshot and cost-tag functions.
-      {Effect: "Deny", Action: "lambda:*", Resource: [$control, $control_versions, $notify, $notify_versions, $builders, $guard, $screenshot, $cost_tags, $install_fetch]},
+      # the screenshot and cost-tag functions, the release copier and the upgrader.
+      {Effect: "Deny", Action: "lambda:*", Resource: [$control, $control_versions, $notify, $notify_versions, $builders, $guard, $screenshot, $cost_tags, $install_fetch, $upgrader]},
       {Effect: "Allow", Action: "sqs:SendMessage", Resource: $events},
       # Spend pauses, for control to record (deploy/install/control.yaml; router env
       # FORKRAIL_SPEND_QUEUE=<its SpendQueueUrl output>).
@@ -1209,6 +1218,7 @@ accelerator() {
   until [ "$(ga describe-accelerator --accelerator-arn "$arn" --query Accelerator.Status --output text)" = DEPLOYED ]; do sleep 10; done
   settings_addresses "$arn"
   accelerator_status
+  log "routers add the accelerator's fee to visitors' bytes only with FORKRAIL_ACCELERATOR=1: $0 router-env FORKRAIL_ACCELERATOR=1 (each router region)"
 }
 
 # The accelerator's addresses in state/settings.json (`addresses`), which custom domains' A

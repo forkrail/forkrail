@@ -14,8 +14,10 @@
 //!   connection's bytes in each period go to the projects whose requests it carried then, by how
 //!   much of the requests' and responses' bytes each had; bytes of no request (a handshake for an
 //!   unknown host, a connection that never asked anything) to the install itself (project `""`),
-//!   so they count toward the install's budget. Priced by the visitor's zone (Global Accelerator's
-//!   premium differs by where they are), on the dominant direction of each hour as it bills.
+//!   so they count toward the install's budget. Behind Global Accelerator (`FORKRAIL_ACCELERATOR=1`)
+//!   priced by the visitor's zone (its premium differs by where they are), on the dominant
+//!   direction of each hour as it bills; reached at the router's own address (an installed
+//!   forkrail's), EC2's data transfer out alone.
 //! - **Tunnels.** A worker's tunnel to the router, sampled the same way ($0.01/GB each way).
 //!
 //! Every check (`budgets.rs`, 10 s) the counts since the last go into ClickHouse's `usage` table
@@ -101,6 +103,8 @@ struct Hour {
 pub struct Ledger {
     /// The router's region: where bytes to visitors and tunnels are priced.
     region: String,
+    /// Whether visitors come through Global Accelerator, which adds its premium to their bytes.
+    accelerator: bool,
     counts: Mutex<HashMap<Key, Tally>>,
     open: Mutex<HashMap<u64, Open>>,
     next: AtomicU64,
@@ -119,15 +123,19 @@ pub fn ledger() -> &'static Arc<Ledger> {
     LEDGER.get_or_init(|| Arc::new(Ledger::new(String::new())))
 }
 
-/// Make the router's ledger, for the router's region, before anything is counted.
+/// Make the router's ledger, for the router's region, before anything is counted. Visitors' bytes
+/// carry Global Accelerator's premium only with `FORKRAIL_ACCELERATOR=1` (deploy/aws/test-env.sh
+/// `accelerator`): `forkrail install` puts none in front of its routers.
 pub fn init(region: &str) -> &'static Arc<Ledger> {
-    LEDGER.get_or_init(|| Arc::new(Ledger::new(region.to_owned())))
+    let accelerator = std::env::var("FORKRAIL_ACCELERATOR").is_ok_and(|v| v == "1" || v == "true");
+    LEDGER.get_or_init(|| Arc::new(Ledger::new(region.to_owned()).behind_accelerator(accelerator)))
 }
 
 impl Ledger {
     pub fn new(region: String) -> Self {
         Self {
             region,
+            accelerator: false,
             counts: Mutex::default(),
             open: Mutex::default(),
             next: AtomicU64::new(1),
@@ -140,6 +148,12 @@ impl Ledger {
 
     pub fn region(&self) -> &str {
         &self.region
+    }
+
+    /// The same ledger, its visitors coming through Global Accelerator or not.
+    pub fn behind_accelerator(mut self, accelerator: bool) -> Self {
+        self.accelerator = accelerator;
+        self
     }
 
     /// Add `quantity` of `meter` for `owner`, priced as the table prices it.
@@ -264,8 +278,18 @@ impl Ledger {
 
     /// Bytes a client connection carried in a period: `out_wire` to the visitor, `in_wire` from
     /// them, for `owner`. Global Accelerator's premium goes on whichever direction carried more
-    /// in the hour, so egress pays it always and ingress pays only what it adds beyond.
+    /// in the hour, so egress pays it always and ingress pays only what it adds beyond. Without
+    /// one, what goes out is EC2's data transfer out and what comes in is free.
     fn visitor_bytes(&self, owner: &Owner, zone: Option<Zone>, out_wire: u64, in_wire: u64) {
+        if !self.accelerator {
+            if out_wire > 0 {
+                self.add_priced(owner, Meter::EgressBytes, zone, out_wire, prices::direct_egress(&owner.region, out_wire));
+            }
+            if in_wire > 0 {
+                self.add_priced(owner, Meter::IngressBytes, zone, in_wire, 0);
+            }
+            return;
+        }
         self.add(owner, Meter::EgressBytes, zone, out_wire);
         let from = Zone::of_region(&owner.region);
         let to = zone.unwrap_or_else(|| prices::dearest_zone(from));
@@ -608,7 +632,7 @@ mod tests {
 
     #[test]
     fn bytes_of_no_request_are_the_installs() {
-        let ledger = Ledger::new("us-east-1".into());
+        let ledger = Ledger::new("us-east-1".into()).behind_accelerator(true);
         let conn = Conn::new(None, Side::Client { zone: None }, Owner::install("us-east-1"));
         conn.charge(&ledger, 4200, 300);
         let rows = ledger.flush();
@@ -620,7 +644,7 @@ mod tests {
 
     #[test]
     fn ingress_pays_only_what_it_adds_over_egress_each_hour() {
-        let ledger = Ledger::new("us-east-1".into());
+        let ledger = Ledger::new("us-east-1".into()).behind_accelerator(true);
         let a = owner("a");
         // More out than in: ingress adds nothing.
         ledger.visitor_bytes(&a, Some(Zone::EU), 10_000, 4_000);
@@ -630,6 +654,26 @@ mod tests {
         let t = by_meter(&ledger.flush(), "a", Meter::IngressBytes);
         assert_eq!(t.quantity, 10_000);
         assert_eq!(t.cost, prices::cost(Meter::IngressBytes, "us-east-1", Some(Zone::EU), 4_000));
+    }
+
+    #[test]
+    fn without_an_accelerator_bytes_out_are_ec2s_and_bytes_in_are_free() {
+        let ledger = Ledger::new("us-east-1".into());
+        let a = owner("a");
+        ledger.visitor_bytes(&a, Some(Zone::AU), 1_000_000, 0);
+        ledger.visitor_bytes(&a, None, 0, 5_000_000);
+        let rows = ledger.flush();
+        let out = by_meter(&rows, "a", Meter::EgressBytes);
+        assert_eq!(out.quantity, 1_000_000);
+        // $0.09 a GB, whatever the zone: 1 MB is $0.0000838.
+        assert_eq!(out.cost, prices::direct_egress("us-east-1", 1_000_000));
+        assert_eq!(out.cost, 83_820);
+        let ins = by_meter(&rows, "a", Meter::IngressBytes);
+        assert_eq!((ins.quantity, ins.cost), (5_000_000, 0));
+        // Behind an accelerator the same bytes out cost more.
+        let behind = Ledger::new("us-east-1".into()).behind_accelerator(true);
+        behind.visitor_bytes(&a, Some(Zone::AU), 1_000_000, 0);
+        assert!(by_meter(&behind.flush(), "a", Meter::EgressBytes).cost > out.cost);
     }
 
     #[test]

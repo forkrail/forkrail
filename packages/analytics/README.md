@@ -1,8 +1,7 @@
 # @forkrail/analytics
 
 Web Analytics for apps deployed on forkrail: page views, where visitors came from, and custom
-events. No cookies. Your own routers collect it, and it's kept on your analytics box in your own
-AWS account. Nothing goes to a third party.
+events. No cookies. The routers that serve your app collect it, so nothing goes to a third party.
 
 Switch it on for a project first: in the dashboard (Analytics, or Project settings → General), or
 `forkrail project NAME --analytics on`. Until then the routers answer the script with an empty one.
@@ -14,6 +13,10 @@ requests themselves, and nothing goes to Vercel.
 
 ```sh
 npm i @forkrail/analytics
+# or
+pnpm add @forkrail/analytics
+yarn add @forkrail/analytics
+bun add @forkrail/analytics
 ```
 
 Then add it once, where every page goes through:

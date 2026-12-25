@@ -1,7 +1,7 @@
 {
   "name": "@forkrail/analytics",
   "version": "0.1.0",
-  "description": "Web Analytics for apps on forkrail: page views and custom events, no cookies, kept in your own AWS account.",
+  "description": "Web Analytics for apps on forkrail: page views and custom events, no cookies, nothing sent to a third party.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -14,7 +14,8 @@
     "./remix": { "types": "./remix.d.ts", "default": "./remix.js" },
     "./server": { "types": "./server.d.ts", "default": "./server.js" },
     "./sveltekit": { "types": "./sveltekit.d.ts", "default": "./sveltekit.js" },
-    "./vue": { "types": "./vue.d.ts", "default": "./vue.js" }
+    "./vue": { "types": "./vue.d.ts", "default": "./vue.js" },
+    "./package.json": "./package.json"
   },
   "files": ["*.js", "*.d.ts", "astro", "README.md", "LICENSE", "!test.js"],
   "peerDependencies": { "@nuxt/kit": ">=3", "next": ">=13.4", "react": ">=18", "vue": ">=3" },

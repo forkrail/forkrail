@@ -15,17 +15,34 @@
       Another Node (22) from a flattened Lambda Node image on stdin, moved to /opt/node<MAJOR>.
   layers.py go OUT.tar GO.tar.gz
       Go's official release in /opt/go.
+  layers.py bun OUT.tar BUN.zip LICENSE.md
+      Bun's official release (bun-linux-aarch64.zip) in /opt/bun/bin, with bunx beside it, as
+      Bun's installer makes it: for projects whose lockfile is Bun's (`bun install`). Its release
+      zip holds the program alone, so its licence file (the release tag's LICENSE.md: MIT, and the
+      LGPL-2 of the JavaScriptCore it links) goes beside it in /opt/bun.
   layers.py rust OUT.tar RUSTC.tar.xz CARGO.tar.xz RUST_STD.tar.xz ZIG.tar.xz CARGO_ZIGBUILD.tar.xz
       Rust (rustc, cargo and the standard library for aarch64 Linux) in /opt/rust, zig in /opt/zig
       and cargo-zigbuild beside cargo: zig links, and compiles C, which Lambda's images can't.
+  layers.py gcc OUT.tar IMAGE.tar MAKE_SPAWN.so IMAGE_NAME
+      GCC (C and C++), binutils and make in /opt/gcc, from a flattened Amazon Linux 2023 build image
+      (`crane export` of AWS's SAM build image IMAGE_NAME, by digest): for Node packages with
+      native code and no ready binary for arm64 Linux, which npm compiles with node-gyp.
+      MAKE_SPAWN.so is make-spawn.c, which make needs to start anything in Lambda. The licences of
+      every package it takes files from go in /opt/gcc/licenses, and /opt/gcc/SOURCE.txt names
+      each package's version and where its source is (GCC, binutils and make are GPL).
 
 Every entry is owned by root, with one fixed time, so the same input makes the same layer: the
 same digest, which ECR then has already.
 """
 
 import io
+import re
+import sqlite3
+import struct
 import sys
 import tarfile
+import tempfile
+import zipfile
 
 MTIME = 315532800  # 1980-01-01
 NODE_FILES = {"var/lang/bin/node", "var/lang/bin/npm", "var/lang/bin/npx", "var/lang/bin/corepack"}
@@ -172,6 +189,31 @@ def go(out, archive):
     print(f"go: {len(taken)} entries", file=sys.stderr)
 
 
+def bun(out, archive, licence):
+    """The one file of Bun's release zip, `bun-linux-aarch64/bun`, as /opt/bun/bin/bun, and bunx, a
+    link to it (Bun runs as bunx when it's called that); its licence as /opt/bun/LICENSE.md."""
+    with open(licence, "rb") as f:
+        licence_text = f.read()
+    if b"MIT" not in licence_text:
+        sys.exit(f"{licence} isn't Bun's licence")
+    with zipfile.ZipFile(archive) as src:
+        names = [n for n in src.namelist() if n.split("/")[-1] == "bun" and not n.endswith("/")]
+        if len(names) != 1:
+            sys.exit(f"{archive} has {len(names)} bun files, not one")
+        data = src.read(names[0])
+    if data[:4] != b"\x7fELF" or data[18:20] != (183).to_bytes(2, "little"):
+        sys.exit(f"{archive}'s bun isn't a Linux arm64 executable")
+    with tarfile.open(out, "w", format=tarfile.PAX_FORMAT) as dst:
+        for folder in ("opt", "opt/bun", "opt/bun/bin"):
+            dst.addfile(entry(folder, 0o755, tarfile.DIRTYPE))
+        dst.addfile(entry("opt/bun/LICENSE.md", 0o644, size=len(licence_text)), io.BytesIO(licence_text))
+        dst.addfile(entry("opt/bun/bin/bun", 0o755, size=len(data)), io.BytesIO(data))
+        link = entry("opt/bun/bin/bunx", 0o777, tarfile.SYMTYPE)
+        link.linkname = "bun"
+        dst.addfile(link)
+    print(f"bun: {len(data)} bytes", file=sys.stderr)
+
+
 def rust(out, rustc, cargo, rust_std, zig, zigbuild):
     """A component's files are under `<package>/<component>/`; rustc finds its sysroot from its own
     place, so they all go in /opt/rust."""
@@ -211,6 +253,166 @@ def rust(out, rustc, cargo, rust_std, zig, zigbuild):
     print(f"rust: {len(taken)} entries", file=sys.stderr)
 
 
+# The compiler's folder: its own sysroot, so no file of it is where another tool looks for one.
+GCC_HOME = "opt/gcc"
+GCC_LIB = "usr/lib/gcc/aarch64-amazon-linux/"
+GCC_EXEC = "usr/libexec/gcc/aarch64-amazon-linux/"
+# Its programs, by the name node-gyp and make call them, and the file each one is.
+GCC_TOOLS = {
+    "cc": "gcc", "gcc": "gcc", "c++": "g++", "g++": "g++", "make": "make", "as": "as", "ld": "ld.bfd",
+    "ar": "ar", "ranlib": "ranlib", "nm": "nm", "strip": "strip", "objcopy": "objcopy",
+}
+# The packages whose headers, objects and compiler passes are taken, where they have them.
+GCC_TREES = re.compile(r"gcc|gcc-c\+\+|cpp|glibc-devel|libstdc\+\+-devel|kernel[0-9.]*-headers")
+# The packages whose shared libraries the programs themselves need, and Lambda's images don't have.
+GCC_OWN_LIBS = {"binutils", "libmpc", "jansson", "guile22", "gc", "libtool-ltdl", "libxcrypt"}
+# What a program is linked with, from the C library's own package.
+GCC_LINKED = {"usr/lib64/libc.so.6", "usr/lib64/libm.so.6", "usr/lib64/libresolv.so.2", "usr/lib/ld-linux-aarch64.so.1"}
+# Not for building an addon: the sanitizers, the profiler, GCC's plugin headers and its loop optimizer.
+GCC_LEFT_OUT = re.compile(r"/lib(asan|tsan|lsan|ubsan|gprofng|isl)[._]|/plugin(/|$)|/g\+\+-mapper-server$")
+
+
+def rpm_files(image):
+    """{path: package} of every file in `image` (a flattened image's tar), and {package: version}
+    (`VERSION-RELEASE`), from its RPM database: each row is a package's header, an index of (tag,
+    type, offset, count) and its data."""
+    name, version, release, dir_of, base, dirs = 1000, 1001, 1002, 1116, 1117, 1118
+    with tarfile.open(image) as src:
+        rows = src.extractfile("var/lib/rpm/rpmdb.sqlite").read()
+    owner, versions = {}, {}
+    with tempfile.NamedTemporaryFile(suffix=".sqlite") as db:
+        db.write(rows)
+        db.flush()
+        for (blob,) in sqlite3.connect(f"file:{db.name}?mode=ro&immutable=1", uri=True).execute("SELECT blob FROM Packages"):
+            entries, _ = struct.unpack(">II", blob[:8])
+            data = blob[8 + 16 * entries :]
+            tags = {}
+            for at in range(8, 8 + 16 * entries, 16):
+                tag, _, offset, count = struct.unpack(">IIII", blob[at : at + 16])
+                if tag == dir_of:
+                    tags[tag] = struct.unpack(f">{count}I", data[offset : offset + 4 * count])
+                elif tag in (name, version, release, base, dirs):
+                    tags[tag] = [v.decode() for v in data[offset:].split(b"\0", count)[:count]]
+            for file, folder in zip(tags.get(base, []), tags.get(dir_of, [])):
+                owner[(tags[dirs][folder] + file).lstrip("/")] = tags[name][0]
+            if version in tags:
+                versions[tags[name][0]] = "-".join(tags[version] + tags.get(release, []))
+    return owner, versions
+
+
+def gcc_place(path, package):
+    """Where the layer has `path` of the build image, or None: not in it."""
+    if package is None or GCC_LEFT_OUT.search(path):
+        return None
+    if path in GCC_LINKED:
+        return f"{GCC_HOME}/{path}"
+    if path.startswith("usr/bin/"):
+        # GCC's drivers are hard links to the first of their names.
+        file = path.removeprefix("usr/bin/")
+        return f"{GCC_HOME}/{path}" if file in GCC_TOOLS.values() or file in ("aarch64-amazon-linux-gcc", "aarch64-amazon-linux-c++") else None
+    if package in GCC_OWN_LIBS:
+        return f"{GCC_HOME}/own/{path.removeprefix('usr/lib64/')}" if re.fullmatch(r"usr/lib64/lib[^/]+\.so[^/]*", path) else None
+    if GCC_TREES.fullmatch(package) and path.startswith(("usr/include/", "usr/lib64/", GCC_LIB, GCC_EXEC)):
+        return f"{GCC_HOME}/{path}"
+    return None
+
+
+def gcc_script(file):
+    """The script in cc-bin that runs the program `file`. `make` keeps the script's name, which is
+    what a makefile's own `$(MAKE)` runs."""
+    run = f'exec -a "$0" /{GCC_HOME}/usr/bin/make' if file == "make" else f"exec /{GCC_HOME}/usr/bin/{file}"
+    preload = f"LD_PRELOAD=/{GCC_HOME}/own/make-spawn.so " if file == "make" else ""
+    sysroot = f" --sysroot=/{GCC_HOME}" if file in ("gcc", "g++", "ld.bfd") else ""
+    return f'#!/bin/bash\n{preload}LD_LIBRARY_PATH=/{GCC_HOME}/own {run}{sysroot} "$@"\n'
+
+
+GCC_LICENCES = "usr/share/licenses/"
+
+
+def gcc_source(image_name, packages):
+    """/opt/gcc/SOURCE.txt: what the folder is, each package it holds with its version, and where
+    their source is, for the GPL's and LGPL's terms."""
+    lines = [
+        "The files in /opt/gcc are taken unchanged from Amazon Linux 2023 packages, as AWS's build",
+        f"image {image_name} has them:",
+        "",
+        *(f"  {name}-{version}" for name, version in sorted(packages.items())),
+        "",
+        "Their licences are in /opt/gcc/licenses. GCC, binutils and make are GPL, glibc LGPL. The",
+        "source of each is Amazon Linux 2023's source package of the same version: on Amazon Linux",
+        "2023, `dnf download --source NAME-VERSION`. The forkrail authors also provide it on request,",
+        "for three years from each forkrail release that carries this image.",
+        "",
+        "/opt/gcc/own/make-spawn.so is forkrail's own (deploy/aws/builder/make-spawn.c, Apache-2.0).",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def gcc(out, image, make_spawn, image_name):
+    """/opt/gcc is the compiler's sysroot (`--sysroot`), and /opt/gcc/cc-bin its programs, which the
+    builder puts on PATH for a Node project's package install alone (FORKRAIL_NODE_CC): pip, and
+    everything else, finds no C compiler, as before. /opt/gcc/own has the libraries only these
+    programs need; /opt/gcc/licenses the licences of every package it takes files from."""
+    owner, versions = rpm_files(image)
+    # The packages the layer takes files from: their licences come too.
+    used = {package for path, package in owner.items() if gcc_place(path, package)}
+    taken, moved = {}, {}
+    with tarfile.open(image) as src, tarfile.open(out, "w", format=tarfile.PAX_FORMAT) as dst:
+        folders = set()
+
+        def under(place):
+            """The folders `place` is in, each before what's in it: Lambda refuses an image with a
+            file whose folder isn't there."""
+            parts = place.split("/")[:-1]
+            for folder in ("/".join(parts[: n + 1]) for n in range(len(parts))):
+                if folder not in folders:
+                    dst.addfile(entry(folder, 0o755, tarfile.DIRTYPE))
+                    folders.add(folder)
+
+        under(f"{GCC_HOME}/usr/lib/")
+        under(f"{GCC_HOME}/usr/lib64/")
+        # libc.so names the C library by its path from the root, which is the sysroot's.
+        for name in ("lib", "lib64"):
+            link = entry(f"{GCC_HOME}/{name}", 0o777, tarfile.SYMTYPE)
+            link.linkname = f"usr/{name}"
+            dst.addfile(link)
+        licences = set()
+        for member in src:
+            path = member.name.removeprefix("./").rstrip("/")
+            place = gcc_place(path, owner.get(path))
+            if place is None and path.startswith(GCC_LICENCES) and owner.get(path) in used and member.isfile():
+                place = f"{GCC_HOME}/licenses/{path.removeprefix(GCC_LICENCES)}"
+                licences.add(owner[path])
+            if place is None or member.isdir():
+                continue
+            under(place)
+            copy_member(src, dst, member, place, moved)
+            taken[place] = member.type
+            moved[path] = place
+        for tool, file in GCC_TOOLS.items():
+            script = gcc_script(file).encode()
+            under(f"{GCC_HOME}/cc-bin/{tool}")
+            dst.addfile(entry(f"{GCC_HOME}/cc-bin/{tool}", 0o755, size=len(script)), io.BytesIO(script))
+        with open(make_spawn, "rb") as f:
+            data = f.read()
+        if data[:4] != b"\x7fELF" or data[18:20] != (183).to_bytes(2, "little"):
+            sys.exit(f"{make_spawn} isn't a Linux arm64 library")
+        under(f"{GCC_HOME}/own/make-spawn.so")
+        dst.addfile(entry(f"{GCC_HOME}/own/make-spawn.so", 0o755, size=len(data)), io.BytesIO(data))
+        source = gcc_source(image_name, {p: versions.get(p, "?") for p in used}).encode()
+        dst.addfile(entry(f"{GCC_HOME}/SOURCE.txt", 0o644, size=len(source)), io.BytesIO(source))
+    needed = [f"usr/bin/{file}" for file in GCC_TOOLS.values()] + sorted(GCC_LINKED) + ["usr/lib64/libc.so", "usr/lib64/crti.o", "usr/include/stdio.h", "usr/include/linux/types.h"]
+    missing = [f for f in needed if f"{GCC_HOME}/{f}" not in taken]
+    for part in ("/cc1", "/cc1plus", "/collect2", "/crtbeginS.o", "/libstdc++.so", "/include/stddef.h"):
+        if not any(t.startswith(f"{GCC_HOME}/usr/lib") and t.endswith(part) for t in taken):
+            missing.append(f"GCC's {part[1:]}")
+    # The programs that are GPL go nowhere without their licence.
+    missing += [f"{package}'s licence" for package in ("gcc", "binutils", "make") if package in used and package not in licences]
+    if missing:
+        sys.exit(f"the build image has no {', '.join(missing)}")
+    print(f"gcc: {len(taken)} entries, licences of {len(licences)} packages", file=sys.stderr)
+
+
 if __name__ == "__main__":
     match sys.argv[1:]:
         case ["node", out]:
@@ -223,7 +425,11 @@ if __name__ == "__main__":
             node_major(major, out)
         case ["go", out, archive]:
             go(out, archive)
+        case ["bun", out, archive, licence]:
+            bun(out, archive, licence)
         case ["rust", out, rustc, cargo, rust_std, zig, zigbuild]:
             rust(out, rustc, cargo, rust_std, zig, zigbuild)
+        case ["gcc", out, image, make_spawn, image_name]:
+            gcc(out, image, make_spawn, image_name)
         case _:
             sys.exit(__doc__)

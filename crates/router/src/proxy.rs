@@ -19,7 +19,7 @@ use bytes::{Bytes, BytesMut};
 use forkrail_common::routes::normalize_host;
 use forkrail_common::schedules::SCHEDULE_HEADER;
 use forkrail_common::{
-    APP_ERROR_HEADER, BUSY_HEADER, CPU_HEADER, PROFILE_HEADER, PROFILE_REQUEST_HEADER, RETRY_APP_CONNECTION, RETRY_HEADER,
+    APP_ERROR_HEADER, BUSY_HEADER, CPU_HEADER, CRASHED_HEADER, PROFILE_HEADER, PROFILE_REQUEST_HEADER, RETRY_APP_CONNECTION, RETRY_HEADER,
     ROUTE_HEADER, RSS_HEADER, RSS_PEAK_HEADER,
     RSS_START_HEADER, strip_hop_by_hop,
 };
@@ -320,8 +320,8 @@ impl Proxy {
 /// The listener a request came in on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entry {
-    /// Plain HTTP on `FORKRAIL_LISTEN` (8080), open to the tester only: the default pool serves
-    /// hosts the table doesn't know.
+    /// Plain HTTP on `FORKRAIL_LISTEN` (127.0.0.1:8080 unless set), open to the tester only: the
+    /// default pool serves hosts the table doesn't know.
     Tester,
     /// HTTPS on `FORKRAIL_TLS_LISTEN` (443): deployments only.
     Https,
@@ -342,10 +342,16 @@ impl Entry {
 
 pub async fn handle(req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketAddr, entry: Entry) -> Result<Response<ResponseBody>, Infallible> {
     // What CloudFront may keep of an answer is said last, on the answer as it leaves, whatever
-    // made it (`edge_cache.rs`): one that nothing marked is kept nowhere. Only while the switch
-    // is on, and only for what CloudFront would store at all, a GET's or a HEAD's.
-    let through_edge = entry == Entry::Https && proxy.edge_cache.on() && matches!(*req.method(), Method::GET | Method::HEAD) && proxy.front.sent(&req, peer);
+    // made it (`edge_cache.rs`): one that nothing marked is kept nowhere. Only for what
+    // CloudFront would store at all, a GET's or a HEAD's. With the switch off nothing is marked,
+    // so every answer through CloudFront goes out `private`: a router started without the switch
+    // never leaves CloudFront to keep answers by the app's own headers.
+    let through_edge = entry == Entry::Https && matches!(*req.method(), Method::GET | Method::HEAD) && proxy.front.sent(&req, peer);
     let mut response = compressed(req, proxy, peer, entry).await?;
+    // Every HTTPS answer says HTTPS alone, as Vercel's do (`own_host.rs`).
+    if entry == Entry::Https {
+        crate::own_host::https_only(response.headers_mut());
+    }
     if through_edge {
         crate::edge_cache::finish(&mut response);
     }
@@ -360,14 +366,37 @@ async fn compressed(mut req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketA
         Entry::Schedule => crate::compress::Accepts::NONE,
         _ => crate::compress::accepts(req.headers()),
     };
+    // An app's cookies on the base domain or under it stay its host's (`own_host.rs`).
+    let held = crate::own_host::held(&cookie_scope_host(&req, &proxy, peer, entry), proxy.registry.base_domain());
     if !accepts.any() {
-        return answer_request(req, proxy, peer, entry).await;
+        let mut response = answer_request(req, proxy, peer, entry).await?;
+        if held {
+            crate::own_host::own_cookies(response.headers_mut());
+        }
+        return Ok(response);
     }
     let method = req.method().clone();
     let wire = Arc::new(crate::compress::Wire::default());
     req.extensions_mut().insert(wire.clone());
-    let response = answer_request(req, proxy, peer, entry).await?;
+    let mut response = answer_request(req, proxy, peer, entry).await?;
+    if held {
+        crate::own_host::own_cookies(response.headers_mut());
+    }
     Ok(crate::compress::response(accepts, &method, response, &wire))
+}
+
+/// The host whose answer's cookies are held to it under the base domain (`own_host::own_cookies`):
+/// the one the visitor asked for. Through CloudFront the request's `Host` is the origin's name
+/// (under the base domain) and the visitor's is the edge's word, read only from a request proven
+/// to be CloudFront's, as `front::Front::take` reads it; anyone else's word is not, and a request
+/// without it keeps the origin's name: held. A custom domain's app may then share a cookie with
+/// its own other names (`Domain=example.com`), as on Vercel.
+fn cookie_scope_host<B>(req: &Request<B>, proxy: &Proxy, peer: SocketAddr, entry: Entry) -> String {
+    let viewers = match entry {
+        Entry::Https => proxy.front.viewer_host_of(req, peer),
+        _ => None,
+    };
+    viewers.map_or_else(|| request_host(req), |host| normalize_host(&host))
 }
 
 /// A client's request, answered as the app and the deployment's rules say.
@@ -803,6 +832,8 @@ async fn exchange(
     }
     // After a worker died under this request, it runs alone: it may be what killed it.
     let mut alone = effects.run_alone;
+    // How often the app's connection failed under it (`RETRY_APP_CONNECTION`).
+    let mut app_connection_failures = 0u32;
     loop {
         log.attempts += 1;
         let queued = Instant::now();
@@ -884,17 +915,28 @@ async fn exchange(
         };
         let mut e = match sent {
             Ok(response) if response.headers().get(RETRY_HEADER).is_some_and(|v| v == RETRY_APP_CONNECTION) => {
-                // The connection to the app failed under it, with the app still running (uvicorn
-                // closes one after an exception in a request it has already answered). The
-                // worker is fine. The app may have started on the request, so retry only what's
-                // harmless to repeat.
+                // The connection to the app failed under it, with the app still running: uvicorn
+                // closes one after an exception in a request it has already answered, which this
+                // one may just have been sent on; Next's own server closes it when it fails the
+                // request itself (a page whose stream broke after it began). The worker is fine.
+                // Once, it may be the first: tried again, if that's harmless. Twice, it's the
+                // app's failure: its 500, as Vercel answers a function that failed, not a third run.
                 let detail = response.headers().get(APP_ERROR_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
-                if retry(&log, &body, &client) {
+                app_connection_failures += 1;
+                if app_connection_failures < 2 && retry(&log, &body, &client) {
                     warn!(request = %log.request_id, worker = %lease.worker.id, error = %detail, "app connection failed, retrying");
                     continue;
                 }
-                warn!(request = %log.request_id, worker = %lease.worker.id, error = %detail, "app connection failed");
-                return answer(client, log.finish_now(error(StatusCode::BAD_GATEWAY, "worker failed"), "worker_failed"));
+                warn!(request = %log.request_id, worker = %lease.worker.id, error = %detail, "app connection failed: the app failed the request");
+                return answer(client, log.finish_now(crashed(), "app_failed"));
+            }
+            Ok(response) if response.headers().contains_key(CRASHED_HEADER) => {
+                // The app died of an error this request threw (the runtime knows from the app's
+                // shim): the app's 500, never run again, since it would only kill the next worker.
+                // The worker goes with its app; its routes are treated as after any death.
+                warn!(request = %log.request_id, worker = %lease.worker.id, "the app crashed on this request");
+                pool.worker_died(&lease.worker);
+                return answer(client, log.finish_now(crashed(), "crashed"));
             }
             Ok(response) if response.headers().contains_key(RETRY_HEADER) => {
                 // The app died under another request. This one may have run partway, so retry
@@ -912,6 +954,11 @@ async fn exchange(
             // A Next.js deployment's worker naming one of the deployment's static files.
             Ok(response) if effects.next.is_some() && response.headers().contains_key(nextjs::STATIC_HEADER) => {
                 return answer(client, worker_file(response, lease, &pool, &head, &proxy, &effects, log).await);
+            }
+            // Next failed to make again a page a revalidation deleted: the old page goes out.
+            Ok(response) if response.status().is_server_error() && effects.stale.is_some() => {
+                let stale = effects.stale.take().expect("checked");
+                return answer(client, stale_instead(response, lease, &pool, *stale, log));
             }
             Ok(response) => {
                 let response = relay(response, lease, &pool, deadline, client_version, &proxy, &effects, log).await;
@@ -944,13 +991,19 @@ async fn exchange(
         } else {
             tried.push(lease.worker.id.clone());
             pool.worker_died(&lease.worker);
-            // The worker may have acted on it, so retry only what's harmless to repeat; never one
+            // The worker died with it in flight, of a cause nobody named (an out-of-memory kill, a
+            // `process.exit`): it may have been another request's doing, so it runs once more,
+            // alone. One that kills a worker running it alone did it itself: that's the app's
+            // 500, as Vercel answers a function that crashed, and it isn't run a third time. The
+            // worker may have acted on it, so retry only what's harmless to repeat; never one
             // whose headers ended the tunnel, which would end the next worker's too.
-            if !header_overflow(e.error()) && retry(&log, &body, &client) {
+            if !alone && !header_overflow(e.error()) && retry(&log, &body, &client) {
                 warn!(request = %log.request_id, worker = %lease.worker.id, error = %error_chain(e.error()), "retrying alone");
                 alone = true;
                 continue;
             }
+            warn!(request = %log.request_id, worker = %lease.worker.id, error = %error_chain(e.error()), alone, "the worker died under it");
+            return answer(client, log.finish_now(crashed(), "crashed"));
         }
         warn!(request = %log.request_id, worker = %lease.worker.id, error = %error_chain(e.error()), "upstream failed");
         return answer(client, log.finish_now(error(StatusCode::BAD_GATEWAY, "worker failed"), "worker_failed"));
@@ -1099,6 +1152,24 @@ async fn relay(
         return Response::from_parts(parts, body.boxed());
     }
     relay_task(parts, upstream, first.map(Ok), lease, deadline, proxy, log)
+}
+
+/// A Next.js page a revalidation deleted, which Next failed to make again (a 5xx): its old copy
+/// goes out instead, as Vercel keeps serving the last page made when making it again fails. The
+/// worker is let go (its error is in its own log lines); the entry stays deleted, so the next
+/// request asks Next again.
+fn stale_instead(response: Response<Incoming>, lease: Lease, pool: &Pool, stale: cached::StaleCopy, mut log: AccessLog) -> Response<ResponseBody> {
+    let (mut parts, upstream) = response.into_parts();
+    worker_measures(&mut parts.headers, &lease, pool, &mut log);
+    log.worker_ms.store(lease.leased_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+    drop(upstream);
+    drop(lease);
+    warn!(request = %log.request_id, status = parts.status.as_u16(), "Next.js failed to make a revalidated page again; its last copy went out");
+    log.ttfb = Some(log.started.elapsed());
+    log.cache = Some(crate::cache::Status::Stale.as_str());
+    log.encoding = stale.encoding;
+    log.bytes_out = stale.bytes;
+    log.finish_now(stale.response, "cache")
 }
 
 /// A Next.js deployment's worker answered with one of the deployment's own static files
@@ -2068,6 +2139,8 @@ fn to_upstream(req: Request<Incoming>, peer: SocketAddr, request_id: &str, entry
         .filter(|k| {
             (platform_only(k.as_str()) && !(entry == Entry::Schedule && (forkrail_common::schedules::EXPRESSION_HEADERS.contains(&k.as_str()) || k.as_str().starts_with("ce-vss"))))
                 || aliases_platform(k.as_str())
+                || proxys_own(k.as_str())
+                || answer_only(k.as_str())
         })
         .cloned()
         .collect();
@@ -2649,6 +2722,11 @@ struct Effects {
     /// request there, for its `x-now-route-matches`.
     prerender: Option<Arc<rules::Prerender>>,
     captures: Option<Vec<(String, String)>>,
+    /// A route on the way asked about the visitor (a cookie, or a header CloudFront doesn't keep
+    /// copies apart by: `rules::Decision::varies`): the next visitor asking for the same URL may
+    /// be routed to another function, so the response cache neither serves nor keeps a CDN
+    /// answer for it (`cached::cdn`), as CloudFront keeps none (`AccessLog::edge_ok`).
+    by_visitor: bool,
     /// How the answer is kept by the response cache, once it's decided (`cached::before`).
     cache: Option<cached::Fill>,
     /// Headers that go beside the answer's own of the same name (a middleware's `set-cookie`).
@@ -2660,6 +2738,9 @@ struct Effects {
     /// a worker to itself.
     for_router: bool,
     run_alone: bool,
+    /// A Next.js page Next is asked to make again at once: the old copy, which goes out instead
+    /// if Next's answer is a 5xx (`cached::nextjs::from_store`).
+    stale: Option<Box<cached::StaleCopy>>,
 }
 
 /// A copy for another request the router makes on the same routing (Image Optimization fetching
@@ -2675,11 +2756,13 @@ impl Clone for Effects {
             max_duration: self.max_duration,
             prerender: self.prerender.clone(),
             captures: self.captures.clone(),
+            by_visitor: self.by_visitor,
             cache: None,
             added: self.added.clone(),
             next: self.next.clone(),
             for_router: self.for_router,
             run_alone: self.run_alone,
+            stale: None,
         }
     }
 }
@@ -2826,7 +2909,17 @@ async fn route(proxy: &Arc<Proxy>, target: &Target, head: &UpstreamHead, guarded
             },
         }
     };
-    settle(proxy, target, head, log, &engine, manifest.as_ref(), statics, decision).await
+    let varies = decision.varies;
+    by_visitor(settle(proxy, target, head, log, &engine, manifest.as_ref(), statics, decision).await, varies)
+}
+
+/// What routing came to, with whether a route asked about the visitor on the way
+/// (`Effects::by_visitor`) when it's the function's to answer.
+fn by_visitor(mut routed: Routed, varies: bool) -> Routed {
+    if let Routed::Function(effects) = &mut routed {
+        effects.by_visitor = varies;
+    }
+    routed
 }
 
 /// A route's `mitigate` (Vercel's), as the firewall answers: `deny` with its 403, `challenge`
@@ -2903,6 +2996,17 @@ async fn settle(
             log.function = None;
             return respond(log, response, "not_found");
         }
+    }
+    // A file found only by dropping the path's trailing slash (`/manual.txt/` for `/manual.txt`),
+    // where Next's own redirect takes that slash off first: Next answers with its redirect, as on
+    // Vercel, whose routes put Next's redirects before the files.
+    if let (Some(site), Outcome::Static { file }) = (&next_site, &decision.outcome)
+        && has_function
+        && status.is_none()
+        && site.strips_slash(head.uri.path())
+        && head.uri.path().strip_suffix('/').is_some_and(|dir| forkrail_common::rules::convert::percent_decode(dir) == *file)
+    {
+        return Routed::Function(Effects { headers, transforms, ..Effects::default() });
     }
     let image_routers = next_site.as_ref().is_none_or(|site| !nextjs::middleware_takes(site, head, &log.host));
     match decision.outcome {
@@ -3658,6 +3762,11 @@ fn service_unavailable(retry_after: Duration) -> Response<ResponseBody> {
     response
 }
 
+/// A function that crashed under the request, as Vercel says it.
+fn crashed() -> Response<ResponseBody> {
+    coded(StatusCode::INTERNAL_SERVER_ERROR, "FUNCTION_INVOCATION_FAILED", "A server error has occurred")
+}
+
 fn timed_out() -> Response<ResponseBody> {
     coded(StatusCode::GATEWAY_TIMEOUT, "FUNCTION_INVOCATION_TIMEOUT", "The function took longer than its maxDuration.")
 }
@@ -3943,7 +4052,12 @@ fn platform_only(name: &str) -> bool {
         || matches!(name, "x-now-route-matches" | "x-matched-path" | "x-forkrail-cron-schedule")
 }
 
-/// Whether the request's host (`:authority`, else `Host`) names a port other than 443.
+/// The port the HTTPS listener binds (`FORKRAIL_TLS_LISTEN`), set once at start when it isn't 443:
+/// a host naming it names this server too (a router tried out on a high port).
+pub(crate) static HTTPS_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+
+/// Whether the request's host (`:authority`, else `Host`) names a port other than 443 (or the one
+/// the HTTPS listener binds).
 fn foreign_port<B>(req: &Request<B>) -> bool {
     let host = match req.uri().authority() {
         Some(authority) => authority.as_str().rsplit('@').next().unwrap_or_default().to_owned(),
@@ -3953,7 +4067,7 @@ fn foreign_port<B>(req: &Request<B>) -> bool {
         Some(v6) => v6.split_once(']').map_or("", |(_, rest)| rest),
         None => host.rsplit_once(':').map_or("", |(name, _)| &host[name.len()..]),
     };
-    after_name.strip_prefix(':').is_some_and(|port| port != "443")
+    after_name.strip_prefix(':').is_some_and(|port| port != "443" && HTTPS_PORT.get().is_none_or(|ours| port != ours.to_string()))
 }
 
 /// `path` with its percent-encoded unreserved characters (letters, digits, `-._~`) decoded, if it
@@ -4003,7 +4117,32 @@ fn aliases_platform(name: &str) -> bool {
         return false;
     }
     let dashed = name.replace('_', "-");
-    platform_only(&dashed) || dashed.starts_with("x-forwarded-") || dashed.starts_with("x-forkrail-") || matches!(dashed.as_str(), "x-real-ip" | "forwarded" | "x-deployment-id")
+    platform_only(&dashed) || proxys_own(&dashed) || dashed.starts_with("x-forkrail-") || matches!(dashed.as_str(), "x-real-ip" | "forwarded" | "x-deployment-id")
+}
+
+/// A header that only ever describes an answer: what the worker tells the router of one
+/// (`worker_measures`, a retry, a crash, a socket's status), and what the router tells the
+/// client (the deployment that answered). Never the platform's on a request, so a visitor's is
+/// taken off: an app that reads one never takes a visitor's word for the platform's. (Requests
+/// between routers carry their own, `relay.rs`, and don't come through here.)
+fn answer_only(name: &str) -> bool {
+    const WORKERS: [&str; 3] = ["x-forkrail-worker", "x-forkrail-env", "x-forkrail-answer-status"];
+    [ROUTE_HEADER, RSS_START_HEADER, RSS_HEADER, RSS_PEAK_HEADER, CPU_HEADER, BUSY_HEADER, PROFILE_HEADER, RETRY_HEADER, APP_ERROR_HEADER, CRASHED_HEADER].contains(&name)
+        || WORKERS.contains(&name)
+        || name == DEPLOYMENT_HEADER.as_str()
+}
+
+/// A request header only a proxy in front of an app sets, saying where the request came from or
+/// what it first asked for, which frameworks trust as the platform's: a visitor's own is taken
+/// off, and the router sets the ones it speaks for (`x-forwarded-for`, `-host`, `-proto`,
+/// `-port`, `forwarded`) itself. Every `x-forwarded-*` (Spring and ASP.NET Core read
+/// `x-forwarded-prefix` as the app's base path; Rack reads `-scheme` and `-ssl` for HTTPS); the
+/// path an app routes by in `x-original-url` and `x-rewrite-url` (IIS's rewrite module sets
+/// them, older Symfony and Zend/Laminas read them) and nginx's `x-original-uri`; the host in
+/// `x-original-host`; and other proxies' word for the scheme, `x-url-scheme` and
+/// `front-end-https`.
+fn proxys_own(name: &str) -> bool {
+    name.starts_with("x-forwarded-") || matches!(name, "x-original-url" | "x-original-uri" | "x-original-host" | "x-rewrite-url" | "x-url-scheme" | "front-end-https")
 }
 
 /// Vercel types a function's answer that has a length but no type as plain text (seen 2026-11-16:
@@ -4033,8 +4172,14 @@ fn file_headers(headers: &mut HeaderMap, name: &str, next_site: Option<&forkrail
     headers.entry(hyper::header::CONTENT_DISPOSITION).or_insert_with(|| inline_disposition(name));
     if let Some(site) = next_site {
         let req = rules::Request { method: head.method.as_str(), path: head.uri.path(), query: head.uri.query(), host, headers: &head.headers };
+        // A hashed asset's `immutable` caching can't be changed by the config, as on Vercel
+        // (Next's docs: set in `headers()`, it's overwritten for `/_next/static`).
+        let immutable = headers.get(hyper::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("immutable"));
         for (name, value) in site.config_headers(&req).unwrap_or_default() {
             if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(&value)) {
+                if immutable && name == hyper::header::CACHE_CONTROL {
+                    continue;
+                }
                 headers.insert(name, value);
             }
         }
@@ -4112,6 +4257,10 @@ mod tests {
             assert!(foreign_port(&with_host(other)), "{other}");
         }
         assert!(foreign_port(&Request::builder().uri("https://shop.example.com:8443/").body(()).unwrap()));
+        // A router whose HTTPS listens on another port answers a host naming that port too.
+        let _ = HTTPS_PORT.set(40443);
+        assert!(!foreign_port(&with_host("app.n6.localhost:40443")));
+        assert!(foreign_port(&with_host("app.n6.localhost:40444")));
         // Encoded unreserved characters are read as themselves; the others stay as sent.
         assert_eq!(unreserved_decoded("/api/%61dmin").as_deref(), Some("/api/admin"));
         assert_eq!(unreserved_decoded("/%2Egit/x%7E%2d").as_deref(), Some("/.git/x~-"));
@@ -4391,6 +4540,18 @@ mod tests {
         request: &[(&'static str, &'static str)],
         worker: (u16, &'static [(&'static str, &'static str)], &'static [u8]),
     ) -> (u16, HeaderMap, Bytes, usize) {
+        through_worker_with(files, next, None, path, request, worker).await
+    }
+
+    /// `through_worker`, the request carrying `stale` (`Effects::stale`).
+    async fn through_worker_with(
+        files: &std::path::Path,
+        next: bool,
+        stale: Option<cached::StaleCopy>,
+        path: &str,
+        request: &[(&'static str, &'static str)],
+        worker: (u16, &'static [(&'static str, &'static str)], &'static [u8]),
+    ) -> (u16, HeaderMap, Bytes, usize) {
         let (spawner, spawned) = crate::pool::tests::hanging_spawner();
         let pool = Pool::new(crate::pool::tests::single(), spawner);
         tokio::spawn(pool.clone().reap());
@@ -4407,7 +4568,7 @@ mod tests {
         log.written = false;
         log.request_id = forkrail_common::quick_id();
         let ctx = nextjs::Ctx { shape: forkrail_common::routes::NextShape::Handlers, site: None, handler: false, file: false, files: Some(FILES.into()) };
-        let effects = Effects { next: next.then(|| Arc::new(ctx)), ..Effects::default() };
+        let effects = Effects { next: next.then(|| Arc::new(ctx)), stale: stale.map(Box::new), ..Effects::default() };
         let (tx, rx) = oneshot::channel();
         let body = UpstreamBody::Buffered { bytes: Bytes::new(), _room: None };
         tokio::spawn(exchange(head, body, pool.clone(), Version::HTTP_11, proxy, log, effects, tx));
@@ -4426,6 +4587,26 @@ mod tests {
         let leased = crate::pool::tests::counts(&pool).2;
         std::fs::remove_dir_all(spawned).unwrap();
         (parts.status.as_u16(), parts.headers, body, leased)
+    }
+
+    /// A page a revalidation deleted, which Next fails to make again: its last copy goes out and
+    /// the worker is let go; any other answer of Next's goes out as it came.
+    #[tokio::test]
+    async fn a_revalidated_page_next_fails_to_make_again_goes_out_as_its_last_copy() {
+        let files = next_files();
+        let copy = || {
+            let mut response = Response::new(Full::new(Bytes::from_static(b"old page")).map_err(|never| match never {}).boxed());
+            response.headers_mut().insert(crate::cache::STATUS_HEADER, HeaderValue::from_static("STALE"));
+            cached::StaleCopy { response, bytes: 8, encoding: None }
+        };
+        let (status, h, body, leased) = through_worker_with(&files, true, Some(copy()), "/blog/a", &[], (500, &[], b"Internal Server Error")).await;
+        assert_eq!((status, &body[..], leased), (200, &b"old page"[..], 0));
+        assert_eq!(h[crate::cache::STATUS_HEADER], "STALE");
+        let (status, _, body, _) = through_worker_with(&files, true, Some(copy()), "/blog/a", &[], (200, &[], b"new page")).await;
+        assert_eq!((status, &body[..]), (200, &b"new page"[..]));
+        let (status, _, _, _) = through_worker_with(&files, true, None, "/blog/a", &[], (500, &[], b"Internal Server Error")).await;
+        assert_eq!(status, 500, "with no copy, Next's answer");
+        let _ = std::fs::remove_dir_all(files);
     }
 
     #[tokio::test]
@@ -4465,6 +4646,149 @@ mod tests {
         let (status, h, _, leased) = through_worker(&files, true, "/docs/nope.txt", &[], (200, &[("x-forkrail-static", "/nope.txt")], b"")).await;
         assert_eq!((status, h.get("x-forkrail-error").and_then(|v| v.to_str().ok()), leased), (404, Some("NOT_FOUND"), 0));
         std::fs::remove_dir_all(files).unwrap();
+    }
+
+    /// What a fake worker does with the request it gets.
+    enum Fake {
+        /// Answers it as `answering` does.
+        Answer(u16, &'static [(&'static str, &'static str)], &'static [u8]),
+        /// Dies with it in flight: the tunnel goes, with no answer and no reset.
+        Die,
+        /// Answers each request it gets with the next of these, the last one for good.
+        Each(Vec<(u16, &'static [(&'static str, &'static str)], &'static [u8])>),
+    }
+
+    /// A GET through `exchange` to the workers the pool starts for it, each doing what the next of
+    /// `fakes` says. The router's answer, and whether it started a worker past the last fake.
+    async fn through_fakes(fakes: Vec<Fake>) -> (u16, HeaderMap, Bytes, bool) {
+        let (spawner, spawned) = crate::pool::tests::hanging_spawner();
+        let pool = Pool::new(crate::pool::tests::single(), spawner);
+        tokio::spawn(pool.clone().reap());
+        let backend = crate::registry::Backend::Local(std::path::PathBuf::new());
+        let registry = Registry::new(None, backend, crate::pool::tests::single(), Some(pool.clone()), None);
+        let proxy = Arc::new(Proxy::new(registry, 1 << 20, 64 << 20, Geo::open(std::path::PathBuf::from("/nonexistent")), None));
+        let head = UpstreamHead { host: "app.test".into(), method: Method::GET, uri: "http://app.test/opengraph-image".parse().unwrap(), headers: HeaderMap::new(), payload: 0 };
+        let mut log = AccessLog::spent();
+        log.written = false;
+        log.request_id = forkrail_common::quick_id();
+        let (tx, mut rx) = oneshot::channel();
+        let body = UpstreamBody::Buffered { bytes: Bytes::new(), _room: None };
+        tokio::spawn(exchange(head, body, pool.clone(), Version::HTTP_11, proxy, log, Effects::default(), tx));
+        let next_preface = |pool: Arc<Pool>| async move {
+            for _ in 0..1000 {
+                if let Some(p) = crate::pool::tests::spawned(&pool).pop() {
+                    return Some(p);
+                }
+                crate::pool::tests::settle().await;
+            }
+            None
+        };
+        for fake in fakes {
+            let preface = next_preface(pool.clone()).await.expect("the router starts a worker for it");
+            pool.claim(&preface.worker_id, &preface.token).unwrap();
+            match fake {
+                Fake::Answer(status, headers, body) => {
+                    pool.register(&preface, answering(status, headers, body).await, None);
+                }
+                Fake::Each(answers) => {
+                    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                    let answers = Arc::new(answers);
+                    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    tokio::spawn(async move {
+                        let service = hyper::service::service_fn(move |_| {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst).min(answers.len() - 1);
+                            let (status, headers, body) = answers[i];
+                            async move {
+                                let mut response = Response::new(Full::new(Bytes::from_static(body)));
+                                *response.status_mut() = StatusCode::from_u16(status).unwrap();
+                                for (name, value) in headers {
+                                    response.headers_mut().append(*name, HeaderValue::from_static(value));
+                                }
+                                Ok::<_, Infallible>(response)
+                            }
+                        });
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(server_io), service).await;
+                    });
+                    let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new()).handshake(TokioIo::new(client_io)).await.unwrap();
+                    tokio::spawn(conn);
+                    pool.register(&preface, sender, None);
+                }
+                Fake::Die => {
+                    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                    let arrived = Arc::new(tokio::sync::Notify::new());
+                    let told = arrived.clone();
+                    let server = tokio::spawn(async move {
+                        let service = hyper::service::service_fn(move |_| {
+                            told.notify_one();
+                            std::future::pending::<Result<Response<Full<Bytes>>, Infallible>>()
+                        });
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(server_io), service).await;
+                    });
+                    let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new()).handshake(TokioIo::new(client_io)).await.unwrap();
+                    tokio::spawn(conn);
+                    pool.register(&preface, sender, None);
+                    arrived.notified().await;
+                    server.abort();
+                }
+            }
+        }
+        let answer = loop {
+            if let Ok(answer) = rx.try_recv() {
+                break answer;
+            }
+            crate::pool::tests::settle().await;
+        };
+        let (parts, body) = answer.into_parts();
+        let body = body.collect().await.unwrap().to_bytes();
+        for _ in 0..20 {
+            crate::pool::tests::settle().await;
+        }
+        let another = !crate::pool::tests::spawned(&pool).is_empty();
+        std::fs::remove_dir_all(spawned).unwrap();
+        (parts.status.as_u16(), parts.headers, body, another)
+    }
+
+    #[tokio::test]
+    async fn a_request_that_crashed_its_app_gets_a_500_and_runs_once() {
+        // The runtime's answer when the app's shim named this request as what killed it.
+        let crashed: &[(&str, &str)] = &[("x-forkrail-crashed", "1"), ("x-forkrail-error", "FUNCTION_INVOCATION_FAILED")];
+        let (status, h, body, another) = through_fakes(vec![Fake::Answer(500, crashed, b"A server error has occurred\n\nFUNCTION_INVOCATION_FAILED\n")]).await;
+        assert_eq!(status, 500, "the app's 500, not a 502");
+        assert_eq!(h.get("x-forkrail-error").and_then(|v| v.to_str().ok()), Some("FUNCTION_INVOCATION_FAILED"));
+        assert!(!h.contains_key("x-forkrail-crashed"), "the runtime's mark stays in the router");
+        assert!(std::str::from_utf8(&body).unwrap().contains("FUNCTION_INVOCATION_FAILED"));
+        assert!(!another, "never run again: it would only kill the next worker");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_kills_a_worker_running_it_alone_is_a_500_not_a_third_try() {
+        // Nobody named the cause: one more try, alone; dying alone too, it was this request.
+        let (status, h, _, another) = through_fakes(vec![Fake::Die, Fake::Die]).await;
+        assert_eq!(status, 500);
+        assert_eq!(h.get("x-forkrail-error").and_then(|v| v.to_str().ok()), Some("FUNCTION_INVOCATION_FAILED"));
+        assert!(!another, "two tries at most");
+    }
+
+    #[tokio::test]
+    async fn a_request_the_app_drops_twice_is_the_apps_500() {
+        // Next's own server closes the connection when it fails a request whose answer had begun
+        // (a page whose stream broke): the runtime says the app connection failed.
+        let dropped: &[(&str, &str)] = &[("x-forkrail-retry", "app-connection"), ("x-forkrail-app-error", "connection closed before message completed")];
+        // The worker is fine, so the same one gets it again.
+        let (status, h, _, another) = through_fakes(vec![Fake::Each(vec![(502, dropped, b""), (502, dropped, b""), (200, &[], b"a third run")])]).await;
+        assert_eq!(status, 500, "the app failed it, not the platform: two runs at most, not three");
+        assert_eq!(h.get("x-forkrail-error").and_then(|v| v.to_str().ok()), Some("FUNCTION_INVOCATION_FAILED"));
+        assert!(!h.contains_key("x-forkrail-retry") && !h.contains_key("x-forkrail-app-error"));
+        assert!(!another);
+        // Once may be a kept-alive connection the app was closing: run again, and answered.
+        let (status, _, body, _) = through_fakes(vec![Fake::Each(vec![(502, dropped, b""), (200, &[], b"fine")])]).await;
+        assert_eq!((status, &body[..]), (200, &b"fine"[..]));
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_worker_died_of_something_else_runs_again_alone() {
+        let (status, _, body, another) = through_fakes(vec![Fake::Die, Fake::Answer(200, &[], b"fine")]).await;
+        assert_eq!((status, &body[..], another), (200, &b"fine"[..], false));
     }
 
     #[tokio::test]
@@ -4594,6 +4918,263 @@ mod tests {
         let plain: Vec<_> = (0..5).map(|_| Request::get("/").header(HOST, "app.test").body(Empty::<Bytes>::new()).unwrap()).collect();
         let answers = on_one_connection(proxy.clone(), "130.176.88.11:40000".parse().unwrap(), plain).await;
         assert!(answers.iter().any(|(s, _)| *s == StatusCode::TOO_MANY_REQUESTS), "{answers:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A router started without `FORKRAIL_EDGE_CACHE` (a new one, a setting lost) marks every
+    /// answer through CloudFront `private`: a distribution whose cache policy stores keeps
+    /// nothing of it, whatever the app's own headers say. Answers straight to a client, and
+    /// anything but a GET or a HEAD, are left as they are.
+    #[tokio::test]
+    async fn without_the_switch_every_answer_through_cloudfront_is_private() {
+        const SECRET: &str = "0123456789abcdef0123456789abcdef";
+        let (proxy, _pool, dir) = router();
+        let mut proxy = Arc::try_unwrap(proxy).ok().expect("only this test holds it");
+        proxy.front = Arc::new(crate::front::Front::new(SECRET).unwrap());
+        assert!(!proxy.edge_cache.on(), "the switch is off unless set");
+        let proxy = Arc::new(proxy);
+        let edge: SocketAddr = "130.176.88.10:40000".parse().unwrap();
+        let through = |method: Method| {
+            Request::builder()
+                .method(method)
+                .uri("/")
+                .header(HOST, "origin.forkrail.com")
+                .header(crate::front::SECRET_HEADER, SECRET)
+                .header(crate::front::HOST_HEADER, "nobody.test")
+                .header("cloudfront-viewer-address", "203.0.113.1:1")
+                .body(Empty::<Bytes>::new())
+                .unwrap()
+        };
+        let answers = on_one_connection(proxy.clone(), edge, vec![through(Method::GET), through(Method::HEAD), through(Method::POST)]).await;
+        let cache_control = |h: &HeaderMap| h.get(hyper::header::CACHE_CONTROL).map(|v| v.to_str().unwrap().to_owned());
+        assert_eq!(answers.len(), 3);
+        for (status, headers) in &answers[..2] {
+            assert_eq!(*status, StatusCode::NOT_FOUND);
+            assert_eq!(cache_control(headers).as_deref(), Some("private"), "{headers:?}");
+        }
+        assert_eq!(cache_control(&answers[2].1), None, "CloudFront stores no POST's answer: left as it was");
+        // Every HTTPS answer says HTTPS alone, here for a custom domain's host.
+        for (_, headers) in &answers {
+            assert_eq!(headers.get("strict-transport-security").and_then(|v| v.to_str().ok()), Some("max-age=63072000"), "{headers:?}");
+        }
+        // Straight to the router, not through CloudFront: as it was.
+        let plain = Request::get("/").header(HOST, "nobody.test").body(Empty::<Bytes>::new()).unwrap();
+        let answers = on_one_connection(proxy, "198.51.100.7:40000".parse().unwrap(), vec![plain]).await;
+        assert_eq!(cache_control(&answers[0].1), None);
+        assert!(answers[0].1.contains_key("strict-transport-security"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A worker whose app answers each request with the headers it got, a `name: value` line each.
+    async fn echoing() -> hyper::client::conn::http2::SendRequest<ProxyBody> {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |req: Request<Incoming>| async move {
+                let lines: String = req.headers().iter().map(|(k, v)| format!("{k}: {}\n", v.to_str().unwrap_or("?"))).collect();
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(lines))))
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(server_io), service).await;
+        });
+        let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new()).handshake(TokioIo::new(client_io)).await.unwrap();
+        tokio::spawn(conn);
+        sender
+    }
+
+    /// What an app is told of where a request came from and what it asked for is the router's
+    /// word alone: a visitor's own forwarding headers, which frameworks trust as a proxy's (the
+    /// app's base path, the path it routes by, the scheme, the address), never reach it, in
+    /// either spelling.
+    #[tokio::test]
+    async fn an_app_gets_none_of_a_visitors_forwarding_headers() {
+        let (proxy, pool, dir) = router();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |req| handle(req, proxy.clone(), peer, Entry::Tester));
+            let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(server_io), service).await;
+        });
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io)).await.unwrap();
+        tokio::spawn(conn);
+        let mut request = Request::get("/account").header(HOST, "app.test").header("x-custom", "kept");
+        for (name, value) in [
+            ("forwarded", "for=198.51.100.66;host=evil.example;proto=https"),
+            ("x-forwarded-for", "198.51.100.66"),
+            ("x-forwarded-host", "evil.example"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-port", "8443"),
+            ("x-forwarded-prefix", "/admin"),
+            ("x-forwarded-server", "evil.example"),
+            ("x-forwarded-scheme", "https"),
+            ("x-forwarded-ssl", "on"),
+            ("x-forwarded-uri", "/admin"),
+            ("x-original-url", "/admin"),
+            ("x-original-uri", "/admin"),
+            ("x-original-host", "evil.example"),
+            ("x-rewrite-url", "/admin"),
+            ("x-url-scheme", "https"),
+            ("front-end-https", "on"),
+            ("x_forwarded_prefix", "/admin"),
+            ("x_original_url", "/admin"),
+            ("x_rewrite_url", "/admin"),
+            // What only ever describes an answer: the worker's words to the router, the router's
+            // to the client.
+            ("x-forkrail-route", "/admin"),
+            ("x-forkrail-worker", "evil.example"),
+            ("x-forkrail-deployment", "evil.example"),
+            ("x-forkrail-answer-status", "/admin"),
+            ("x-forkrail-retry", "/admin"),
+            ("x-forkrail-crashed", "/admin"),
+            ("x_forkrail_deployment", "/admin"),
+        ] {
+            request = request.header(name, value);
+        }
+        let asked = tokio::spawn(async move { sender.send_request(request.body(Empty::<Bytes>::new()).unwrap()).await });
+        let preface = loop {
+            if let Some(p) = crate::pool::tests::spawned(&pool).pop() {
+                break p;
+            }
+            crate::pool::tests::settle().await;
+        };
+        pool.claim(&preface.worker_id, &preface.token).unwrap();
+        pool.register(&preface, echoing().await, None);
+        let response = asked.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let got: Vec<(String, String)> = String::from_utf8(body.to_vec()).unwrap().lines().filter_map(|l| l.split_once(": ")).map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+        let values = |name: &str| got.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+        // The router's own, once each.
+        assert_eq!(values("forwarded"), ["for=127.0.0.1;host=\"app.test\";proto=http"]);
+        assert_eq!(values("x-forwarded-for"), ["127.0.0.1"]);
+        assert_eq!(values("x-forwarded-host"), ["app.test"]);
+        assert_eq!(values("x-forwarded-proto"), ["http"]);
+        assert_eq!(values("x-forwarded-port"), ["80"]);
+        // The visitor's, gone.
+        for name in ["x-forwarded-prefix", "x-forwarded-server", "x-forwarded-scheme", "x-forwarded-ssl", "x-forwarded-uri", "x-original-url", "x-original-uri", "x-original-host", "x-rewrite-url", "x-url-scheme", "front-end-https", "x_forwarded_prefix", "x_original_url", "x_rewrite_url", "x-forkrail-route", "x-forkrail-worker", "x-forkrail-deployment", "x-forkrail-answer-status", "x-forkrail-retry", "x-forkrail-crashed", "x_forkrail_deployment"] {
+            assert!(values(name).is_empty(), "{name}: {got:?}");
+        }
+        assert!(!got.iter().any(|(_, v)| v.contains("198.51.100.66") || v.contains("evil.example") || v == "/admin"), "{got:?}");
+        assert_eq!(values("x-custom"), ["kept"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A worker whose app sets cookies for the whole of `acme.test`, and clears every cookie.
+    async fn setting_cookies() -> hyper::client::conn::http2::SendRequest<ProxyBody> {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |_req: Request<Incoming>| async move {
+                let response = Response::builder()
+                    .header(SET_COOKIE, "sid=1; Domain=acme.test; Path=/; HttpOnly")
+                    .header(SET_COOKIE, "theme=dark; Path=/")
+                    .header("clear-site-data", "\"cookies\", \"cache\"")
+                    .body(Full::new(Bytes::from_static(b"ok")))
+                    .unwrap();
+                Ok::<_, Infallible>(response)
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(server_io), service).await;
+        });
+        let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new()).handshake(TokioIo::new(client_io)).await.unwrap();
+        tokio::spawn(conn);
+        sender
+    }
+
+    /// `request`'s answer through `handle` at `entry`, from a new worker whose app sets cookies
+    /// (`setting_cookies`): a host no project has, so only the tester's port starts one.
+    async fn cookies_answer(proxy: &Arc<Proxy>, pool: &Pool, peer: SocketAddr, entry: Entry, request: Request<Empty<Bytes>>) -> HeaderMap {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let router = proxy.clone();
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |req| handle(req, router.clone(), peer, entry));
+            let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(server_io), service).await;
+        });
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io)).await.unwrap();
+        tokio::spawn(conn);
+        let asked = tokio::spawn(async move { sender.send_request(request).await });
+        let preface = loop {
+            if let Some(p) = crate::pool::tests::spawned(pool).pop() {
+                break p;
+            }
+            if asked.is_finished() {
+                let response = asked.await.unwrap().unwrap();
+                panic!("answered without a worker: {} {:?}", response.status(), response.headers());
+            }
+            crate::pool::tests::settle().await;
+        };
+        pool.claim(&preface.worker_id, &preface.token).unwrap();
+        pool.register(&preface, setting_cookies().await, None);
+        let response = asked.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.headers().clone()
+    }
+
+    /// A router for `acme.test`, whose hosts no project has, so each request starts a worker.
+    fn acme_router() -> (Proxy, Arc<Pool>, std::path::PathBuf) {
+        let (spawner, dir) = crate::pool::tests::hanging_spawner();
+        let pool = Pool::new(crate::pool::tests::single(), spawner);
+        tokio::spawn(pool.clone().reap());
+        let backend = crate::registry::Backend::Local(std::path::PathBuf::new());
+        let registry = Registry::new(None, backend, crate::pool::tests::single(), Some(pool.clone()), Some("acme.test".into()));
+        (Proxy::new(registry, 1 << 20, 64 << 20, Geo::open(std::path::PathBuf::from("/nonexistent")), None), pool, dir)
+    }
+
+    fn header_values(h: &HeaderMap, name: &str) -> Vec<String> {
+        h.get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect()
+    }
+
+    /// An app on the base domain or under it can't set a cookie for the whole domain, where the
+    /// dashboard and every other project live, nor clear theirs; an app on a domain of its own
+    /// sets what it likes there. The same whether its answer goes out compressed or as it is. A
+    /// plain answer says nothing of HTTPS.
+    #[tokio::test]
+    async fn an_app_under_the_base_domain_keeps_its_cookies_to_its_host() {
+        let (proxy, pool, dir) = acme_router();
+        let proxy = Arc::new(proxy);
+        let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let mut answers = Vec::new();
+        // Each host once: a host's worker, once started, would answer the next request itself.
+        for (host, gzip) in [("shop.acme.test", false), ("acme.test", false), ("cart.acme.test", true), ("www.example.com", false), ("www.example.org", true)] {
+            let mut request = Request::get("/").header(HOST, host);
+            if gzip {
+                request = request.header(ACCEPT_ENCODING, "gzip, br");
+            }
+            answers.push((host, cookies_answer(&proxy, &pool, peer, Entry::Tester, request.body(Empty::<Bytes>::new()).unwrap()).await));
+        }
+        for (host, headers) in &answers[..3] {
+            assert_eq!(header_values(headers, "set-cookie"), ["sid=1; Path=/; HttpOnly", "theme=dark; Path=/"], "{host}");
+            assert_eq!(header_values(headers, "clear-site-data"), ["\"cache\""], "{host}");
+        }
+        for (host, headers) in &answers[3..] {
+            assert_eq!(header_values(headers, "set-cookie"), ["sid=1; Domain=acme.test; Path=/; HttpOnly", "theme=dark; Path=/"], "{host}");
+            assert_eq!(header_values(headers, "clear-site-data"), ["\"cookies\", \"cache\""], "{host}");
+        }
+        // The tester's plain HTTP port says nothing of HTTPS.
+        assert!(answers.iter().all(|(_, h)| !h.contains_key("strict-transport-security")));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Through CloudFront the request's `Host` is the routers' own name, under the base domain;
+    /// the visitor's host, which decides whether cookies are held, is taken from the edge's word
+    /// only when CloudFront is proven to have sent it.
+    #[tokio::test]
+    async fn cookies_are_held_by_the_host_the_visitor_asked_for() {
+        const SECRET: &str = "0123456789abcdef0123456789abcdef";
+        let (proxy, _pool, dir) = router();
+        let mut proxy = Arc::try_unwrap(proxy).ok().expect("only this test holds it");
+        proxy.front = Arc::new(crate::front::Front::new(SECRET).unwrap());
+        let edge: SocketAddr = "130.176.88.10:40000".parse().unwrap();
+        let request = |secret: &str| {
+            Request::get("/")
+                .header(HOST, "origin.acme.test")
+                .header(crate::front::SECRET_HEADER, secret)
+                .header(crate::front::HOST_HEADER, "WWW.Example.com")
+                .header("cloudfront-viewer-address", "203.0.113.1:1")
+                .body(())
+                .unwrap()
+        };
+        assert_eq!(cookie_scope_host(&request(SECRET), &proxy, edge, Entry::Https), "www.example.com");
+        // Anyone else's word for the host isn't taken: the origin's name, under the base domain, is.
+        assert_eq!(cookie_scope_host(&request("0123456789abcdef0123456789abcdeX"), &proxy, edge, Entry::Https), "origin.acme.test");
+        assert_eq!(cookie_scope_host(&request(SECRET), &proxy, edge, Entry::Tester), "origin.acme.test");
+        assert!(crate::own_host::held(&cookie_scope_host(&request("nope"), &proxy, edge, Entry::Https), Some("acme.test")));
         std::fs::remove_dir_all(dir).ok();
     }
 

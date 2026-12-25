@@ -78,6 +78,20 @@ enum What {
     Cdn { base: String, request: HeaderMap },
 }
 
+/// A Next.js page whose entry a revalidation deleted, as the store would have answered with it:
+/// what goes out instead if Next fails to make the page again (`Effects::stale`).
+pub(super) struct StaleCopy {
+    pub(super) response: Response<ResponseBody>,
+    /// Its body's length as sent (0 for a HEAD or a 304).
+    pub(super) bytes: u64,
+    pub(super) encoding: Option<String>,
+}
+
+/// A copy of the routes' part of a request's effects, which stays with the request.
+fn route_copy(effects: &Effects) -> Box<Effects> {
+    Box::new(Effects { status: effects.status, headers: effects.headers.clone(), transforms: effects.transforms.clone(), added: effects.added.clone(), ..Effects::default() })
+}
+
 /// The routes' part of a request's effects, taken out of it: put on the answer later. A Routing
 /// Middleware's own headers (`added`, a cookie it sets) go on every answer, a cached one too, as
 /// the middleware runs on every request; they never decide whether the answer is kept.
@@ -862,6 +876,13 @@ async fn cdn(
     if head.headers.contains_key(AUTHORIZATION) {
         return pass(effects, log, Status::Bypass, false);
     }
+    // A route chose where this goes by the visitor's cookie or header (`/` to a members' function
+    // with a session cookie, to the landing page's without): the key is the URL's, not the
+    // function's, so a copy of one visitor's answer would be served to the other. Neither served
+    // from the cache nor kept in it, whatever the answer says, as CloudFront keeps none of it.
+    if effects.by_visitor {
+        return pass(effects, log, Status::Bypass, true);
+    }
     let path_and_query = head.uri.path_and_query().map_or("/", |pq| pq.as_str()).to_owned();
     let base = cache::cdn_key(deployment, &method, &log.host, &path_and_query, &head.headers);
     let names = cache.vary_of(&base);
@@ -1326,6 +1347,47 @@ mod tests {
         for name in ["vercel-cache-tag", "netlify-cache-tag", "cache-tag", "forkrail-cache-tag"] {
             assert_eq!(edge_keep(&entry(Some(61_000), false, Some((name, "posts"))), 1_000), None, "{name}");
         }
+    }
+
+    /// A request a route sent somewhere by the visitor's cookie or header (`Effects::by_visitor`):
+    /// the copy kept for the URL is not served to it, and its own answer is not kept, so one
+    /// visitor's answer never reaches another who would have been routed elsewhere.
+    #[tokio::test]
+    async fn a_request_routed_by_the_visitor_is_neither_served_nor_kept() {
+        let (spawner, dir) = crate::pool::tests::hanging_spawner();
+        let pool = Pool::new(crate::pool::tests::single(), spawner);
+        let backend = crate::registry::Backend::Local(std::path::PathBuf::new());
+        let registry = Registry::new(None, backend, crate::pool::tests::single(), Some(pool.clone()), None);
+        let proxy = Arc::new(Proxy::new(registry, 1 << 20, 64 << 20, Geo::open(std::path::PathBuf::from("/nonexistent")), None));
+        let cache = Arc::new(ResponseCache::new(1 << 20, 1 << 20, None, None, true));
+        // The landing page's answer, kept for `/` (it said `s-maxage=60`).
+        let request = HeaderMap::new();
+        let base = cache::cdn_key("dpl_1", &Method::GET, "app.test", "/", &request);
+        let now = cache::now_ms();
+        let entry = Entry { status: StatusCode::OK, headers: HeaderMap::new(), body: Bytes::from_static(b"landing"), stored_ms: now, fresh_until: Some(now + 60_000), stale_until: None, deployment: "dpl_1".into(), group: None, page: false, local: false };
+        cache.put(&cache::hash(&cache::with_vary(&base, &[], &request)), entry, None);
+        let ask = |by_visitor: bool| {
+            let (proxy, cache, pool) = (proxy.clone(), cache.clone(), pool.clone());
+            async move {
+                let mut head = UpstreamHead { host: "app.test".into(), method: Method::GET, uri: "http://app.test/".parse().unwrap(), headers: HeaderMap::new(), payload: 0 };
+                let mut effects = Effects { by_visitor, ..Effects::default() };
+                let mut log = AccessLog::spent();
+                log.host = "app.test".into();
+                let served = cdn(&proxy, &cache, &pool, "dpl_1", &mut head, &mut effects, &mut log).await;
+                let served = served.map(|r| (r.status(), r.headers().get(cache::STATUS_HEADER).map(|v| v.to_str().unwrap().to_owned())));
+                let fill = effects.cache.take().map(|fill| (fill.label, fill.keep.is_some(), fill.cacheable));
+                (served, fill, log.cache)
+            }
+        };
+        // Routed by the URL alone: the kept copy answers.
+        let (served, fill, _) = ask(false).await;
+        assert_eq!(served, Some((StatusCode::OK, Some("HIT".to_owned()))));
+        assert!(fill.is_none());
+        // Routed by a cookie: the function answers, and nothing of its answer is kept (its CDN
+        // directives still come off what the browser gets, `cacheable`).
+        let (served, fill, logged) = ask(true).await;
+        assert_eq!((served, fill, logged), (None, Some((Status::Bypass, false, true)), Some("BYPASS")));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// What the cache adds to a request, on this machine:

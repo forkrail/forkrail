@@ -25,10 +25,12 @@ pub enum Meter {
     /// Lambda invocations.
     FnRequests,
     /// To visitors, in bytes on the wire (TCP payload and headers): EC2's data transfer out to the
-    /// internet plus Global Accelerator's premium, by the visitor's zone (`Zone`).
+    /// internet plus Global Accelerator's premium, by the visitor's zone (`Zone`); without an
+    /// accelerator in front of the routers, the data transfer out alone (`direct_egress`).
     EgressBytes,
     /// From visitors, in bytes on the wire: Global Accelerator bills its premium on whichever
     /// direction carried more each hour, so the ledger charges what this adds over `EgressBytes`.
+    /// Without an accelerator it costs nothing.
     IngressBytes,
     /// Between a router and its Lambda workers over the public network, both ways together.
     TunnelBytes,
@@ -108,8 +110,40 @@ pub const LAMBDA_ARM_GB_S: f64 = 0.000_013_333_4;
 pub const LAMBDA_X86_GB_S: f64 = 0.000_016_666_7;
 /// Per invocation ($0.20 a million).
 pub const LAMBDA_REQUEST: f64 = 0.2 / 1e6;
-/// EC2 data transfer out to the internet, per GB (the first 10 TB of a month's tier).
+/// EC2 data transfer out to the internet, per GB (the first 10 TB of a month's tier), in the US,
+/// Canada, Mexico and Europe. Elsewhere it's dearer: `egress_gb`.
 pub const EGRESS_GB: f64 = 0.09;
+
+/// EC2's (and Lambda's) data transfer out to the internet from `region`, per GB, in the first
+/// 10 TB of a month's tier: AWS's price list (AWSDataTransfer, "AWS Outbound" to "External") read
+/// 2026-12-24. A region not listed is priced as the dearest of its zone, never less than AWS
+/// charges.
+pub fn egress_gb(region: &str) -> f64 {
+    match region {
+        "af-south-1" => 0.154,
+        "ap-southeast-3" => 0.132,
+        "sa-east-1" | "sa-west-1" => 0.15,
+        "ap-northeast-2" => 0.126,
+        "ap-east-1" | "ap-southeast-1" => 0.12,
+        "me-south-1" => 0.117,
+        "ap-northeast-1" | "ap-northeast-3" | "ap-southeast-2" | "ap-southeast-4" | "ap-southeast-6" => 0.114,
+        "me-central-1" | "il-central-1" => 0.11,
+        "ap-south-1" | "ap-south-2" => 0.1093,
+        "ap-east-2" => 0.1083,
+        "ap-southeast-5" | "ap-southeast-7" => 0.108,
+        r if r.starts_with("us-") || r.starts_with("ca-") || r.starts_with("mx-") || r.starts_with("eu-") => EGRESS_GB,
+        r => match Zone::of_region(r) {
+            Zone::NA | Zone::EU => EGRESS_GB,
+            Zone::AP => 0.132,
+            Zone::KR => 0.126,
+            Zone::IN => 0.1093,
+            Zone::AU => 0.114,
+            Zone::SA => 0.15,
+            Zone::ME => 0.117,
+            Zone::ZA => 0.154,
+        },
+    }
+}
 /// Data transfer between a public or Elastic IP and AWS in the same region, per GB each way.
 pub const SAME_REGION_PUBLIC_GB: f64 = 0.01;
 /// Out of us-east-1 or us-west-1 to another region, per GB.
@@ -296,12 +330,12 @@ pub fn unit_price(meter: Meter, region: &str, zone: Option<Zone>) -> f64 {
         Meter::FnMbMs => LAMBDA_ARM_GB_S / 1024.0 / 1000.0,
         Meter::FnX86MbMs => LAMBDA_X86_GB_S / 1024.0 / 1000.0,
         Meter::FnRequests => LAMBDA_REQUEST,
-        Meter::EgressBytes => (EGRESS_GB + accelerator_gb(from, to)) / GB,
+        Meter::EgressBytes => (egress_gb(region) + accelerator_gb(from, to)) / GB,
         // Only what's charged over the egress side (see `ingress_extra`).
         Meter::IngressBytes => accelerator_gb(from, to) / GB,
         Meter::TunnelBytes => SAME_REGION_PUBLIC_GB / GB,
         Meter::InterRegionBytes => INTER_REGION_GB / GB,
-        Meter::FnEgressBytes => EGRESS_GB / GB,
+        Meter::FnEgressBytes => egress_gb(region) / GB,
         Meter::S3Get => s3(region).0,
         Meter::S3Put => s3(region).1,
         Meter::KmsDecrypts => KMS_REQUEST,
@@ -311,6 +345,13 @@ pub fn unit_price(meter: Meter, region: &str, zone: Option<Zone>) -> f64 {
         Meter::EdgeFunctions => CLOUDFRONT_FUNCTION,
         Meter::EdgeLogLines => CLOUDFRONT_LOG_LINE + KINESIS_PUT_UNIT,
     }
+}
+
+/// `quantity` bytes to visitors who reach a router in `region` at its own address, with no
+/// accelerator in front: EC2's data transfer out to the internet alone, in nano-dollars, rounded
+/// up. (What they send costs nothing.)
+pub fn direct_egress(region: &str, quantity: u64) -> Nanos {
+    (quantity as f64 * egress_gb(region) / GB * NANO).ceil() as Nanos
 }
 
 /// `quantity` of `meter`, in nano-dollars, rounded up.
@@ -387,6 +428,12 @@ mod tests {
         // A GB to a visitor in the US from us-east-1: $0.09 + $0.015; to Australia, $0.09 + $0.105.
         let gb = 1u64 << 30;
         assert!((dollars(cost(Meter::EgressBytes, "us-east-1", Some(Zone::NA), gb)) - 0.105).abs() < 1e-9);
+        // Out of São Paulo it's $0.15 a GB before any accelerator, and a region AWS opens later is
+        // priced as the dearest of its zone.
+        assert!((dollars(direct_egress("sa-east-1", gb)) - 0.15).abs() < 1e-9);
+        assert!((dollars(cost(Meter::FnEgressBytes, "eu-west-1", None, gb)) - 0.09).abs() < 1e-9);
+        assert_eq!(egress_gb("ap-southeast-9"), 0.132);
+        assert_eq!(egress_gb("us-west-3"), EGRESS_GB);
         assert!((dollars(cost(Meter::EgressBytes, "us-east-1", Some(Zone::AU), gb)) - 0.195).abs() < 1e-9);
         // Unknown visitors are taken as the dearest.
         assert_eq!(cost(Meter::EgressBytes, "us-west-1", None, gb), cost(Meter::EgressBytes, "us-west-1", Some(Zone::AU), gb));

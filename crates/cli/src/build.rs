@@ -421,6 +421,8 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
     // its program. What they make goes into the package beside the project's files.
     let made = package::TempDir::new("made")?;
     let mut extra = package::Extra::default();
+    // A Node backend's `node_modules` folders it runs with (nodeapp.rs), when it could tell.
+    let mut backend_packages = None;
     if let Some(backend) = spec.backend.clone() {
         if let Some(files) = &backend.files {
             let cache = package::native_cache()?;
@@ -457,8 +459,27 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
             let prepared = nodeapp::build(dir, &backend, spec.config.as_ref(), made.path(), opts.install, &env, log)?;
             extra.files.extend(prepared.files);
             spec.entry = prepared.entry;
+            backend_packages = prepared.packages;
         } else if backend.django_settings.is_some() {
             extra.collect_static = Some(made.path().join("static"));
+        }
+    } else if spec.language == Language::Node && spec.framework.is_none() && spec.file_functions().is_none() && !spec.static_only() {
+        // forkrail's own `server.mjs` (or `builds`' Node entry, `@vercel/node`): run as it is,
+        // with the packages it runs with, installed first as `@vercel/node` installs them. A push
+        // brings no `node_modules`: without the install the app shipped with none and failed at
+        // its first `require` (`Cannot find module 'dotenv'`).
+        if !opts.prebuilt {
+            nodeapp::install_packages(dir, spec.config.as_ref(), opts.install, &env, log)?;
+        }
+        let package: Option<Value> = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+        backend_packages = nodeapp::runtime_packages(dir, package.as_ref(), &dir.join(&spec.entry), made.path(), &env, log);
+        // `@vercel/node` also serves an entry that exports its app (`module.exports = app`, an
+        // Express app's usual form on Vercel) without listening: such an app never started, and
+        // every request was a 500. The launcher serves what it exports, as for a framework's app.
+        if spec.config.as_ref().is_some_and(|c| c.get("builds").is_some()) {
+            let (name, path) = nodeapp::launcher(made.path(), &spec.entry)?;
+            extra.files.push((name.clone(), path));
+            spec.entry = name;
         }
     }
     // A framework builds the app: its server is the function (if it makes one), its output's
@@ -518,7 +539,7 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
     let mut next = match &spec.framework {
         Some(framework) if framework.next() => {
             log.step(buildlog::PACKAGING);
-            let next = crate::next::collect(dir, spec.config.as_ref(), out, &request.id, env.get("PATH").map(String::as_str), log)?;
+            let next = crate::next::collect(dir, spec.config.as_ref(), out, &request.id, &env, log)?;
             spec.entry = next.manifest.entry.clone();
             Some(next)
         }
@@ -744,7 +765,9 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
         (None, prepared.id.clone(), prepared.files)
     } else if let Some(next) = &next {
         // Next's files stay where its build left them, links as links, each with its own time.
-        let package = package::build_entries(&next.entries, &opts.package, &out.join(PACKAGE_FILE))?;
+        // Next loads its compiled pages by their paths.
+        let pack = crate::modulepack::Wanted::new(&spec.runtime(), &spec.entry, vec![next.manifest.server_dir()], &env);
+        let package = package::build_entries(&next.entries, pack.as_ref(), &opts.package, &out.join(PACKAGE_FILE), log)?;
         log.info(&format!(
             "package: {}, {} entries, {:.1} MB zipped ({:.0} MB unzipped)",
             next_server.describe(),
@@ -761,15 +784,21 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
             None => package::collect(&app_dir, spec.language)?,
         };
         let source_sha256 = package::source_hash(&files)?;
-        let kept;
-        let packaged: &[package::SourceFile] = match spec.file_functions() {
-            None => &files,
-            Some(functions) => {
-                kept = function_files(&spec, functions, &files, node_packages.as_ref(), log);
-                &kept
-            }
+        let mut packaged: Vec<package::SourceFile> = match spec.file_functions() {
+            None if imported.is_none() && let Some(dirs) = &backend_packages => files.iter().filter(|f| crate::nodefns::keeps(&f.rel, dirs)).cloned().collect(),
+            None => files.clone(),
+            Some(functions) => function_files(&spec, functions, &files, node_packages.as_ref(), log),
         };
-        let package = package::build_with(&app_dir, &spec, packaged, &extra, &opts.package, &out.join(PACKAGE_FILE), &env, log)?;
+        // A Build Output's files are the framework's own choice; the project's npm packages come
+        // without what a running app doesn't read, unless a function's `includeFiles` names it.
+        if spec.language == Language::Node && imported.is_none() {
+            let manifest = std::fs::read(app_dir.join("package.json")).ok().and_then(|text| serde_json::from_slice(&text).ok());
+            if let Some(unread) = nodeapp::Unread::of(manifest.as_ref(), &env) {
+                let named = |rel: &str| spec.functions.iter().any(|f| f.include_files.as_deref().is_some_and(|glob| crate::functions::glob_match(glob, rel)));
+                unread.leave_out(&mut packaged, named, log);
+            }
+        }
+        let package = package::build_with(&app_dir, &spec, &packaged, &extra, &opts.package, &out.join(PACKAGE_FILE), &env, log)?;
         if django.is_some() {
             static_files = prepare_statics(django.as_deref())?;
         }
@@ -1234,6 +1263,47 @@ mod tests {
         // Requests from before it read as off.
         let old: Request = serde_json::from_value(serde_json::json!({"id": "a1b2c3d4", "project": "shop", "target": "preview", "base_domain": "example.dev"})).unwrap();
         assert!(!old.skew && !old.skew_if_framework);
+    }
+
+    /// `builds` with `@vercel/node` (a plain Express app's usual vercel.json): its packages are
+    /// installed and shipped, as Vercel's builder installs them. Before, a push's build shipped no
+    /// `node_modules` and the app failed at its first `require`. npm installs the app's one package
+    /// offline, from a file beside it; without npm here there's nothing to check.
+    #[test]
+    fn a_builds_node_entry_gets_its_packages_installed() {
+        if std::process::Command::new("npm").arg("--version").output().is_err() {
+            eprintln!("npm isn't here: skipped");
+            return;
+        }
+        let dir = package::TempDir::new("builds-node-test").unwrap();
+        let project = dir.path().join("shop");
+        let dep = dir.path().join("package");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&dep).unwrap();
+        std::fs::write(dep.join("package.json"), r#"{"name": "dep", "version": "1.0.0", "main": "index.js"}"#).unwrap();
+        std::fs::write(dep.join("index.js"), "module.exports = 1\n").unwrap();
+        let packed = std::process::Command::new("tar").current_dir(dir.path()).args(["czf", "shop/dep-1.0.0.tgz", "package"]).status().unwrap();
+        assert!(packed.success());
+        std::fs::write(project.join("index.js"), "require('dep');\nrequire('http').createServer((_, res) => res.end('ok')).listen(process.env.PORT);\n").unwrap();
+        std::fs::write(project.join("package.json"), r#"{"name": "shop", "version": "1.0.0", "dependencies": {"dep": "file:dep-1.0.0.tgz"}}"#).unwrap();
+        std::fs::write(project.join("vercel.json"), r#"{"builds": [{"src": "index.js", "use": "@vercel/node"}]}"#).unwrap();
+        let mut request = request();
+        for (k, v) in [("npm_config_offline", "true"), ("npm_config_audit", "false"), ("npm_config_fund", "false"), ("npm_config_update_notifier", "false")] {
+            request.env.insert(k.to_owned(), v.to_owned());
+        }
+        let opts = Options { install: framework::Install::Always, ..options(dir.path()) };
+        let out = dir.path().join("out");
+        let built = build(&project, &request, &opts, &out, &crate::buildlog::Terminal).unwrap();
+        assert_eq!(built.language, Language::Node);
+        // Started through the launcher, which serves the app if index.js only exports it.
+        assert_eq!(built.entry, nodeapp::LAUNCHER);
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(out.join(PACKAGE_FILE)).unwrap()).unwrap();
+        let names: Vec<String> = (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned()).collect();
+        assert!(names.iter().any(|n| n.ends_with("node_modules/dep/index.js")), "{names:?}");
+        let launcher = names.iter().find(|n| n.ends_with(nodeapp::LAUNCHER)).expect("the launcher is in the package").clone();
+        let mut source = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name(&launcher).unwrap(), &mut source).unwrap();
+        assert!(source.contains(r#""../index.js""#), "{source}");
     }
 
     #[test]

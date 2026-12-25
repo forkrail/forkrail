@@ -162,6 +162,9 @@ pub struct Options {
     pub same_source: bool,
     /// The deployment whose build is being published again, for a redeploy.
     pub redeploy_of: Option<String>,
+    /// Built without the build cache: published without the project's code cache too, which goes
+    /// once this is live (`DeploymentRecord::no_cache`).
+    pub no_cache: bool,
 }
 
 /// Where the build's package and static files are.
@@ -243,6 +246,16 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
     // Where the install keeps its state, which a function in another region can't tell from its own
     // (the dashboard reads it for its tables, bucket and functions).
     system.insert(forkrail_common::install::HOME_REGION_ENV.to_owned(), ctx.install.home_region.clone());
+    // Run as the shared role, the runtime hands the app none of its keys (the runtime's app.rs).
+    if forkrail_common::install::shared_role(role.as_deref()) {
+        system.insert(forkrail_common::install::SHARED_ROLE_ENV.to_owned(), "1".to_owned());
+    }
+    // The token control asks a production Node app's function for its code cache with, whatever role
+    // it runs as (codecache.rs); and where it finds a code cache of its own, on the shared role.
+    if has_function {
+        system.extend(code_cache_token(target, build.runtime(), &build.entry));
+        system.extend(crate::codecache::place(ctx, target, build.runtime(), &build.entry, role.as_deref(), function, id).await);
+    }
     // Next.js's caches are the router's (N2): the runtime hands Next forkrail's handlers.
     if has_function && build.next.as_ref().is_some_and(|n| n.shared_cache) {
         system.insert(crate::next::CACHE_SWITCH.to_owned(), "1".to_owned());
@@ -298,11 +311,14 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
     let package_key = build.package.as_ref().map(|p| format!("packages/{project}/{}.zip", p.sha256));
     if let (Some(package), Some(package_key)) = (&build.package, &package_key) {
         let exists = ctx.store.exists(package_key).await?;
+        // While a sweep deletes what no deployment uses, the one there may be one it found unused a
+        // moment ago: a build sends its own again, which the sweep then keeps (storage.rs).
+        let resend = exists && matches!(files, Files::Folder(_)) && crate::storage::sweeping(ctx).await;
         let uploaded = match files {
-            _ if exists => "already uploaded",
+            _ if exists && !resend => "already uploaded",
             Files::Folder(out) => {
                 ctx.store.upload(package_key, &Build::package_path(out)).await?;
-                "uploaded"
+                if resend { "uploaded again while stored files are swept" } else { "uploaded" }
             }
             Files::Uploaded => bail!("deployment {}'s package {package_key} is gone, so it can't be published again", opts.redeploy_of.as_deref().unwrap_or("?")),
         };
@@ -390,11 +406,31 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
     });
     let code_sha256 = build.package.as_ref().map(|p| p.sha256_b64()).transpose()?;
     let description = format!("forkrail deployment {id}");
-    let lock = Lock::acquire(ctx, project, id).await?;
+    // The project's code cache, for a production Node app's function versions (codecache.rs): read
+    // while the lock is taken.
+    let ships_cache = cfg.as_ref().is_some_and(|cfg| crate::codecache::ships(target, &cfg.runtime, &build.entry)) && !crate::codecache::turned_off(&user_env);
+    let (lock, code_cache) = tokio::join!(Lock::acquire(ctx, project, id), async {
+        if ships_cache && !opts.no_cache { crate::codecache::newest(ctx, project).await } else { None }
+    });
+    let lock = lock?;
+    // The project as it is under the lock: whether it was deleted meanwhile, how many deployments
+    // it has published, and its code cache floor, which a deployment made production while this
+    // waited may have set (codecache.rs `before_floor`).
+    let fresh = ctx.store.get_value::<Project>(&state::project_key(project)).await;
+    let behind = code_cache.as_ref().is_some_and(|cache| fresh.as_ref().is_ok_and(|p| !cache.usable(p.as_ref())));
+    let code_cache = code_cache.filter(|_| !behind && fresh.is_ok());
+    if let Some(cache) = &code_cache {
+        log(&format!("{function}: with the code cache made from deployment {}", cache.deployment));
+    } else if ships_cache && opts.no_cache {
+        log(&format!("{function}: without a code cache, as it was built without the build cache; the project's older code caches are deleted once it's live"));
+    } else if behind {
+        log(&format!("{function}: without a code cache, as the project's code caches were dropped"));
+    }
     let published = async {
+        let fresh = fresh?;
         // Deleted while this waited for its lock (project.rs `delete` holds it): nothing of it may
         // come back, its env values least of all.
-        if dest.current.is_some() && ctx.store.get_value::<Project>(&state::project_key(project)).await?.is_none() {
+        if dest.current.is_some() && fresh.is_none() {
             bail!("{project} was deleted while deployment {id} waited to publish; nothing was published");
         }
         let (version, replicas, got) = match (&cfg, &package_key, &code_sha256) {
@@ -409,11 +445,12 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
                 let description = &description;
                 let each = function_regions.iter().map(|region| {
                     let (local, cfg) = (local.as_deref(), lambda::Config { kms_key_arn: keys[region.as_str()].clone(), ..cfg.clone() });
+                    let code_cache = code_cache.as_ref().and_then(|cache| cache.layers.get(region)).map(String::as_str);
                     async move {
                         let bucket = if *region == ctx.install.home_region { ctx.store.bucket.clone() } else { regions::stage_package(ctx, region, package_key, local).await? };
                         let version = ctx
                             .lambda_in(region)
-                            .publish_package(function, project, &cfg, (&bucket, package_key), code_sha256, description)
+                            .publish_package(function, project, &cfg, (&bucket, package_key), code_sha256, description, code_cache)
                             .await
                             .with_context(|| format!("in {region}"))?;
                         Ok::<_, anyhow::Error>((region.clone(), version))
@@ -456,6 +493,8 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
             reads_sealed_env: build.package.as_ref().is_some_and(|p| p.reads_sealed_env),
             app_aws_keys,
             system_env: system_included,
+            no_cache: opts.no_cache,
+            seq: fresh.as_ref().map_or(0, |p| p.published) + 1,
             env_keys: user_env.keys().cloned().collect(),
             hosts: hosts_for(project, id, &dest.settings.base_domain, live).into_iter().chain(branch_alias.clone()).collect(),
             config: build.config.clone(),
@@ -486,6 +525,7 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
             outline: build.outline.clone(),
             next: build.next.clone(),
             next_router: build.next_router.clone(),
+            unknown: Default::default(),
         };
         // The id was chosen before the build, which was told its URL; one in four billion clashes.
         // A deployment recorded as building (track.rs) is this one: it keeps when it started, how
@@ -508,6 +548,7 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
                 Some(_) => bail!("a deployment {id} exists already; build again for a new id"),
             })
             .await?;
+        keep_one_source(ctx, &record).await;
 
         let mut entry = Deployment {
             project: project.clone(),
@@ -538,6 +579,7 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
             created: state::parse_rfc3339(&record.created),
             skew_id: record.skew_id.clone(),
             next: record.next_router.clone(),
+            unknown: Default::default(),
         };
         if !concurrent && has_function {
             entry.set_single();
@@ -547,7 +589,7 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
         if live && has_function {
             let mut versions = vec![(own_region.clone(), version.clone())];
             versions.extend(replicas.iter().map(|(region, version)| (region.clone(), version.clone())));
-            warm::versions(ctx, function, &versions, concurrent).await;
+            warm::versions(ctx, project, function, &versions, concurrent).await;
         }
         let routes = crate::edge::update_routes(ctx, |routes| {
                 let mut routes = routes.unwrap_or_default();
@@ -578,10 +620,12 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
             .update::<Project, _>(&state::project_key(project), |current| {
                 let mut p = current.unwrap_or_else(|| new_project(project));
                 list_published(&mut p, summary.clone());
+                p.published = p.published.max(record.seq);
                 if live {
                     p.production = Some(id.clone());
                     p.production_history.retain(|d| d != id);
                     p.production_history.insert(0, id.clone());
+                    crate::codecache::on_production(&mut p, &record);
                 }
                 Ok(p)
             })
@@ -595,6 +639,8 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
     if live {
         crate::events::deployment(ctx, crate::events::DEPLOYMENT_PROMOTED, &record).await;
     }
+
+    crate::codecache::begin(ctx, &record).await;
 
     if has_function {
         let elsewhere: String = replicas.iter().map(|(r, v)| format!(", {r} version {v}")).collect();
@@ -732,7 +778,8 @@ async fn branch_alias(ctx: &Ctx, dest: &Destination, build: &Build) -> Result<Op
 async fn keep_source(ctx: &Ctx, project: &str, files: Files<'_>, build: &Build) -> Result<Option<source::Archive>> {
     let Some(kept) = &build.kept_source else { return Ok(None) };
     let key = source::archive_key(project, &kept.sha256);
-    if ctx.store.exists(&key).await? {
+    // While a sweep runs, a build sends its own again (storage.rs keeps a file sent since its listing).
+    if ctx.store.exists(&key).await? && !(matches!(files, Files::Folder(_)) && crate::storage::sweeping(ctx).await) {
         return Ok(Some(kept.clone()));
     }
     match files {
@@ -745,6 +792,28 @@ async fn keep_source(ctx: &Ctx, project: &str, files: Files<'_>, build: &Build) 
             warn(&format!("{key} is gone; the new deployment has no source to show"));
             Ok(None)
         }
+    }
+}
+
+/// A remote build's upload that zips to the same bytes as the source kept for the dashboard (it
+/// held nothing the dashboard's copy leaves out: no `.env`, no `.npmrc`) is the same file twice:
+/// the upload goes, and the dashboard's copy serves rebuilds too (remote.rs `stored_source`). One
+/// that differs is kept, sealed under the env key. A failure is only a warning: both copies stay.
+async fn keep_one_source(ctx: &Ctx, record: &DeploymentRecord) {
+    let (Some(upload), Some(kept)) = (&record.upload, &record.kept_source) else { return };
+    // A workspace's upload holds the whole repository, the kept source the project's folder: never
+    // the same bytes.
+    let upload = upload.value();
+    if upload.sha256 != kept.sha256 {
+        return;
+    }
+    let key = forkrail_common::install::upload_key(&record.project, &upload.sha256);
+    match ctx.store.exists(&source::archive_key(&record.project, &kept.sha256)).await {
+        Ok(true) => {}
+        _ => return,
+    }
+    if let Err(e) = ctx.store.delete(&key).await {
+        warn(&format!("deleting {key}, the same as the source kept: {e:#}"));
     }
 }
 
@@ -886,9 +955,27 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// A new token for a version whose code cache control takes (codecache.rs `ships`): a production
+/// Node app's, on the shared role or its own.
+fn code_cache_token(target: Target, runtime: &str, entry: &str) -> Option<(String, String)> {
+    crate::codecache::ships(target, runtime, entry).then(|| (forkrail_common::codecache::TOKEN_ENV.to_owned(), forkrail_common::random_hex(32)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_version_control_asks_for_its_code_cache_has_a_token_of_its_own() {
+        // On its own role too: it has no place of its own, but control asks it and ships its cache.
+        let (name, one) = code_cache_token(Target::Production, "nodejs24.x", "server.js").unwrap();
+        assert_eq!(name, forkrail_common::codecache::TOKEN_ENV);
+        assert_eq!(one.len(), 64);
+        assert_ne!(code_cache_token(Target::Production, "nodejs24.x", "server.js").unwrap().1, one);
+        // Nothing asks these.
+        assert_eq!(code_cache_token(Target::Preview, "nodejs24.x", "server.js"), None);
+        assert_eq!(code_cache_token(Target::Production, "python3.13", "api/main.py"), None);
+    }
 
     #[test]
     fn notes_the_accounts_memory_limit_until_it_rises() {

@@ -119,6 +119,32 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Update forkrail in an AWS account `forkrail install` installed it in to this CLI's release:
+    /// shows what changes and what it costs, then updates the router (the running one serves until
+    /// the new one answers), the functions, the log server and the dashboard (last), each put back
+    /// if it doesn't answer. Owners can do the same from the dashboard (Settings > Updates) once
+    /// it's on a release that has it. Run again, it carries on where it stopped.
+    Upgrade {
+        /// Go back to the release that ran before the last upgrade.
+        #[arg(long)]
+        back: bool,
+        /// Only say what would change; change nothing.
+        #[arg(long)]
+        check: bool,
+        /// Don't ask before changing anything.
+        #[arg(long)]
+        yes: bool,
+        /// Upgrade to this folder's release (deploy/aws/bundle.sh) instead of this CLI's.
+        #[arg(long, value_name = "DIR")]
+        release: Option<PathBuf>,
+    },
+    /// forkrail's release key, for whoever publishes releases: `new DIR` makes one, `sign --key
+    /// KEY FILE` signs a release's .sha256 (deploy/release/publish.sh).
+    #[command(hide = true, name = "release-key")]
+    ReleaseKey {
+        #[command(subcommand)]
+        command: ReleaseKeyCommand,
+    },
     /// Who this terminal is signed in as, or which AWS account it reaches.
     Whoami,
     /// Deploy DIR: a preview, or production with --prod. The source is uploaded and built in the
@@ -590,6 +616,19 @@ enum Command {
     /// maxDuration and mode, so its next deploys keep them. Run once; safe to run again.
     #[command(hide = true)]
     FillProjectSettings,
+}
+
+#[derive(Subcommand, Debug)]
+enum ReleaseKeyCommand {
+    /// Make a release key: DIR/release-key.pk8 (private, keep it off any repository) and
+    /// DIR/release-key.pub (for deploy/release/release-key.pub).
+    New { dir: PathBuf },
+    /// Sign FILE with the release key: FILE.sig.
+    Sign {
+        #[arg(long, value_name = "KEY")]
+        key: PathBuf,
+        file: PathBuf,
+    },
 }
 
 /// A project setting's new value, or `default` to clear it.
@@ -1352,6 +1391,12 @@ async fn run(cli: Cli) -> Result<()> {
             let options = install::uninstall::Options { profile: cli.profile.clone(), region: cli.region.clone(), yes: *yes };
             return install::uninstall::uninstall(options).await;
         }
+        Command::Upgrade { back, check, yes, release } => {
+            let options = install::upgrade::Options { profile: cli.profile.clone(), back: *back, check: *check, yes: *yes, release: release.clone() };
+            return install::upgrade::upgrade(options).await;
+        }
+        Command::ReleaseKey { command: ReleaseKeyCommand::New { dir } } => return install::sign::new_key(dir),
+        Command::ReleaseKey { command: ReleaseKeyCommand::Sign { key, file } } => return install::sign::sign_file(key, file),
         Command::Logout => return login::logout().await,
         Command::Mcp => return forkrail_cli::mcp::serve().await,
         Command::Agent { command: AgentCommand::Init { dir, project } } => return agent_init(dir, project.as_deref(), cli.json),
@@ -1395,10 +1440,14 @@ async fn run(cli: Cli) -> Result<()> {
         anyhow::anyhow!("{who}: {e}\nsign in again (aws login, aws sso login), or name another profile with --profile; `forkrail link` saves it{hint}")
     })?;
 
+    // An install that needs a newer CLI says so before anything is read or written.
+    install::upgrade::refuse_older_cli(&ctx.config, &ctx.install.bucket).await?;
     let mut command = cli.command;
     resolve_project_name(&ctx, &mut command).await?;
     match command {
-        Command::Login { .. } | Command::Logout | Command::Mcp | Command::Agent { .. } | Command::Install { .. } | Command::Uninstall { .. } => unreachable!("answered before AWS was asked"),
+        Command::Login { .. } | Command::Logout | Command::Mcp | Command::Agent { .. } | Command::Install { .. } | Command::Uninstall { .. } | Command::Upgrade { .. } | Command::ReleaseKey { .. } => {
+            unreachable!("answered before AWS was asked")
+        }
         Command::Whoami => {
             let Install { account, home_region, bucket, .. } = &ctx.install;
             let with = resolved.profile.as_deref().map_or_else(|| "the default AWS credentials".to_owned(), |p| format!("AWS profile {p}"));
@@ -1444,7 +1493,7 @@ async fn run(cli: Cli) -> Result<()> {
             let started = Instant::now();
             let built = Build::read(&out)?;
             let dest = Destination::read(&ctx, &built.project, built.target, built.git.as_ref()).await?;
-            let opts = publish::Options { memory, concurrent, skip_domain, same_source, redeploy_of: None };
+            let opts = publish::Options { memory, concurrent, skip_domain, same_source, redeploy_of: None, no_cache: false };
             publish::publish(&ctx, &dest, Files::Folder(&out), &built, &opts, started).await.map(|_| ())
         }
         Command::Project { project, rename, memory, max_duration, concurrent, max_inflight, regions, role, egress, framework, auto_assign_domains, skew_protection, skew_max_age, skew_threshold, skew_allowed_domains, keep_warm, analytics } => {

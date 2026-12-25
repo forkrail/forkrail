@@ -53,6 +53,35 @@ fn regexes(list: Option<&Value>) -> Vec<String> {
     list.and_then(Value::as_array).map(|items| items.iter().filter_map(|r| r.get("regex")?.as_str().map(str::to_owned)).collect()).unwrap_or_default()
 }
 
+/// The patterns of Next's own redirects that take a trailing slash off (`internal`, from a source
+/// ending in `/` to a destination that doesn't): see `NextConfig::strip_slash`.
+fn strip_slash(redirects: Option<&Value>) -> Vec<String> {
+    let text = |r: &Value, key: &str| r.get(key).and_then(Value::as_str).map(str::to_owned);
+    redirects
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|r| r.get("internal").and_then(Value::as_bool) == Some(true))
+                .filter(|r| text(r, "source").is_some_and(|s| s.ends_with('/')) && text(r, "destination").is_some_and(|d| !d.ends_with('/')))
+                .filter_map(|r| text(r, "regex"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The path a Pages Router function answers: Next's adapter names it by its page file
+/// (`normalizePagePath`: the home page `/index`, `pages/index/index.js` `/index/index`), and this
+/// undoes that as Next does (`denormalizePagePath`), so the home page's route is `/`, where its
+/// prerender and every request look for it.
+fn pages_path(pathname: &str) -> String {
+    match pathname.strip_prefix("/index") {
+        Some("") => "/".to_owned(),
+        Some(rest) if rest.starts_with('/') && !pathname.contains('[') => rest.to_owned(),
+        _ => pathname.to_owned(),
+    }
+}
+
 pub fn config(manifest: &Manifest, images: bool) -> NextConfig {
     let routes_manifest = &manifest.routes;
     let dynamic: std::collections::HashMap<&str, &str> = routes_manifest
@@ -67,7 +96,10 @@ pub fn config(manifest: &Manifest, images: bool) -> NextConfig {
         .iter()
         .filter(|f| !f.pathname.starts_with("/_"))
         .map(|f| Route {
-            path: f.pathname.clone(),
+            path: match f.kind {
+                FunctionKind::Page | FunctionKind::Api => pages_path(&f.pathname),
+                FunctionKind::AppPage | FunctionKind::AppRoute => f.pathname.clone(),
+            },
             page: f.page.clone(),
             kind: match f.kind {
                 FunctionKind::AppPage => RouteKind::AppPage,
@@ -154,7 +186,37 @@ pub fn config(manifest: &Manifest, images: bool) -> NextConfig {
         not_found: not_found(manifest),
         known: routes_manifest.get("staticRoutes").and_then(Value::as_array).map(|r| r.iter().filter_map(|x| Some(x.get("page")?.as_str()?.to_owned())).collect()).unwrap_or_default(),
         known_dynamic: regexes(routes_manifest.get("dynamicRoutes")),
+        strip_slash: strip_slash(routes_manifest.get("redirects")),
+        fallback_shells: fallback_shells(manifest),
+        html_limited_bots: html_limited_bots(manifest),
     }
+}
+
+/// The build's HTML-limited bots, from the rule Next puts on its PPR prerenders to bypass them
+/// for such bots (`user-agent` matching `.*(?:<pattern>).*`): none when it's Next's own list as
+/// the router knows it, or the build has no such rule.
+fn html_limited_bots(manifest: &Manifest) -> Option<String> {
+    let value = manifest.prerenders.iter().filter_map(|p| p.bypass_for.as_ref()?.as_array()).flatten().find_map(|c| {
+        let header = c.get("type").and_then(Value::as_str) == Some("header") && c.get("key").and_then(Value::as_str).is_some_and(|k| k.eq_ignore_ascii_case("user-agent"));
+        header.then(|| c.get("value").and_then(Value::as_str)).flatten()
+    })?;
+    let pattern = value.strip_prefix(".*(?:")?.strip_suffix(").*")?;
+    (pattern != router::HTML_LIMITED_BOTS).then(|| pattern.to_owned())
+}
+
+/// The Pages Router routes with `fallback: true`: a fallback shell the build made (`fallback:
+/// 'blocking'` has none; an App Router fallback is a PPR shell, which Next resumes).
+fn fallback_shells(manifest: &Manifest) -> Vec<String> {
+    let mut out: Vec<String> = manifest
+        .prerenders
+        .iter()
+        .filter(|p| p.kind == PrerenderKind::Fallback && p.router == crate::next::Router::Pages && p.pathname == p.route && p.route.contains('['))
+        .filter(|p| p.files.iter().any(|f| f.kind == crate::next::FileKind::Html))
+        .map(|p| p.route.clone())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The path of `assetPrefix` (a URL's or a path's), when there's one other than the base path.
@@ -272,6 +334,126 @@ mod tests {
         assert_eq!(prepare(&manifest(), &dir, crate::next_handlers::Server::Next).unwrap().entry, prepared.entry);
         assert_eq!(prepare(&manifest(), &dir, crate::next_handlers::Server::Direct).unwrap().entry.shape, NextShape::Handlers);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nexts_own_redirects_that_take_a_slash_off() {
+        // routes-manifest.json's `redirects` as Next 16.5 writes them (`load-custom-routes.ts`).
+        let off = serde_json::json!([
+            {"source": "/:path+/", "destination": "/:path+", "internal": true, "statusCode": 308, "regex": "^(?:/((?:[^/]+?)(?:/(?:[^/]+?))*))/$"},
+            {"source": "/old/", "destination": "/new/", "statusCode": 308, "regex": "^(?!/_next)/old/$"}
+        ]);
+        assert_eq!(strip_slash(Some(&off)), ["^(?:/((?:[^/]+?)(?:/(?:[^/]+?))*))/$"], "Next's own only");
+        let on = serde_json::json!([
+            {"source": "/:file((?!\\.well-known(?:/.*)?)(?:[^/]+/)*[^/]+\\.\\w+)/", "destination": "/:file", "internal": true, "statusCode": 308,
+             "missing": [{"type": "header", "key": "x-nextjs-data"}], "regex": "^(?:/((?!\\.well-known(?:/.*)?)(?:[^/]+/)*[^/]+\\.\\w+))/$"},
+            {"source": "/:notfile((?!\\.well-known(?:/.*)?)(?:[^/]+/)*[^/\\.]+)", "destination": "/:notfile/", "internal": true, "statusCode": 308,
+             "regex": "^(?:/((?!\\.well-known(?:/.*)?)(?:[^/]+/)*[^/\\.]+))$"}
+        ]);
+        assert_eq!(strip_slash(Some(&on)).len(), 1, "the one that adds a slash isn't");
+        assert!(strip_slash(Some(&serde_json::json!([]))).is_empty(), "skipTrailingSlashRedirect");
+        let site = |redirects: &Value| {
+            let mut config = config(&manifest(), false);
+            config.strip_slash = strip_slash(Some(redirects));
+            forkrail_common::next::Site::compile(config).unwrap()
+        };
+        let (off, on) = (site(&off), site(&on));
+        assert!(off.strips_slash("/manual.txt/") && off.strips_slash("/a/b/"));
+        assert!(!off.strips_slash("/manual.txt") && !off.strips_slash("/"));
+        assert!(on.strips_slash("/manual.txt/") && on.strips_slash("/docs/guide.pdf/"));
+        assert!(!on.strips_slash("/about/") && !on.strips_slash("/.well-known/config.json/"), "a page keeps its slash, .well-known is left alone");
+    }
+
+    #[test]
+    fn pages_routes_with_fallback_true_have_their_shell_served() {
+        let mut m = manifest();
+        let more: Manifest = serde_json::from_value(serde_json::json!({
+            "format": 1, "nextVersion": "16.5.3", "source": "adapter", "buildId": "b1", "basePath": "", "assetPrefix": "",
+            "trailingSlash": false, "appDir": "", "distDir": ".next", "entry": ".forkrail/next.mjs", "preview": {"id": "x"},
+            "routes": {}, "functions": [
+                {"pathname": "/posts/[id]", "page": "/posts/[id]", "kind": "page", "runtime": "nodejs"},
+                {"pathname": "/wait/[id]", "page": "/wait/[id]", "kind": "page", "runtime": "nodejs"}
+            ],
+            "prerenders": [
+                {"pathname": "/posts/[id]", "route": "/posts/[id]", "router": "pages", "kind": "fallback",
+                 "files": [{"pathname": "/posts/[id]", "kind": "html", "file": "pages/posts/[id].html", "size": 10}]},
+                {"pathname": "/posts/first", "route": "/posts/[id]", "router": "pages", "kind": "page",
+                 "files": [{"pathname": "/posts/first", "kind": "html", "file": "pages/posts/first.html", "size": 10}]},
+                {"pathname": "/wait/[id]", "route": "/wait/[id]", "router": "pages", "kind": "fallback", "files": []}
+            ],
+            "prerenderFiles": "package", "staticFiles": []
+        }))
+        .unwrap();
+        m.functions.extend(more.functions);
+        m.prerenders.extend(more.prerenders);
+        m.routes["dynamicRoutes"].as_array_mut().unwrap().extend([
+            serde_json::json!({"page": "/posts/[id]", "regex": "^/posts/([^/]+?)(?:/)?$"}),
+            serde_json::json!({"page": "/wait/[id]", "regex": "^/wait/([^/]+?)(?:/)?$"}),
+        ]);
+        let config = config(&m, false);
+        assert_eq!(config.fallback_shells, ["/posts/[id]"], "not `blocking` (no shell), not an App Router fallback");
+        let site = forkrail_common::next::Site::compile(config).unwrap();
+        let none = hyper::HeaderMap::new();
+        let shell = |path| {
+            let req = forkrail_common::rules::Request { method: "GET", path, query: None, host: "a.test", headers: &none };
+            site.lookup(&req).and_then(|lookup| site.fallback_shell(&lookup)).map(|shell| shell.page)
+        };
+        assert_eq!(shell("/posts/second").as_deref(), Some("/posts/[id]"));
+        assert_eq!(shell("/posts/first"), None, "the build made it");
+        assert_eq!(shell("/_next/data/b1/posts/second.json"), None, "its data is Next's to make");
+        assert_eq!(shell("/wait/second"), None);
+        assert_eq!(shell("/blog/second"), None);
+    }
+
+    /// Next's adapter names the Pages Router home page `/index`; its route is `/`, so the router
+    /// finds its prerender there and serves it from the store, as every other prerendered page.
+    #[test]
+    fn the_pages_router_home_page_is_found_at_its_path() {
+        for (named, path) in [("/index", "/"), ("/index/index", "/index"), ("/about", "/about"), ("/index/[id]", "/index/[id]"), ("/indexes", "/indexes"), ("/api/index", "/api/index")] {
+            assert_eq!(pages_path(named), path, "{named}");
+        }
+        let mut m = manifest();
+        let more: Manifest = serde_json::from_value(serde_json::json!({
+            "format": 1, "nextVersion": "16.5.3", "source": "adapter", "buildId": "b1", "basePath": "", "assetPrefix": "",
+            "trailingSlash": false, "appDir": "", "distDir": ".next", "entry": ".forkrail/next.mjs", "preview": {"id": "x"},
+            "routes": {}, "functions": [{"pathname": "/index", "page": "/", "kind": "page", "runtime": "nodejs"}],
+            "prerenders": [{"pathname": "/", "route": "/", "router": "pages", "kind": "page", "revalidate": 60,
+                 "files": [{"pathname": "/", "kind": "html", "file": "pages/index.html", "size": 10}]}],
+            "prerenderFiles": "package", "staticFiles": []
+        }))
+        .unwrap();
+        m.functions.retain(|f| f.pathname != "/");
+        m.prerenders.retain(|p| p.pathname != "/");
+        m.functions.extend(more.functions);
+        m.prerenders.extend(more.prerenders);
+        let config = config(&m, false);
+        assert!(config.routes.iter().any(|r| r.path == "/" && r.kind == RouteKind::Page), "{:?}", config.routes);
+        let site = forkrail_common::next::Site::compile(config).unwrap();
+        let none = hyper::HeaderMap::new();
+        let req = forkrail_common::rules::Request { method: "GET", path: "/", query: None, host: "a.test", headers: &none };
+        let lookup = site.lookup(&req).expect("the home page is one of the store's");
+        assert_eq!((lookup.page.as_str(), lookup.app), ("/", false));
+        let options = forkrail_common::rules::Request { method: "OPTIONS", ..req };
+        assert!(site.prerendered_options(&options), "a preflight for it is the router's 204");
+    }
+
+    #[test]
+    fn html_limited_bots_from_the_prerenders_bypass_rule() {
+        let mut m = manifest();
+        assert_eq!(html_limited_bots(&m), None, "no rule: Next's own list");
+        let rule = |pattern: &str| {
+            serde_json::json!([{"type": "header", "key": "next-action"}, {"type": "header", "key": "user-agent", "value": format!(".*(?:{pattern}).*")}])
+        };
+        m.prerenders[0].bypass_for = Some(rule(forkrail_common::next::HTML_LIMITED_BOTS));
+        assert_eq!(html_limited_bots(&m), None, "Next's own list");
+        m.prerenders[0].bypass_for = Some(rule("MyBot|Other"));
+        assert_eq!(html_limited_bots(&m).as_deref(), Some("MyBot|Other"));
+        let site = forkrail_common::next::Site::compile(config(&m, false)).unwrap();
+        assert!(site.html_limited_bot("Mozilla/5.0 (compatible; mybot/1.0)"));
+        assert!(!site.html_limited_bot("Discordbot"), "the build's list replaces Next's");
+        let plain = forkrail_common::next::Site::compile(config(&manifest(), false)).unwrap();
+        assert!(plain.html_limited_bot("Discordbot") && plain.html_limited_bot("discordbot"));
+        assert!(!plain.html_limited_bot("Mozilla/5.0") && !plain.html_limited_bot("Googlebot/2.1"), "Googlebot runs scripts");
     }
 
     fn tempfile_dir() -> std::path::PathBuf {

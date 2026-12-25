@@ -13,8 +13,9 @@
 //!    segments, a route handler's answer, a Pages Router page and its data) is answered from it:
 //!    `HIT` while fresh by its time and N2's tag marks; `STALE` once its time is up or a tag was
 //!    invalidated with a profile, while Next makes it again once (N2's lease, shared with the
-//!    workers' readers, so neither starts a second); a deleted or expired one, or one with a PPR
-//!    shell, is Next's to make while the client waits. A regeneration is a plain request in the
+//!    workers' readers, so neither starts a second); a deleted or expired one is Next's to make
+//!    while the client waits. A page with a PPR shell goes out as its shell, at once, and the
+//!    rest as a worker resumes it (`resumed`). A regeneration is a plain request in the
 //!    home region, whose Next reads the stale entry first, gets N2's lease and makes the page
 //!    again behind its answer (`revalidateReason: 'stale'`, as on Vercel); the new copy is pushed
 //!    to the other regions.
@@ -30,11 +31,14 @@ use std::io::Write;
 use std::sync::Mutex;
 
 use forkrail_common::next::{Lookup, Part, Site};
+use forkrail_common::routes::NextShape;
 use forkrail_common::nextcache::{self as wire};
 
 use super::*;
 use crate::proxy::nextjs::Ctx;
 
+/// Next's mark on a kept page whose metadata isn't all in its `<head>` (`0`), from 16.5.
+const PRELUDE_METADATA: &str = "x-next-prelude-metadata";
 /// Smaller bodies go as they are (the threshold of the `compression` package Next uses).
 const GZIP_FROM: usize = 1024;
 /// Larger ones go as they are too: compressing them takes a request thread's time (Next's
@@ -70,12 +74,32 @@ pub(super) async fn before(
         if site.middleware_runs(&req) {
             return pass(effects, log, Status::Miss, get);
         }
+        // A preflight for a page the build prerendered: a bare 204 with the config's headers, as
+        // Vercel's CDN gives it (a header that needs one of its source's parameters is Next's).
+        if site.prerendered_options(&req)
+            && let Some(own) = site.config_headers(&req)
+        {
+            let mut response = empty(StatusCode::NO_CONTENT);
+            let headers = response.headers_mut();
+            for (name, value) in own {
+                if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(&value)) {
+                    headers.append(name, value);
+                }
+            }
+            log.function = None;
+            return Some(log_now(log, response, "static"));
+        }
         site.lookup(&req).and_then(|lookup| site.config_headers(&req).map(|own| (lookup, own)))
     };
-    if let Some((lookup, own)) = found
-        && let Some(response) = from_store(proxy, cache, pool, &site, &lookup, own, head, effects, log).await
-    {
-        return Some(response);
+    if let Some((lookup, own)) = found {
+        if let Some(response) = from_store(proxy, cache, pool, &site, next.shape, &lookup, own.clone(), head, effects, log).await {
+            return Some(response);
+        }
+        if effects.stale.is_none()
+            && let Some(response) = fallback_shell(cache, &site, &lookup, own, head, effects, log).await
+        {
+            return Some(response);
+        }
     }
     // A path nothing of Next's takes: the build's not-found page, as Vercel serves it.
     let not_found = {
@@ -83,7 +107,7 @@ pub(super) async fn before(
         site.not_found(&req).and_then(|lookup| site.config_headers(&req).map(|own| (lookup, own)))
     };
     if let Some((lookup, own)) = not_found
-        && let Some(response) = from_store(proxy, cache, pool, &site, &lookup, own, head, effects, log).await
+        && let Some(response) = from_store(proxy, cache, pool, &site, next.shape, &lookup, own, head, effects, log).await
     {
         return Some(response);
     }
@@ -137,6 +161,7 @@ async fn from_store(
     cache: &Arc<ResponseCache>,
     pool: &Arc<Pool>,
     site: &Arc<Site>,
+    shape: NextShape,
     lookup: &Lookup,
     own: Vec<(String, String)>,
     head: &UpstreamHead,
@@ -149,17 +174,39 @@ async fn from_store(
         return None;
     }
     let (meta, at) = wire::Meta::of(&entry.body)?;
-    // A PPR shell is answered whole by Next (it resumes the rest in the same answer); serving
-    // the shell here and only the rest from a worker needs direct handler calls (N8).
-    if meta.kind != lookup.kind || meta.parts.iter().any(|(name, _)| name == "postponed") {
+    if meta.kind != lookup.kind {
+        return None;
+    }
+    // A partly prerendered page (PPR): its document goes out as its shell from here, the rest
+    // from a worker (`resumed`), where `sends_shell` says so. Anything else of it (its RSC
+    // payload, a HEAD, a status page, a path made since, any page on Next's own server) is
+    // Next's, which resumes the page in its own answer.
+    let postponed = meta.part("postponed", at);
+    if postponed.is_some() && !sends_shell(shape, site, lookup, &head.method) {
         return None;
     }
     let range = meta.part(&lookup.part.name(), at)?;
+    // A page whose metadata streams in after the `<head>`: a bot that reads only the head gets
+    // Next's whole render, as Vercel bypasses its cache for it.
+    if lookup.app
+        && lookup.part == Part::Html
+        && entry.headers.get(PRELUDE_METADATA).is_some_and(|v| v.as_bytes() == b"0")
+        && site.html_limited_bot(head.headers.get(hyper::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default())
+    {
+        log.cache = Some(Status::Bypass.as_str());
+        return None;
+    }
     let now = cache::now_ms();
     if meta.exp.filter(|e| e.is_finite() && *e > 0.0).is_some_and(|exp| now > entry.stored_ms.saturating_add((exp * 1000.0) as u64)) {
         return None;
     }
-    let label = match cache.freshness(&entry, now, scope_of(pool)) {
+    let freshness = cache.freshness(&entry, now, scope_of(pool));
+    // A deleted shell is Next's to make again while the visitor waits, the rest with it.
+    if postponed.is_some() && freshness == Freshness::Deleted {
+        return None;
+    }
+    let mut deleted = false;
+    let label = match freshness {
         Freshness::Fresh => Status::Hit,
         Freshness::Stale | Freshness::Expired => {
             if !lookup.status_page() {
@@ -167,8 +214,13 @@ async fn from_store(
             }
             Status::Stale
         }
-        // Deleted (`revalidateTag` without a profile, `updateTag`, a purge): Next makes it now.
-        Freshness::Deleted => return None,
+        // Deleted (`revalidatePath`, `revalidateTag` without a profile, `updateTag`, a purge):
+        // Next makes it now. Should that fail (a 5xx), this copy goes out instead, as Vercel keeps
+        // serving the last page made when making it again fails (`revalidation-sync-io`).
+        Freshness::Deleted => {
+            deleted = true;
+            Status::Stale
+        }
     };
     // The not-found page is served only as the build made it; anything else is Next's to say.
     if lookup.status_page() && label != Status::Hit {
@@ -176,7 +228,11 @@ async fn from_store(
     }
     // The build's own page, served for the first time here: Vercel's `PRERENDER` (Vercel's 404
     // page is a file: `HIT`).
-    let label = if seeded && !lookup.status_page() && !lookup.fully_static { Status::Prerender } else { label };
+    let label = if seeded && !deleted && !lookup.status_page() && !lookup.fully_static { Status::Prerender } else { label };
+    if let Some(state) = postponed {
+        let parts = Shell { shell: entry.body.slice(range), state: entry.body.slice(state), label, age: entry.age(now) };
+        return resumed(proxy, cache, pool, site, lookup, &entry, parts, own, head, effects, log);
+    }
     let status = if lookup.status_page() { StatusCode::NOT_FOUND } else { entry.status };
     let mut headers = answer_headers(&entry.headers, lookup, site.config.deployment_id.as_deref(), own);
     // A page that never goes stale, and the build's own page served for the first time, Vercel
@@ -215,16 +271,231 @@ async fn from_store(
         body = gz;
         headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
-    let route = route_of(effects);
+    // Kept aside, the request going on to Next, the routes' part stays with it.
+    let route = if deleted { route_copy(effects) } else { route_of(effects) };
     let method = head.method.clone();
     let mut response = respond(cache, status, headers, body.clone(), entry.age(now), label, &method, Some(&head.headers), &route);
     if response.status() == StatusCode::NOT_MODIFIED {
         crate::proxy::nextjs::not_modified_headers(response.headers_mut());
     }
+    let bytes = if method == Method::HEAD || response.status() == StatusCode::NOT_MODIFIED { 0 } else { body.len() as u64 };
+    if deleted {
+        let encoding = response.headers().get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        effects.stale = Some(Box::new(StaleCopy { response, bytes, encoding }));
+        return None;
+    }
     log.function = None;
     log.cache = Some(label.as_str());
     log.encoding = response.headers().get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    log.bytes_out = if method == Method::HEAD || response.status() == StatusCode::NOT_MODIFIED { 0 } else { body.len() as u64 };
+    log.bytes_out = bytes;
+    Some(log_now(log, response, "cache"))
+}
+
+/// A partly prerendered page's kept parts: its shell, the state Next resumes it from, and how the
+/// store found it.
+struct Shell {
+    shell: Bytes,
+    state: Bytes,
+    label: Status,
+    age: u64,
+}
+
+/// Whether a kept PPR page's shell goes out from the store and a worker resumes the rest
+/// (`resumed`): the document of an App Router page the build prerendered as a shell
+/// (`Site::resumable`), asked for with a GET, on forkrail's own server (`NextShape::Handlers`),
+/// the only one that turns the router's resume (`next::RESUME_HEADER`) into Next's. Next's own
+/// standalone server (any version `verified.json` doesn't list) would take that POST for a
+/// request of its own and answer it whole or refuse it, so its PPR pages are Next's to send.
+fn sends_shell(shape: NextShape, site: &Site, lookup: &Lookup, method: &Method) -> bool {
+    shape == NextShape::Handlers && lookup.app && lookup.part == Part::Html && *method == Method::GET && !lookup.status_page() && site.resumable(&lookup.page)
+}
+
+/// A partly prerendered page the store holds (PPR): its shell goes out at once, and a worker
+/// renders the rest from the shell's postponed state, appended to the same answer as it comes.
+/// Vercel's proxy does the same (Next's "Implementing PPR in an adapter"): the shell is the
+/// cache's, the rest is a resume of the function's (`next-resume`: a POST of the page whose body
+/// is the state), which answers only what comes after the shell. The worker is asked with the
+/// router's own header (`next::RESUME_HEADER`, naming the build's preview id; no visitor's
+/// request carries it), as plain text, which the router compresses with the shell on the way
+/// out. The page is the cache's as any page is (`x-vercel-cache`, `age`, the browser's
+/// `Cache-Control`), with no ETag: what follows the shell is made for each visitor. Should the
+/// worker fail, the shell ends the answer (the fallbacks of what was still to come stay) and
+/// its line says how.
+#[allow(clippy::too_many_arguments)]
+fn resumed(
+    proxy: &Arc<Proxy>,
+    cache: &ResponseCache,
+    pool: &Arc<Pool>,
+    site: &Site,
+    lookup: &Lookup,
+    entry: &Entry,
+    kept: Shell,
+    own: Vec<(String, String)>,
+    head: &UpstreamHead,
+    effects: &mut Effects,
+    log: &mut AccessLog,
+) -> Option<Response<ResponseBody>> {
+    let proof = HeaderValue::from_str(&site.config.preview_id).ok()?;
+    let mut status = entry.status;
+    let mut headers = answer_headers(&entry.headers, lookup, site.config.deployment_id.as_deref(), own);
+    headers.remove(ETAG);
+    let route = route_of(effects);
+    route.apply(&mut status, &mut headers);
+    cache::client_headers(&mut headers, cache.defaults);
+    cache::mark(&mut headers, kept.label, kept.age);
+
+    let resume = resume_head(head, kept.state.len(), proof);
+    // The visitor's line is the resume's, written once the rest is out: the shell's bytes, then
+    // the worker's.
+    let mut log = std::mem::replace(log, AccessLog::spent());
+    log.cache = Some(kept.label.as_str());
+    log.bytes_out = kept.shell.len() as u64;
+    if log.app_logs.is_none() {
+        pool.logs().begin(&log.request_id);
+        log.app_logs = Some(pool.logs().clone());
+    }
+    let fill = Fill { label: kept.label, cacheable: false, keep: None, route: Box::default(), raw: true, next: true, file: false, edge: false };
+    let effects = Effects { cache: Some(fill), next: effects.next.clone(), max_duration: effects.max_duration, ..Effects::default() };
+    let (tx, rx) = oneshot::channel();
+    let body = UpstreamBody::Buffered { bytes: kept.state, _room: None };
+    tokio::spawn(exchange(resume, body, pool.clone(), Version::HTTP_11, proxy.clone(), log, effects, tx));
+    let mut response = Response::new(Resumed { shell: Some(kept.shell), rest: Rest::Waiting(rx) }.boxed());
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    Some(response)
+}
+
+/// The resume of the visitor's request for a page: the request as it goes to a worker (its URL
+/// and headers, the visitor's cookies among them), as a POST of the shell's state (`len` bytes)
+/// with the router's proof, asking for the page's rest as it is, not compressed, and whole.
+fn resume_head(head: &UpstreamHead, len: usize, proof: HeaderValue) -> UpstreamHead {
+    let mut resume = head.clone();
+    resume.method = Method::POST;
+    for name in [hyper::header::TRANSFER_ENCODING, IF_NONE_MATCH, IF_MODIFIED_SINCE, RANGE] {
+        resume.headers.remove(name);
+    }
+    resume.headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    resume.headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+    resume.headers.insert(HeaderName::from_static(forkrail_common::next::RESUME_HEADER), proof);
+    resume
+}
+
+/// A partly prerendered page's answer (`resumed`): its shell, then the worker's part as it comes.
+struct Resumed {
+    shell: Option<Bytes>,
+    rest: Rest,
+}
+
+enum Rest {
+    /// The worker hasn't answered yet.
+    Waiting(oneshot::Receiver<Response<ResponseBody>>),
+    /// Its answer's body, appended.
+    Appending(ResponseBody),
+    /// An answer that isn't the rest of the page (a failure, or one compressed): read to its end,
+    /// for its line, and left out.
+    Dropping(ResponseBody),
+    Done,
+}
+
+impl Body for Resumed {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        if let Some(shell) = this.shell.take() {
+            return Poll::Ready(Some(Ok(Frame::data(shell))));
+        }
+        loop {
+            match &mut this.rest {
+                Rest::Waiting(rx) => {
+                    let Ok(response) = ready!(Pin::new(rx).poll(cx)) else {
+                        this.rest = Rest::Done;
+                        return Poll::Ready(None);
+                    };
+                    let (parts, body) = response.into_parts();
+                    let plain = parts.headers.get(CONTENT_ENCODING).is_none_or(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"));
+                    this.rest = if parts.status.is_success() && plain {
+                        Rest::Appending(body)
+                    } else {
+                        tracing::warn!(status = parts.status.as_u16(), "a partly prerendered page's resume failed; its shell went out alone");
+                        Rest::Dropping(body)
+                    };
+                }
+                Rest::Appending(body) => match ready!(Pin::new(body).poll_frame(cx)) {
+                    Some(Ok(frame)) => {
+                        // Trailers aren't the page's.
+                        if let Ok(data) = frame.into_data() {
+                            return Poll::Ready(Some(Ok(Frame::data(data))));
+                        }
+                    }
+                    Some(Err(e)) => {
+                        this.rest = Rest::Done;
+                        return Poll::Ready(Some(Err(e)));
+                    }
+                    None => {
+                        this.rest = Rest::Done;
+                        return Poll::Ready(None);
+                    }
+                },
+                Rest::Dropping(body) => match ready!(Pin::new(body).poll_frame(cx)) {
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => {
+                        this.rest = Rest::Done;
+                        return Poll::Ready(None);
+                    }
+                },
+                Rest::Done => return Poll::Ready(None),
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.shell.is_none() && matches!(self.rest, Rest::Done)
+    }
+}
+
+/// A path of a Pages Router route with `fallback: true` that the store has no page for: the
+/// route's fallback shell from the store, as Vercel serves it (a file of the build, `public,
+/// max-age=0, must-revalidate`, `PRERENDER`), not kept for the path. The shell's client asks for
+/// the page's data, which Next makes and keeps with the page. A bot (Next's `isBot`) and a page
+/// the store holds in any state are Next's.
+async fn fallback_shell(
+    cache: &Arc<ResponseCache>,
+    site: &Arc<Site>,
+    lookup: &Lookup,
+    own: Vec<(String, String)>,
+    head: &UpstreamHead,
+    effects: &mut Effects,
+    log: &mut AccessLog,
+) -> Option<Response<ResponseBody>> {
+    let shell = site.fallback_shell(lookup)?;
+    let agent = head.headers.get(hyper::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    if forkrail_common::next::next_bot(agent) {
+        return None;
+    }
+    let deployment = log.deployment.clone()?;
+    if entry_for(cache, &deployment, lookup).await.is_some() {
+        return None;
+    }
+    let (_, entry, _) = entry_for(cache, &deployment, &shell).await?;
+    if !entry.headers.contains_key(wire::MARK_HEADER) {
+        return None;
+    }
+    let (meta, at) = wire::Meta::of(&entry.body)?;
+    if meta.kind != shell.kind {
+        return None;
+    }
+    let range = meta.part(&shell.part.name(), at)?;
+    let mut headers = answer_headers(&entry.headers, &shell, site.config.deployment_id.as_deref(), own);
+    headers.insert(hyper::header::CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
+    let body = entry.body.slice(range);
+    let route = route_of(effects);
+    let method = head.method.clone();
+    let response = respond(cache, StatusCode::OK, headers, body.clone(), 0, Status::Prerender, &method, None, &route);
+    log.function = None;
+    log.cache = Some(Status::Prerender.as_str());
+    log.bytes_out = if method == Method::HEAD { 0 } else { body.len() as u64 };
     Some(log_now(log, response, "cache"))
 }
 
@@ -494,6 +765,127 @@ mod tests {
         }
     }
 
+    /// Only forkrail's own server takes the router's resume: on Next's own standalone server a
+    /// kept PPR page is Next's to send whole, as is anything but a GET of a shell's document.
+    #[test]
+    fn only_our_server_resumes_a_shell_from_the_store() {
+        use forkrail_common::next::{NextConfig, Prerender, Route, RouteKind};
+        let route = |path: &str, page: &str, regex: Option<&str>| Route { path: path.into(), page: page.into(), kind: RouteKind::AppPage, regex: regex.map(Into::into), max_duration_s: None };
+        let shell = |path: &str| Prerender { path: path.into(), route: "/blog/[slug]".into(), revalidate: None, expire: None, allow_query: None, shell: true };
+        let site = Site::compile(NextConfig {
+            format: forkrail_common::next::FORMAT,
+            version: "16.5.3".into(),
+            build_id: "b1".into(),
+            deployment_id: None,
+            preview_id: "0123456789abcdef0123456789abcdef".into(),
+            base_path: String::new(),
+            trailing_slash: false,
+            i18n: false,
+            cache_components: true,
+            middleware: None,
+            routes: vec![route("/blog/[slug]", "/blog/[slug]/page", Some("^/blog/([^/]+?)(?:/)?$"))],
+            prerenders: vec![shell("/blog/a"), shell("/blog/[slug]")],
+            before: vec![],
+            after: vec![],
+            headers: vec![],
+            next_url_rsc: false,
+            images: true,
+            fallback: vec![],
+            asset_prefix: String::new(),
+            server_files: vec![],
+            not_found: None,
+            known: vec![],
+            known_dynamic: vec![],
+            strip_slash: vec![],
+            fallback_shells: vec![],
+            html_limited_bots: None,
+        })
+        .unwrap();
+        let page = lookup(Part::Html, true);
+        assert!(sends_shell(NextShape::Handlers, &site, &page, &Method::GET));
+        assert!(!sends_shell(NextShape::Server, &site, &page, &Method::GET), "Next's own server doesn't know the router's resume");
+        assert!(!sends_shell(NextShape::Handlers, &site, &page, &Method::HEAD));
+        assert!(!sends_shell(NextShape::Handlers, &site, &lookup(Part::Rsc, true), &Method::GET));
+        let other = Lookup { page: "/blog/b".into(), ..lookup(Part::Html, true) };
+        assert!(!sends_shell(NextShape::Handlers, &site, &other, &Method::GET), "a path the build didn't prerender");
+    }
+
+    /// A resume is the visitor's request for the page, as a POST of the shell's state with the
+    /// router's proof, asking for the rest plain and whole.
+    #[test]
+    fn a_resume_is_the_visitors_request_with_the_shells_state() {
+        let mut headers = HeaderMap::new();
+        for (k, v) in [("cookie", "who=alice"), ("accept-encoding", "br, gzip"), ("if-none-match", "W/\"a\""), ("range", "bytes=0-9"), ("x-forkrail-request-id", "r1")] {
+            headers.insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+        let head = UpstreamHead { host: "shop.example".into(), method: Method::GET, uri: "/products/a?x=1".parse().unwrap(), headers, payload: 7 };
+        let resume = resume_head(&head, 1234, HeaderValue::from_static("0123456789abcdef"));
+        assert_eq!((resume.method, resume.uri.to_string(), resume.host.as_str(), resume.payload), (Method::POST, "/products/a?x=1".to_owned(), "shop.example", 7));
+        let h = &resume.headers;
+        assert_eq!((h["cookie"].to_str().unwrap(), h["x-forkrail-request-id"].to_str().unwrap()), ("who=alice", "r1"));
+        assert_eq!((h["accept-encoding"].to_str().unwrap(), h["content-length"].to_str().unwrap()), ("identity", "1234"));
+        assert_eq!(h[forkrail_common::next::RESUME_HEADER], "0123456789abcdef");
+        assert!(!h.contains_key("if-none-match") && !h.contains_key("range"));
+    }
+
+    /// A worker's body, its frames as they come.
+    struct Frames(std::collections::VecDeque<Frame<Bytes>>);
+
+    impl Body for Frames {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            Poll::Ready(self.get_mut().0.pop_front().map(Ok))
+        }
+    }
+
+    fn worker_answer(status: StatusCode, encoding: Option<&'static str>, frames: Vec<Frame<Bytes>>) -> Response<ResponseBody> {
+        let mut response = Response::new(Frames(frames.into()).boxed());
+        *response.status_mut() = status;
+        if let Some(encoding) = encoding {
+            response.headers_mut().insert(CONTENT_ENCODING, HeaderValue::from_static(encoding));
+        }
+        response
+    }
+
+    async fn read(answer: Resumed) -> Vec<Bytes> {
+        let mut body = answer.boxed();
+        let mut parts = Vec::new();
+        while let Some(frame) = body.frame().await {
+            parts.push(frame.unwrap().into_data().unwrap());
+        }
+        parts
+    }
+
+    /// The shell goes out before the worker answers; its part follows, as it comes, without its
+    /// trailers. A failed resume, or one not plain, leaves the shell alone (its body read out).
+    #[tokio::test]
+    async fn a_resumed_page_is_its_shell_then_the_workers_part() {
+        let shell = Bytes::from_static(b"<html><body><div id=\"s\">shell</div>");
+        let (tx, rx) = oneshot::channel();
+        let mut body = Resumed { shell: Some(shell.clone()), rest: Rest::Waiting(rx) }.boxed();
+        assert_eq!(body.frame().await.unwrap().unwrap().into_data().unwrap(), shell, "out before the worker answers");
+        let mut trailers = HeaderMap::new();
+        trailers.insert(HeaderName::from_static("x-t"), HeaderValue::from_static("1"));
+        let frames = vec![Frame::data(Bytes::from_static(b"<div>a</div>")), Frame::trailers(trailers), Frame::data(Bytes::from_static(b"</body></html>"))];
+        tx.send(worker_answer(StatusCode::OK, None, frames)).unwrap();
+        let mut rest = Vec::new();
+        while let Some(frame) = body.frame().await {
+            rest.push(frame.unwrap().into_data().expect("no trailers"));
+        }
+        assert_eq!(rest, [Bytes::from_static(b"<div>a</div>"), Bytes::from_static(b"</body></html>")]);
+
+        for (status, encoding) in [(StatusCode::INTERNAL_SERVER_ERROR, None), (StatusCode::OK, Some("gzip"))] {
+            let (tx, rx) = oneshot::channel();
+            tx.send(worker_answer(status, encoding, vec![Frame::data(Bytes::from_static(b"oops"))])).unwrap();
+            assert_eq!(read(Resumed { shell: Some(shell.clone()), rest: Rest::Waiting(rx) }).await, vec![shell.clone()], "{status} {encoding:?}");
+        }
+        let (tx, rx) = oneshot::channel::<Response<ResponseBody>>();
+        drop(tx);
+        assert_eq!(read(Resumed { shell: Some(shell.clone()), rest: Rest::Waiting(rx) }).await, [shell], "no answer at all");
+    }
+
     /// What N3 adds to a request, on this machine:
     /// `cargo test --release -p forkrail-router next_cost_per_request -- --ignored --nocapture`.
     #[test]
@@ -547,6 +939,9 @@ mod tests {
                 not_found: None,
                 known: vec![],
                 known_dynamic: vec![],
+                strip_slash: vec![],
+                fallback_shells: vec![],
+                html_limited_bots: None,
             };
             let site = Site::compile(config).unwrap();
             let view = |path: &'static str| forkrail_common::rules::Request { method: "GET", path, query: None, host: "next.test", headers: &visitor };

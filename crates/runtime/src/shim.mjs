@@ -31,6 +31,9 @@
 //   `invalidateByTag`, `dangerouslyDeleteByTag`, by source image, and `addCacheTag`): purges go to
 //   the runtime (`purge.rs`), tags onto the answer's `Vercel-Cache-Tag` as its head goes out.
 // - Lets a server prime itself before the runtime is told it's ready (`forkrail.prime`, below).
+// - Compiles CommonJS modules with the code cache the deployment was shipped with, and makes the
+//   next one when the runtime asks, from what the app has compiled by then (`compileCommonJs`,
+//   below; crates/runtime/src/codecache.rs).
 // - Gives Next.js its platform's `waitUntil` (`@next/request-context`), tracked like Vercel's.
 // - Serves an app its entry exports, for a framework preset's launcher (crates/cli/src/nodeapp.rs),
 //   when the entry didn't listen itself: Vercel takes an Express (or Hono, Fastify, Koa, Elysia,
@@ -41,7 +44,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import diagnostics from 'node:diagnostics_channel';
-import { readFileSync, statSync, writeSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, writeSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import querystring from 'node:querystring';
@@ -169,8 +172,15 @@ const { emit } = http.Server.prototype;
 http.Server.prototype.emit = function (event, ...args) {
   if (event === 'request') {
     const [req, res] = args;
+    if (CODE_CACHE_SECRET && req.headers[CODE_CACHE_HEADER] !== undefined && sameSecret(req.headers[CODE_CACHE_HEADER])) {
+      serveCodeCache(res);
+      return true;
+    }
     const id = req.headers['x-forkrail-request-id'];
-    if (typeof id === 'string' && !res.headersSent) res.setHeader(REPLY_HEADER, id);
+    if (typeof id === 'string') {
+      requestsServed += 1;
+      if (!res.headersSent) res.setHeader(REPLY_HEADER, id);
+    }
     const proto = req.headers['x-forwarded-proto'] === 'http' ? 'http' : 'https';
     const addCacheTag = args[1] instanceof http.ServerResponse ? cacheTagging(args[1]) : () => Promise.resolve();
     const context = { waitUntil, purge, addCacheTag, headers: req.headers, url: `${proto}://${req.headers.host ?? 'localhost'}${req.url ?? '/'}` };
@@ -185,7 +195,10 @@ http.Server.prototype.emit = function (event, ...args) {
     const listening = typeof address === 'string'
       ? { type: 'listening', path: address, replies: true }
       : { type: 'listening', host: address.address, port: address.port, replies: true };
-    primed(address).then((prime) => send(prime ? { ...listening, prime } : listening));
+    primed(address).then((prime) => {
+      const cache = codeCacheOutcome();
+      send({ ...listening, ...(prime && { prime }), ...(cache && { code_cache: cache }) });
+    });
   }
   return emit.call(this, event, ...args);
 };
@@ -230,6 +243,242 @@ async function primed(address) {
   }
   clearTimeout(timer);
   return { ms: Math.round(performance.now() - began), outcome };
+}
+
+// The code cache (crates/runtime/src/codecache.rs): V8's compiled code of the app's modules, so
+// that a cold start reads compiled code instead of compiling every module again. It's made after
+// the app has run, as Vercel makes theirs: what V8 compiled to start the app and to answer the
+// requests since, the functions it compiled only when a request first called them included.
+// FORKRAIL_CODE_CACHE_SECRET turns it on; the runtime asks for the cache with it, on a request of
+// its own (CODE_CACHE_HEADER), which the app never sees, and the deploy ships it with the
+// project's next deployment, at FORKRAIL_CJS_CACHE. Never fails the app.
+//
+// A production deployment has one of its own too, which grows as its requests reach more of its
+// code. The runtime downloads it while Node starts (livecache.rs) and puts it, whole, at
+// FORKRAIL_CJS_LIVE, an empty file when there's none: modules are read from it as soon as it's
+// there, and from the shipped one until then. Nothing waits for it.
+//
+// It's one file (`cjsPack`), read whole at the first module: a new Lambda environment reads each
+// file of its own from storage as it's first opened, slowly enough that hundreds of small files
+// cost more than the compiling they save.
+//
+// CommonJS modules (Next.js's server and its pages, most packages) are compiled here as Node
+// compiles them (its wrapper, the module's own line and column numbers, the same `require`), each
+// with its cache when the shipped one has its source: a module's cache is named by a hash of its
+// source, so one the deployment changed is compiled as before. What Node wouldn't compile as plain
+// CommonJS is left to Node: a file it finds is an ES module by its syntax, TypeScript, any module
+// while source maps are on or after something replaced Node's wrapper. ES modules have none: Node
+// compiles them itself, and its own compile cache, a file per module, made cold starts on Lambda
+// slower, not faster.
+const CODE_CACHE_HEADER = 'x-forkrail-code-cache';
+const CODE_CACHE_SECRET = process.env.FORKRAIL_CODE_CACHE_SECRET ?? '';
+const CJS_SHIPPED = process.env.FORKRAIL_CJS_CACHE ?? '';
+const CJS_LIVE = process.env.FORKRAIL_CJS_LIVE ?? '';
+delete process.env.FORKRAIL_CODE_CACHE_SECRET;
+delete process.env.FORKRAIL_CJS_CACHE;
+delete process.env.FORKRAIL_CJS_LIVE;
+// The most of a cache one answer holds, zipped: the runtime's answer carries it in base64, under
+// Lambda's 6 MB.
+const CODE_CACHE_MAX_BYTES = Number(process.env.FORKRAIL_CODE_CACHE_MAX_BYTES) || 4 << 20;
+// The modules compiled here, by the name of their cache; and how many took one, `live` of them the
+// deployment's own.
+const cjsScripts = new Map();
+const cjsCounts = { read: 0, live: 0, compiled: 0, rejected: 0 };
+// The router's requests the app was given.
+let requestsServed = 0;
+// What the module pack's reader (module-pack.cjs), loaded before this, says of itself: how many
+// modules it read, and the last one's text with the name its code cache goes by.
+const modulePack = globalThis[Symbol.for('forkrail.modulePack')];
+delete globalThis[Symbol.for('forkrail.modulePack')];
+if (CODE_CACHE_SECRET) compileCommonJs();
+
+// The pack: `FRCC1\n`, the index's length (u32, little-endian), the index (JSON, each module's
+// cache by name: `[offset, length]` from the end of the index), then the caches.
+const PACK_MAGIC = 'FRCC1\n';
+
+// A pack's caches by name, each a view of the one buffer.
+function readPack(file) {
+  const caches = new Map();
+  if (!file) return caches;
+  try {
+    const pack = readFileSync(file);
+    if (pack.toString('latin1', 0, PACK_MAGIC.length) !== PACK_MAGIC) return caches;
+    const indexLength = pack.readUInt32LE(PACK_MAGIC.length);
+    const start = PACK_MAGIC.length + 4 + indexLength;
+    const index = JSON.parse(pack.toString('utf8', PACK_MAGIC.length + 4, start));
+    for (const [name, [offset, length]] of Object.entries(index)) {
+      if (Number.isSafeInteger(offset) && Number.isSafeInteger(length) && offset >= 0 && length > 0 && start + offset + length <= pack.length) {
+        caches.set(name, pack.subarray(start + offset, start + offset + length));
+      }
+    }
+  } catch {
+    // None, or not one: every module is compiled.
+  }
+  return caches;
+}
+
+// `caches` ([name, data]) as a pack. Each cache starts on 8 bytes, as does the first (the index
+// padded with spaces): V8 copies a cache that doesn't before it reads it.
+function cjsPack(caches) {
+  const index = {};
+  const parts = [];
+  let offset = 0;
+  for (const [name, data] of caches) {
+    index[name] = [offset, data.length];
+    parts.push(data);
+    const pad = -data.length & 7;
+    if (pad) parts.push(Buffer.alloc(pad));
+    offset += data.length + pad;
+  }
+  const json = JSON.stringify(index);
+  const head = PACK_MAGIC.length + 4;
+  const padded = Buffer.from(json.padEnd(json.length + (-(head + json.length) & 7)));
+  const start = Buffer.alloc(head);
+  start.write(PACK_MAGIC, 0, 'latin1');
+  start.writeUInt32LE(padded.length, PACK_MAGIC.length);
+  return Buffer.concat([start, padded, ...parts]);
+}
+
+function compileCommonJs() {
+  const Module = process.getBuiltinModule('node:module');
+  const vm = process.getBuiltinModule('node:vm');
+  const { dirname } = process.getBuiltinModule('node:path');
+  const { hash } = process.getBuiltinModule('node:crypto');
+  const compile = Module.prototype._compile;
+  const { wrap } = Module;
+  // `import()` in a module resolves from its file, through Node's own loader.
+  const dynamicImport = vm.constants?.USE_MAIN_CONTEXT_DEFAULT_LOADER;
+  if (typeof compile !== 'function' || typeof hash !== 'function' || dynamicImport === undefined) return;
+  quietLoaderWarning();
+  let shipped = null;
+  let live = null;
+  let looked = 0;
+  // The deployment's own caches once they're there, looked for once a millisecond at most.
+  const liveCache = (name) => {
+    if (live === null) {
+      const now = performance.now();
+      if (!CJS_LIVE || now - looked < 1) return undefined;
+      looked = now;
+      if (!existsSync(CJS_LIVE)) return undefined;
+      live = readPack(CJS_LIVE);
+    }
+    return live.get(name);
+  };
+  Module.prototype._compile = function (content, filename, format) {
+    if ((format !== undefined && format !== 'commonjs') || typeof content !== 'string' || typeof filename !== 'string' || process.sourceMapsEnabled || Module.wrap !== wrap) {
+      return Reflect.apply(compile, this, arguments);
+    }
+    const name = content === modulePack?.text ? modulePack.name : hash('sha256', content).slice(0, 40);
+    const own = liveCache(name);
+    const cachedData = own ?? (shipped ??= readPack(CJS_SHIPPED)).get(name);
+    let script;
+    try {
+      // Node's wrapper on a line of its own, so the module's lines and columns stay its own.
+      const source = content.startsWith('#!') ? `//${content.slice(2)}` : content;
+      script = new vm.Script(`(function (exports, require, module, __filename, __dirname) {\n${source}\n})`, { filename, lineOffset: -1, cachedData, importModuleDynamically: dynamicImport });
+    } catch {
+      // Not CommonJS (an ES module Node tells by its syntax), or no JavaScript at all: Node's.
+      return Reflect.apply(compile, this, arguments);
+    }
+    if (cachedData === undefined) cjsCounts.compiled++;
+    else if (script.cachedDataRejected) cjsCounts.rejected++;
+    else {
+      cjsCounts.read++;
+      if (own !== undefined) cjsCounts.live++;
+    }
+    if (!cjsScripts.has(name)) cjsScripts.set(name, script);
+    const wrapper = script.runInThisContext({ displayErrors: true });
+    return Reflect.apply(wrapper, this.exports, [this.exports, makeRequire(this), this, filename, dirname(filename)]);
+  };
+}
+
+// The `require` Node gives a module (its makeRequireFunction).
+function makeRequire(module) {
+  const Module = module.constructor;
+  const checked = (request) => {
+    if (typeof request === 'string') return request;
+    const error = new TypeError(`The "request" argument must be of type string. Received ${request === null ? 'null' : typeof request}`);
+    error.code = 'ERR_INVALID_ARG_TYPE';
+    throw error;
+  };
+  const require = function require(id) {
+    return module.require(id);
+  };
+  const resolve = function resolve(request, options) {
+    return Module._resolveFilename(checked(request), module, false, options);
+  };
+  resolve.paths = function paths(request) {
+    return Module._resolveLookupPaths(checked(request), module);
+  };
+  require.resolve = resolve;
+  require.main = process.mainModule;
+  require.extensions = Module._extensions;
+  require.cache = Module._cache;
+  return require;
+}
+
+// Node warns, once, that `import()` through its loader from a module compiled here is
+// experimental: true of how it's reached, not of what the app does, so not the app's to read.
+function quietLoaderWarning() {
+  const emitWarning = process.emitWarning;
+  process.emitWarning = function (warning, ...rest) {
+    if (String(warning?.message ?? warning).includes('USE_MAIN_CONTEXT_DEFAULT_LOADER')) return;
+    return Reflect.apply(emitWarning, this, [warning, ...rest]);
+  };
+}
+
+// What the app's start says of the cache, for the runtime's log: how many CommonJS modules were
+// read compiled, and how many of those from the deployment's own cache, when it has one.
+function codeCacheOutcome() {
+  const packed = modulePack?.read ? `${modulePack.read} modules read from the module pack` : null;
+  if (!CODE_CACHE_SECRET) return packed;
+  const total = cjsCounts.read + cjsCounts.compiled + cjsCounts.rejected;
+  const own = cjsCounts.live > 0 ? ` (${cjsCounts.live} from the deployment's own cache)` : '';
+  const said = `${cjsCounts.read} of ${total} modules read compiled${own}`;
+  return [said, cjsCounts.rejected ? `${cjsCounts.rejected} turned down by V8` : null, packed].filter(Boolean).join(', ');
+}
+
+// The runtime's request for the cache: the pack of what V8 has compiled by now. The app goes on
+// serving while it's zipped.
+async function serveCodeCache(res) {
+  try {
+    // The biggest first, should they not all fit: what saves the most compiling.
+    const caches = [...cjsScripts].map(([name, script]) => [name, script.createCachedData()]).sort((a, b) => b[1].length - a[1].length);
+    let kept = caches;
+    let zipped = await zippedPack(kept);
+    while (zipped.length > CODE_CACHE_MAX_BYTES) {
+      // As much of it as should fit, zipping as well as all of it did.
+      let room = kept.reduce((bytes, [, data]) => bytes + data.length, 0) * (CODE_CACHE_MAX_BYTES / zipped.length) * 0.9;
+      kept = kept.filter(([, data]) => data.length <= room && ((room -= data.length), true));
+      zipped = await zippedPack(kept);
+    }
+    res.writeHead(200, {
+      'content-type': 'application/zstd',
+      'x-forkrail-code-cache-files': String(kept.length),
+      'x-forkrail-code-cache-left': String(caches.length - kept.length),
+      'x-forkrail-code-cache-node': process.version,
+      'x-forkrail-code-cache-requests': String(requestsServed),
+    });
+    res.end(zipped);
+  } catch (error) {
+    if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain' });
+    res.end(String(error?.message ?? error).slice(0, 300));
+  }
+}
+
+function sameSecret(given) {
+  if (typeof given !== 'string' || given.length !== CODE_CACHE_SECRET.length) return false;
+  return process.getBuiltinModule('node:crypto').timingSafeEqual(Buffer.from(given), Buffer.from(CODE_CACHE_SECRET));
+}
+
+// `caches` ([name, data]) as one pack, zipped (forkrail_common's codecache.rs reads it).
+function zippedPack(caches) {
+  const { constants, zstdCompress } = process.getBuiltinModule('node:zlib');
+  // A quarter smaller than gzip makes it, in less time; higher levels take many times as long.
+  const params = { [constants.ZSTD_c_compressionLevel]: 9 };
+  return new Promise((resolve, reject) => {
+    zstdCompress(cjsPack(caches), { params }, (error, zipped) => (error ? reject(error) : resolve(zipped)));
+  });
 }
 
 // Whether anything asked to listen yet: the entry did itself, or the launcher shouldn't serve it.

@@ -209,9 +209,20 @@ deploy/release/publish.sh DIR --dry-run         # the CLIs and the release file,
 deploy/release/publish.sh DIR                   # the same, published as v<version>
 ```
 
+Without `BUILDER_IMAGE`, `bundle.sh` builds the builder's image from the same checkout
+(`deploy/aws/builder.sh image`, pushed to the `forkrail-builder` repository of the AWS account
+`AWS_PROFILE` reaches) and copies it into the release. Whatever image it takes, it stops if the
+builder and runtime in it aren't the ones it compiled.
+
 Publishing on a Mac signs and notarizes the macOS CLIs (`deploy/release/sign-macos.sh`): set
 `FORKRAIL_SIGN_IDENTITY` to the Developer ID Application identity and `FORKRAIL_NOTARY_PROFILE` to
 a notarytool keychain profile.
+
+Publishing signs the release's `.sha256` with the release key, so installs can upgrade to it from
+the dashboard: set `FORKRAIL_RELEASE_SIGNING_KEY` to the private half's file (made once with
+`forkrail release-key new DIR`, its public half committed as `deploy/release/release-key.pub`).
+`deploy/release/release.json` says what installs show about the release: its notes, about what it
+costs a month, and the oldest CLI that may change an install running it.
 
 The CLI downloads the release of its own version, so raise `version` in `crates/cli/Cargo.toml`
 for each new one. The dashboard is in a release already built and without its source, and
@@ -223,6 +234,45 @@ from Vercel's routing-utils, path-to-regexp and JA4). `forkrail install --releas
 published one. The Mac app passes
 its environment on to the installer, so `open --env FORKRAIL_RELEASE=DIR --env AWS_PROFILE=NAME
 Forkrail.app` tries an unpublished release with a chosen AWS profile.
+
+## Upgrading
+
+An install upgrades to a newer forkrail in about 20 minutes, while its apps keep serving. From the
+dashboard: **Settings > Updates** shows the release it runs and the newest one out (it looks once a
+day and emails the install's alert address when there's a new one), and an owner presses **Upgrade**. From a terminal,
+with the newest CLI:
+
+```bash
+curl -fsSL https://forkrail.com/install | sh   # the newest CLI
+forkrail upgrade --check                       # what would change, and what it costs a month
+forkrail upgrade                               # upgrade to this CLI's release
+forkrail upgrade --back                        # go back to the release it ran before
+```
+
+An install from 0.1.6 or before upgrades from a terminal the first time; that upgrade adds the
+upgrader the dashboard's button uses. Steps go in this order: the new release is copied into the
+account; access rules, keys and tables; the log server (its run-once migrations, and a restart only
+when its settings changed); the router (the new one starts beside the old one, which keeps serving
+until the new one answers its health check, and comes back if it doesn't); builds, deploys and
+alerts (control checked after its update, and put back if it doesn't answer); the dashboard last
+(the deployment before it comes back if the new one doesn't answer). An upgrade that stops says why
+and keeps what ran before serving; running it again (or **Try again**) carries on from the step that
+stopped. Only one upgrade runs at a time.
+
+Going back runs the release before again: its router, control, builds and dashboard. The settings,
+tables and access rules the newer release added stay, so nothing it wrote is lost, and upgrading
+again picks them up. Settings a newer release added are kept by every CLI from 0.2.0 on, even one
+that doesn't know them; a CLI older than the install's oldest allowed (`min_cli`) refuses to change
+it and says to update. A CLI from before 0.2.0 can't be stopped, so update the CLI on every computer
+that deploys to an install once it's upgraded.
+
+The dashboard's button upgrades only to a release published on GitHub whose `.sha256` is signed
+with forkrail's release key (`deploy/release/release-key.pub`, built into every CLI and the
+upgrader), and only to a newer one: someone who could change a release's files on GitHub still
+couldn't get an install to run them. The upgrader is its own Lambda function (`forkrail-upgrade`,
+`deploy/install/upgrade.yaml`) that only the control function, at an owner's asking, and the daily
+check may start; it has the access an install needs, as the installer does, and every run shows in
+**Settings > Updates** with who asked for it.
 
 ## Changing your answers
 

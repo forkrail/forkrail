@@ -21,6 +21,7 @@
 // Static files are the router's on forkrail; this server answers them only when it has the file
 // (a local run, or a rewrite that ends on one).
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -37,6 +38,7 @@ import {
   isDataPath,
   isHopByHop,
   isMiddlewareProtocol,
+  withRequestQuery,
   location,
   paramsFromPath,
   publicOrigin,
@@ -51,6 +53,7 @@ import {
   toNodeHeaders,
   toWebHeaders,
   untrusted,
+  prerenderSpelling,
   urlSpelling,
 } from './routing.mjs';
 import { compress } from './compress.mjs';
@@ -89,6 +92,11 @@ const NON_HTML_DESTS = new Set([
   'xslt',
 ]);
 
+/// The router's resume of a partly prerendered page (`fromRouter`), naming the build's preview id.
+export const RESUME_HEADER = 'x-forkrail-resume';
+/// Next's mark between a partly prerendered page's shell and its resumed part, in test builds.
+const PPR_SENTINEL = '<!-- PPR_BOUNDARY_SENTINEL -->';
+
 /// `routing` is the app's own `@next/routing` (the same version as its Next); left out, it is
 /// the one packaged beside this file.
 export function createNextServer({ root, manifest, routing = createRequire(import.meta.url)('@next/routing'), log = console }) {
@@ -105,6 +113,14 @@ export function createNextServer({ root, manifest, routing = createRequire(impor
   for (const name of Object.keys(manifest.statics)) {
     const spelledAs = urlSpelling(name);
     if (spelledAs !== name) urlSpellings.set(spelledAs, name);
+  }
+  // A prerendered path the same way (`/closed/hello world` as `/closed/hello%20world`): a config
+  // rewrite's target is written as a URL (`destination: '/closed/hello%20world'`), and a route
+  // whose params are closed (`dynamicParams = false`, `unstable_paramMatching`) has no pattern
+  // to catch it otherwise.
+  for (const name of Object.keys(manifest.prerenders ?? {})) {
+    const spelledAs = prerenderSpelling(name);
+    if (spelledAs !== name && !urlSpellings.has(spelledAs)) urlSpellings.set(spelledAs, name);
   }
   const pathnames = [...routablePathnames(manifest), ...urlSpellings.keys(), imagePath, `${imagePath}/`];
   // Under locales a config rewrite keeps the locale in its target (`/files/:path*` to `/:path*`
@@ -135,6 +151,9 @@ export function createNextServer({ root, manifest, routing = createRequire(impor
   const priorityRedirects = manifest.routing.beforeMiddleware
     .filter((rule) => rule.priority && REDIRECTS.has(rule.status) && rule.headers?.Location)
     .map((rule) => ({ regex: new RegExp(rule.sourceRegex), to: rule.headers.Location, status: rule.status }));
+  // The rules before the middleware and nothing after them: what a middleware's own answer is
+  // sent with (`headersBeforeMiddleware`).
+  const beforeMiddlewareRoutes = { ...manifest.routing, middlewareMatchers: [], beforeFiles: [], afterFiles: [], dynamicRoutes: [], onMatch: [], fallback: [] };
   // Paths an intercepting route can answer (`app/@modal/(.)photo/[id]`): their answer depends on
   // where the visitor is navigating from (`next-url`).
   const interceptable = manifest.routing.beforeFiles.filter((rule) => rule.has?.[0]?.key === 'next-url').map((rule) => new RegExp(rule.sourceRegex));
@@ -263,7 +282,15 @@ export function createNextServer({ root, manifest, routing = createRequire(impor
       return plain(res, 400, 'Bad Request');
     }
     const isData = isDataPath(url.pathname, basePath, buildId);
+    const resume = req.headers[RESUME_HEADER];
+    delete req.headers[RESUME_HEADER];
     untrusted(req.headers, false);
+    // The router's resume of a partly prerendered page whose shell it has sent (its `resumed`):
+    // Next's own resume request from here on.
+    if (req.method === 'POST' && typeof resume === 'string' && fromRouter(resume)) {
+      req.headers['next-resume'] = '1';
+      state.routerResume = true;
+    }
     // `x-nextjs-data` says "this is a data request" to a middleware and, behind one, to the
     // page (Next's own server sets it itself, and only when the build has a middleware).
     if (isData && manifest.middleware) req.headers['x-nextjs-data'] = '1';
@@ -303,7 +330,11 @@ export function createNextServer({ root, manifest, routing = createRequire(impor
       const decoded = decodedPath(routed.pathname);
       if (decoded && decoded !== routed.pathname && known.has(decoded)) {
         routed = new URL(routed);
-        routed.pathname = decoded;
+        // A `%` of the name is written `%25` (`/100%`, and `/literal%20value` for the request
+        // `/literal%2520value`): the URL would keep it as it is, and the spelling then decodes
+        // to nothing (a 400) or to another path (`literal value`, not a page of a route whose
+        // params are closed), and the route's params with it.
+        routed.pathname = prerenderSpelling(decoded);
         if (routed.pathname !== decoded) {
           names = [...pathnames, routed.pathname];
           spelled = { as: routed.pathname, is: decoded };
@@ -311,18 +342,39 @@ export function createNextServer({ root, manifest, routing = createRequire(impor
       }
     }
     const output = (name) => findOutput(manifest, spelled && name === spelled.as ? spelled.is : (urlSpellings.get(name) ?? name));
+    // The request's headers as the visitor sent them (less what only the platform may set): what
+    // every routing pass judges `has` rules by, a middleware's header verdict applied after.
+    const askedHeaders = toWebHeaders(req.headers);
     const resolve = (invokeMiddleware) =>
       routing.resolveRoutes({
         url: routed,
         buildId,
         basePath,
         i18n: i18n ?? undefined,
-        headers: toWebHeaders(req.headers),
+        headers: new Headers(askedHeaders),
         requestBody: emptyBody(),
         pathnames: names,
         routes: manifest.routing,
         invokeMiddleware,
       });
+    // The headers next.config's rules before the middleware give this request (`headers()`),
+    // routed through those rules alone.
+    const headersBeforeMiddleware = async (at) => {
+      const only = await routing.resolveRoutes({
+        url: at,
+        buildId,
+        basePath,
+        i18n: i18n ?? undefined,
+        headers: new Headers(askedHeaders),
+        requestBody: emptyBody(),
+        pathnames: [],
+        routes: beforeMiddlewareRoutes,
+        invokeMiddleware: async () => ({}),
+      });
+      only.resolvedHeaders?.delete('location');
+      only.resolvedHeaders?.delete('refresh');
+      return only.resolvedHeaders;
+    };
     let result;
     let asked = false;
     const noted = async () => {
@@ -343,14 +395,16 @@ export function createNextServer({ root, manifest, routing = createRequire(impor
         result = await resolve(noted);
       }
     }
+    // A redirect routing ends on before any middleware is asked: a config redirect (or Next's
+    // own), whose target takes the request's query along below.
+    const configRedirect = !result.redirect && !result.resolvedPathname && REDIRECTS.has(result.status) && result.resolvedHeaders?.has('location');
     // Priming's own request for Next's error page (`prime`) never runs the app's middleware.
     if (manifest.middleware && !req[PRIMING]) {
       // A config redirect answers before the middleware runs, as under Next's own server.
       // `resolveRoutes` asks the middleware first and applies the redirect after, so it is asked
       // once with a middleware that only notes it was called: if routing then ends on a
       // redirect that no middleware made, that is the answer. Otherwise the real pass.
-      const early = !result.redirect && !result.resolvedPathname && REDIRECTS.has(result.status) && result.resolvedHeaders?.has('location');
-      if (asked && !early) result = await resolve((ctx) => invokeMiddleware(state, ctx));
+      if (asked && !configRedirect) result = await resolve((ctx) => invokeMiddleware(state, ctx));
     }
     if (state.middlewareError) throw state.middlewareError;
     if (res.destroyed) return;
@@ -363,13 +417,22 @@ export function createNextServer({ root, manifest, routing = createRequire(impor
       Object.assign(req.headers, replaced);
     }
 
-    if (result.middlewareResponded) return sendMiddlewareResponse(state);
+    // Next's server sends next.config's `headers()` with a middleware's own answer too, the
+    // middleware's own headers over them. `resolveRoutes` stops at the middleware's answer with
+    // none of them, so they are read again from the rules before the middleware alone.
+    if (result.middlewareResponded) {
+      apply(res, await headersBeforeMiddleware(routed));
+      return sendMiddlewareResponse(state);
+    }
 
     apply(res, result.resolvedHeaders);
 
     if (result.redirect) return redirect(state, result.redirect.url, result.redirect.status);
     const located = result.resolvedHeaders?.get('location');
-    if (located && REDIRECTS.has(result.status)) return redirect(state, new URL(located, url), result.status);
+    if (located && REDIRECTS.has(result.status)) {
+      const target = new URL(located, url);
+      return redirect(state, configRedirect ? withRequestQuery(target, url.search) : target, result.status);
+    }
 
     // With locales, the build's pattern for a dynamic API route expects a locale in front
     // (`/<locale>/api/blog/[slug]`), and API paths never get one: routing finds nothing for
@@ -503,6 +566,9 @@ export function createNextServer({ root, manifest, routing = createRequire(impor
     const middlewareRewrite = state.middlewareResponse?.headers.has('x-middleware-rewrite');
     const app = found.entry.type === 'APP_PAGE' || found.entry.type === 'APP_ROUTE';
     const rewroteOntoParams = app && found.pathname.includes('[') && result.invocationTarget && result.invocationTarget.pathname !== routed.pathname;
+    // The page's own path, as Next resolves it (`resolvedPathname`): what picks its prerender entry.
+    const concrete = [result.invocationTarget?.pathname, found.prerendered, routed.pathname].find((name) => name && !name.includes('['));
+    if (concrete?.startsWith(basePath)) state.resolvedPath = concrete.slice(basePath.length) || '/';
     return invoke(state, found, {
       status: state.rewriteStatus ?? result.status,
       query: middlewareRewrite || rewroteOntoParams ? handlerQuery(result.resolvedQuery) : undefined,
@@ -588,11 +654,92 @@ export function createNextServer({ root, manifest, routing = createRequire(impor
     const handler = mod.handler ?? mod.default?.handler;
     if (typeof handler !== 'function') throw new Error(`the entry ${entry.file} exports no handler`);
     if (entry.type === 'PAGES_API') requestMeta.incrementalCache = await requestCache(req, mod.routeModule);
+    if (entry.type === 'APP_PAGE' && !requestMeta.onCacheEntryV2 && !state.rscMeta && req.headers.rsc !== '1') {
+      requestMeta.onCacheEntryV2 = (cacheEntry) => {
+        const label = shellLabel(cacheEntry, () => prerenderEntry(mod.routeModule, state.resolvedPath));
+        if (label && !res.headersSent && !res.hasHeader('x-nextjs-cache')) res.setHeader('x-nextjs-cache', label);
+        return false;
+      };
+    }
+    if (state.routerResume && entry.type === 'APP_PAGE' && (manifest.testMode || process.env.__NEXT_TEST_MODE)) sentinelFirst(res);
     try {
       await handler(req, res, { waitUntil, requestMeta });
     } catch (error) {
       if (isNoFallback(error)) return notFound(state);
       throw error;
+    }
+  }
+
+  // Next's test builds (`manifest.testMode`) mark where a page's shell ends and its resumed part
+  // begins, and Next's tests split a page there. On Vercel, Next writes the mark first in the resumed part, which
+  // is all a resume answers (minimal mode); Next's own server writes it after the shell of a
+  // page it sends whole. A page the router resumes is sent as on Vercel.
+  function sentinelFirst(res) {
+    const { write, end } = res;
+    let marked = false;
+    const mark = () => {
+      if (marked) return;
+      marked = true;
+      if (String(res.getHeader('content-type') ?? '').startsWith('text/html')) write.call(res, PPR_SENTINEL);
+    };
+    res.write = function (...args) {
+      mark();
+      return write.apply(this, args);
+    };
+    res.end = function (...args) {
+      mark();
+      return end.apply(this, args);
+    };
+  }
+
+  // Whether a resume request is the router's: it names the build's preview id (on-demand
+  // revalidation's proof, which only the platform holds; the router takes the header off every
+  // visitor's request too). The router sends a page's shell from its store and asks this server
+  // for the rest: a POST of the page's URL whose body is the shell's postponed state, answered
+  // with what Next renders after the shell.
+  function fromRouter(value) {
+    cacheInputs ??= readCacheInputs();
+    const id = cacheInputs.prerenderManifest?.preview?.previewModeId;
+    if (typeof id !== 'string' || id.length === 0) return false;
+    const [a, b] = [Buffer.from(value), Buffer.from(id)];
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  // Where a partly prerendered page's shell came from, as Vercel's cache labels a page it sends
+  // the shell of and resumes (`x-vercel-cache`, which the router makes of this header): the
+  // build's fallback shell for a cache key not seen before is PRERENDER, an entry made now MISS,
+  // a kept one HIT (STALE when it is being made again). Next labels a page it sends whole itself
+  // (it sets the header after this, so its word stands); a page it resumes it leaves unlabelled.
+  // Undefined for anything else (a page rendered whole for every request has no shell).
+  //
+  // A fallback shell Next serves is labelled by the page's prerender entry (`info()`), as
+  // Vercel's cache keys it: an entry whose build kept no shell (`fallback: null`, an empty shell
+  // with params still to prerender, or one under an unresolved root param) has nothing to serve
+  // there, so the page is made first (MISS), where Next's own server makes and serves a shell for
+  // it; an entry with no params left to prerender is the cache key's own entry, every visitor of
+  // it shares it (HIT; Next serves it as the route's fallback every time).
+  function shellLabel(cacheEntry, info) {
+    const value = cacheEntry?.value;
+    if (value?.kind !== 'APP_PAGE' || !(cacheEntry.isFallback || value.postponed)) return undefined;
+    if (cacheEntry.isFallback) {
+      const entry = info();
+      if (entry?.fallback === null) return 'MISS';
+      if (entry && (entry.remainingPrerenderableParams?.length ?? 0) === 0) return 'HIT';
+      return 'PRERENDER';
+    }
+    if (cacheEntry.isMiss) return 'MISS';
+    return cacheEntry.isStale ? 'STALE' : 'HIT';
+  }
+
+  // The build's prerender entry for a page path, as the page's handler picks it
+  // (`routeModule.match`, 16.5). Undefined where the version has no such match.
+  function prerenderEntry(routeModule, pathname) {
+    try {
+      if (!pathname || typeof routeModule?.match !== 'function') return undefined;
+      cacheInputs ??= readCacheInputs();
+      return routeModule.match(pathname, cacheInputs.prerenderManifest)?.route ?? undefined;
+    } catch {
+      return undefined;
     }
   }
 
@@ -1120,9 +1267,12 @@ function teeBody(req) {
   };
 }
 
-// A request and response that never touch a socket: for a revalidation of our own. `done`
-// settles when the response has ended.
-function mockExchange(url, headers) {
+// A request and response that never touch a socket: for a revalidation of our own and the
+// start's priming renders. `done` settles when the response has ended. Once it has, the response
+// closes, as a server's does after it is sent (Node's `resOnFinish`): Next 16.5 holds the work it
+// hands to `waitUntil` until then, and an answer that never closed kept the worker's next
+// invocation open, and billed, until its time ran out.
+export function mockExchange(url, headers) {
   const req = new http.IncomingMessage(null);
   req.method = 'GET';
   req.url = url;
@@ -1135,6 +1285,7 @@ function mockExchange(url, headers) {
     },
   });
   res.assignSocket(sink);
+  res.once('finish', () => sink.destroy());
   const done = new Promise((resolve) => {
     res.once('finish', resolve);
     res.once('close', resolve);

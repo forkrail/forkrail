@@ -62,7 +62,7 @@ use forkrail_common::install::BUILDS_TOPIC;
 use forkrail_cli::state::{EnvTarget, GitCommit, Target, Via};
 use forkrail_cli::env as env_vars;
 use lambda_runtime::{Error, LambdaEvent, service_fn};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 #[derive(Deserialize)]
@@ -363,6 +363,17 @@ enum Request {
     },
     /// Whether the function answers, and for which install.
     Ping,
+    /// The install's upgrader (deploy/install/upgrade.yaml), started for an owner: `start` to a
+    /// newer signed release (`to`), `back` to the release before, `continue` a run that stopped
+    /// (`run`), `check` for a newer release now. It runs by itself; the dashboard follows
+    /// state/upgrade.json.
+    Upgrade {
+        op: UpgradeOp,
+        #[serde(default)]
+        to: Option<String>,
+        #[serde(default)]
+        run: Option<String>,
+    },
     /// Every region functions may run in: where routers are, and whether functions can run there
     /// yet (the CLI's regions.rs `views`).
     Regions,
@@ -370,6 +381,15 @@ enum Request {
 
 fn refuse() -> PreviewEnv {
     PreviewEnv::Refuse
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UpgradeOp {
+    Start,
+    Back,
+    Continue,
+    Check,
 }
 
 /// A field that's there, even as null: `Some(None)`. Absent is `None`, by `default`.
@@ -381,6 +401,15 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
 async fn main() -> Result<(), Error> {
     let region = std::env::var("AWS_REGION").map_err(|_| "AWS_REGION isn't set")?;
     let config = aws_config::defaults(BehaviorVersion::latest()).load().await;
+    // The same code as the install's upgrader (deploy/install/upgrade.yaml): it answers nothing
+    // else, and control's own requests never reach it.
+    if std::env::var("FORKRAIL_UPGRADER").as_deref() == Ok("1") {
+        return lambda_runtime::run(service_fn(move |event: LambdaEvent<Value>| {
+            let config = config.clone();
+            async move { Ok::<Value, Error>(forkrail_cli::install::upgrade::in_account(config, event.payload, event.context.deadline).await) }
+        }))
+        .await;
+    }
     let bucket = std::env::var("FORKRAIL_BUCKET").ok().filter(|b| !b.is_empty());
     let ctx: &'static Ctx = Box::leak(Box::new(Ctx::connect(config, &region, bucket.as_deref()).await?));
     if std::env::args().nth(1).as_deref() == Some("--once") {
@@ -465,11 +494,34 @@ async fn spend_paused(ctx: &Ctx, records: &[Value], started: Instant) -> Value {
     json!({"batchItemFailures": failed})
 }
 
+/// Rounds of taking production deployments' code caches (the CLI's codecache.rs), due now or to be
+/// held back once more. None comes back to be tried again: the next round makes up for one that
+/// failed, and a deployment does without.
+async fn code_caches(ctx: &Ctx, records: &[Value], started: Instant) -> Value {
+    for record in records {
+        let message = record.get("body").and_then(Value::as_str).unwrap_or_default();
+        let about = serde_json::from_str::<Value>(message).unwrap_or_default();
+        match forkrail_cli::codecache::take(ctx, message).await {
+            Ok(None) => {}
+            Ok(Some(said)) => {
+                println!("{said}");
+                log("code_cache", None, &about, Ok(()), started);
+            }
+            Err(e) => log("code_cache", None, &about, Err(&format!("{e:#}")), started),
+        }
+    }
+    json!({"batchItemFailures": []})
+}
+
 async fn handle(ctx: &Ctx, payload: Value) -> Value {
     let started = Instant::now();
     if let Some(records) = payload.get("Records").and_then(Value::as_array) {
-        // SQS: the routers' spend pauses (FORKRAIL_SPEND_QUEUE); SNS: builds' ends.
-        if records.first().and_then(|r| r.get("eventSource")).and_then(Value::as_str) == Some("aws:sqs") {
+        // SQS: the routers' spend pauses (FORKRAIL_SPEND_QUEUE), code caches' rounds; SNS: builds' ends.
+        let first = |key: &str| records.first().and_then(|r| r.get(key)).and_then(Value::as_str);
+        if first("eventSource") == Some("aws:sqs") {
+            if first("eventSourceARN").and_then(|arn| arn.rsplit(':').next()) == Some(forkrail_common::codecache::QUEUE) {
+                return code_caches(ctx, records, started).await;
+            }
             return spend_paused(ctx, records, started).await;
         }
         return builds_ended(ctx, records, started).await;
@@ -636,6 +688,7 @@ async fn run(ctx: &Ctx, request: Request, actor: Option<&str>, via: Via) -> Resu
         // `sets_up`: picking a region that isn't set up sets it up (regions::check_ready), so the
         // dashboard lets it be saved; an older control refused it.
         Request::Regions => json!({"home_region": ctx.install.home_region, "regions": forkrail_cli::regions::views(ctx).await?, "sets_up": true}),
+        Request::Upgrade { op, to, run } => upgrade(ctx, op, to, run, actor).await?,
     })
 }
 
@@ -796,6 +849,10 @@ fn allowed(role: &str, request: &Request, target: Option<Target>) -> Result<(), 
     if matches!(request, SourceList { .. } | SourceFile { .. } | Ping | Regions) {
         return Ok(());
     }
+    // It changes the install itself, as its administrators do.
+    if matches!(request, Upgrade { .. }) && role != "owner" {
+        return Err("upgrading forkrail, or going back, is an owner's to do".to_owned());
+    }
     // Looking at a project's redirects and rules, or testing a URL, is anyone's.
     match request {
         Redirects { op, .. } if !op.changes() => return Ok(()),
@@ -867,6 +924,7 @@ fn allowed(role: &str, request: &Request, target: Option<Target>) -> Result<(), 
                 // A hook deploys production from its URL, whoever calls it: a member's to make.
                 DeployHooks { .. } => Err("a developer deploys previews: a deploy hook can build production for anyone with its URL, so hooks are a member's to make or remove".to_owned()),
                 SourceList { .. } | SourceFile { .. } | Ping | Regions => Ok(()),
+                Upgrade { .. } => Err("upgrading forkrail is an owner's to do".to_owned()),
             }
         }
         other => Err(format!("{other:?} isn't a role this forkrail-control knows, so it changes nothing for it: release a newer one")),
@@ -922,7 +980,40 @@ fn about(request: &Request) -> Value {
         Request::DeployHook { project, id, no_cache, .. } => json!({"project": project, "id": id, "no_cache": no_cache}),
         Request::Retention { op } => json!({"op": op.name(), "project": op.project(), "id": match &op { RetentionOp::Restore { id } => Some(id), _ => None }}),
         Request::Ping | Request::Regions => json!({}),
+        Request::Upgrade { op, to, run } => json!({"op": op, "to": to, "run": run}),
     }
+}
+
+/// Starts the install's upgrader for an owner (asynchronously: it runs for minutes, and the
+/// dashboard follows state/upgrade.json). Only what the upgrader checks again is passed on: a
+/// version string, a run's id.
+async fn upgrade(ctx: &Ctx, op: UpgradeOp, to: Option<String>, run: Option<String>, actor: Option<&str>) -> Result<Value> {
+    use forkrail_cli::install::upgrade::is_version;
+    let to = match op {
+        UpgradeOp::Start => match to {
+            Some(v) if is_version(&v) => Some(v),
+            _ => anyhow::bail!("`to` must be the version to upgrade to"),
+        },
+        _ => None,
+    };
+    let run = match op {
+        UpgradeOp::Continue => match run {
+            Some(r) if !r.is_empty() && r.len() <= 32 && r.bytes().all(|b| b.is_ascii_alphanumeric()) => Some(r),
+            _ => anyhow::bail!("`run` must be the upgrade's id"),
+        },
+        _ => None,
+    };
+    let event = json!({"op": op, "to": to, "run": run, "by": actor.unwrap_or("an owner")});
+    let lambda = aws_sdk_lambda::Client::new(&ctx.config);
+    lambda
+        .invoke()
+        .function_name(forkrail_common::install::UPGRADER_FUNCTION)
+        .invocation_type(aws_sdk_lambda::types::InvocationType::Event)
+        .payload(aws_sdk_lambda::primitives::Blob::new(serde_json::to_vec(&event)?))
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("starting the upgrader: {}", aws_sdk_lambda::error::DisplayErrorContext(&e)))?;
+    Ok(json!({"started": true, "op": op}))
 }
 
 /// Builder invocations' ends, from the builds topic: each published or recorded as failed. A

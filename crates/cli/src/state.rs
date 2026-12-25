@@ -62,6 +62,9 @@ pub struct Settings {
     /// Without it nothing of CloudFront's is called.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_distribution: Option<String>,
+    /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
+    #[serde(flatten)]
+    pub unknown: forkrail_common::unknown::Unknown,
 }
 
 fn default_base_domain() -> String {
@@ -70,7 +73,15 @@ fn default_base_domain() -> String {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { base_domain: default_base_domain(), regions: Vec::new(), dashboard: None, addresses: Vec::new(), memory_limits: BTreeMap::new(), edge_distribution: None }
+        Settings {
+            base_domain: default_base_domain(),
+            regions: Vec::new(),
+            dashboard: None,
+            addresses: Vec::new(),
+            memory_limits: BTreeMap::new(),
+            edge_distribution: None,
+            unknown: Default::default(),
+        }
     }
 }
 
@@ -146,6 +157,19 @@ impl From<Target> for EnvTarget {
     }
 }
 
+/// `Project::code_cache_floor`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeCacheFloor {
+    /// The deployment built without the build cache, whose own caches are clean.
+    pub deployment: String,
+    /// Deployments numbered up to this (`DeploymentRecord::seq`) are behind it: `Project::published`
+    /// when it became production, and one more for a publish still under way then.
+    pub seq: u64,
+    /// What's behind it was deleted (codecache.rs `drop_older`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropped: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Project {
     /// The project's id: its first name, kept for good. Its addresses, functions, stored files,
@@ -164,6 +188,15 @@ pub struct Project {
     /// Rollback goes to the second.
     #[serde(default)]
     pub production_history: Vec<String>,
+    /// How many deployments the project has published, counted under its publish lock; each one's
+    /// record has its number (`DeploymentRecord::seq`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub published: u64,
+    /// The newest production deployment built without the build cache, and how many deployments
+    /// had been published when it became production: code caches of those are never used again
+    /// (codecache.rs `before_floor`), and live deployments' first rounds delete them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_cache_floor: Option<CodeCacheFloor>,
     /// Every deployment still kept, newest first.
     #[serde(default)]
     pub deployments: Vec<Summary>,
@@ -246,6 +279,9 @@ pub struct Project {
     /// builds don't run out first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub large_builds: Option<LargeBuilds>,
+    /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
+    #[serde(flatten)]
+    pub unknown: forkrail_common::unknown::Unknown,
 }
 
 /// Since when, and from which deployment's build, a project builds on the large builder.
@@ -609,6 +645,15 @@ pub struct DeploymentRecord {
     /// so promoting it publishes its build again for production, as Vercel builds it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub system_env: bool,
+    /// Built without the build cache (`--no-cache`, Redeploy without it): a production one was
+    /// published without the project's code cache, and puts the code caches made before it behind
+    /// the project's floor once it's production (`Project::code_cache_floor`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_cache: bool,
+    /// Its number among the project's published deployments (`Project::published`), from 1; 0 in
+    /// one published before they were counted.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seq: u64,
     #[serde(default)]
     pub env_keys: Vec<String>,
     #[serde(default)]
@@ -705,6 +750,9 @@ pub struct DeploymentRecord {
     /// A Next.js deployment's entry in the routing table (`build::Build::next_router`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_router: Option<forkrail_common::routes::NextRef>,
+    /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
+    #[serde(flatten)]
+    pub unknown: forkrail_common::unknown::Unknown,
 }
 
 /// What a deployment runs, as its build found it, for people to read (the dashboard's deployment
@@ -1253,6 +1301,23 @@ impl Store {
         Ok(request.uri().to_owned())
     }
 
+    /// Copy `key` onto itself: the object stays as it is but is made again now, which is when the
+    /// bucket's lifecycle rules count its days from. A build cache a build used as it was is kept
+    /// this way (cache.rs).
+    pub async fn touch(&self, key: &str) -> Result<()> {
+        self.s3
+            .copy_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .copy_source(format!("{}/{key}", self.bucket))
+            // S3 copies an object onto itself only when something about it changes: its metadata.
+            .metadata_directive(aws_sdk_s3::types::MetadataDirective::Replace)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("copying s3://{}/{key} onto itself: {}", self.bucket, s3_error(&e)))?;
+        Ok(())
+    }
+
     /// A URL that PUTs `key` for `ttl`, for one object only: `len` bytes whose SHA-256 is `sha256`
     /// (hex), stored encrypted under `kms_key` as `put_sealed` stores them. S3 refuses anything
     /// else, so whoever is handed the URL can put there only what they said they would. The
@@ -1721,4 +1786,8 @@ mod tests {
         let regional: Project = serde_json::from_str(r#"{"name": "p", "function": "f", "created": "", "regions": ["us-east-1", "eu-central-1"]}"#).unwrap();
         assert_eq!(regional.regions, ["us-east-1", "eu-central-1"]);
     }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }

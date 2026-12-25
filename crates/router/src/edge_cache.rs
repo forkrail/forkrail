@@ -7,9 +7,9 @@
 //! rules. CloudFront is told the outcome, never the rules: it has one header to read,
 //! `Cache-Control`, the same one the browser reads, and it stores by it far more freely than
 //! Vercel's CDN does (`max-age` alone, any status, an answer with `Set-Cookie`, and a copy with no
-//! time left is still kept, asked about, and served when the router answers an error). So with
-//! the switch on, every answer to a GET or a HEAD that goes out through CloudFront leaves in one
-//! of two ways, and there is no third:
+//! time left is still kept, asked about, and served when the router answers an error). So every
+//! answer to a GET or a HEAD that goes out through CloudFront leaves in one of two ways, and there
+//! is no third (with the switch off, always the second):
 //!
 //! - **Kept**: the router has said every visitor asking for this gets the same ([`Keep`], put in
 //!   the answer's extensions where that is known). `s-maxage=<seconds>` is added for CloudFront,
@@ -35,11 +35,12 @@
 //! counts what reaches the routers (an answer given from a kept copy is not counted, and an
 //! address a limit holds off still gets what CloudFront kept).
 //!
-//! The switch is [`ENV`], `FORKRAIL_EDGE_CACHE`: unset (or `off`), the router changes nothing on
-//! any answer, as before. `all`, or project names with commas between: those projects' answers
-//! may be kept, and every other answer through CloudFront is marked not to be. Set it on every
-//! router before the distribution's cache policy stores anything, and take the policy off before
-//! unsetting it: a router without it lets CloudFront decide by the app's headers alone.
+//! The switch is [`ENV`], `FORKRAIL_EDGE_CACHE`: `all`, or project names with commas between:
+//! those projects' answers may be kept, and every other answer through CloudFront is marked not
+//! to be. Unset (or `off`), no answer is marked, so every answer through CloudFront goes out
+//! `private` and CloudFront keeps nothing: a router started without the switch (a new one, a
+//! lost setting) never lets CloudFront store by the app's headers alone, whatever the
+//! distribution's cache policy. Answers that don't come through CloudFront are never changed.
 //!
 //! A stored copy is dropped by its tags (`forkrail_common::EDGE_TAG_HEADER`): on a pause, a
 //! deploy, a rollback and a change of what a project's requests are held to
@@ -225,9 +226,9 @@ fn not_kept(status: StatusCode, headers: &mut HeaderMap) {
     }
 }
 
-/// The last word on an answer to a GET or a HEAD that goes out through CloudFront while the
-/// switch is on: kept, or not (the module's words). Whether the router would let it be kept is in
-/// the answer's extensions ([`Keep`]); without one, it isn't.
+/// The last word on an answer to a GET or a HEAD that goes out through CloudFront, the switch on
+/// or off: kept, or not (the module's words). Whether the router would let it be kept is in the
+/// answer's extensions ([`Keep`]); without one (always, with the switch off), it isn't.
 pub fn finish<B>(response: &mut Response<B>) {
     let keep = response.extensions_mut().remove::<Keep>();
     let status = response.status();

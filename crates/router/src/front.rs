@@ -119,6 +119,22 @@ impl Front {
         req.headers().get(SECRET_HEADER).is_some_and(|p| constant_time_eq(p.as_bytes(), secret)) && self.from_an_edge(peer.ip())
     }
 
+    /// The host a request's viewer asked for, as `take` will put it back: only on a request
+    /// proven to be CloudFront's (the secret, from one of its addresses, with the viewer's
+    /// address), asked before `take`. None for anyone else's, whatever `x-forkrail-host` it sends.
+    pub fn viewer_host_of<B>(&self, req: &Request<B>, peer: SocketAddr) -> Option<String> {
+        if !self.sent(req, peer) {
+            return None;
+        }
+        let headers = req.headers();
+        let viewer = headers.get(VIEWER_HEADER).and_then(|v| v.to_str().ok()?.trim().parse::<IpAddr>().ok()).is_some()
+            || headers.get(VIEWER_ADDRESS).and_then(|v| viewer_address(v.to_str().ok()?)).is_some();
+        if !viewer {
+            return None;
+        }
+        headers.get(HOST_HEADER)?.to_str().ok().and_then(viewer_host)
+    }
+
     /// The viewer of a request through CloudFront, with its host and JA4 put back as the viewer
     /// sent them; None for anyone else's. Either way the edge's headers are taken off.
     pub fn take<B>(&self, req: &mut Request<B>, peer: SocketAddr) -> Option<Viewer> {
@@ -435,6 +451,31 @@ mod tests {
         // Without the viewer's address it isn't taken as CloudFront's.
         let mut req = request(&[(SECRET_HEADER, SECRET), (HOST_HEADER, "api.example.com")]);
         assert_eq!(front.take(&mut req, edge()), None);
+    }
+
+    /// The host a request's cookies are kept to comes from the edge's word only when the request
+    /// is proven to be the edge's, as `take` puts it back: anyone else's `x-forkrail-host` is not
+    /// read, so an app under the base domain can't be passed off as a custom domain's.
+    #[test]
+    fn the_viewers_host_is_read_only_from_cloudfronts_own_requests() {
+        let front = Front::new(SECRET).unwrap();
+        assert_eq!(front.viewer_host_of(&through_cloudfront(&[]), edge()).as_deref(), Some("api.example.com"));
+        let mut req = through_cloudfront(&[]);
+        assert_eq!(front.take(&mut req, edge()).is_some(), true);
+        assert_eq!(req.headers()[HOST], "api.example.com", "the same host as `take` puts back");
+        // The wrong secret, no secret, no viewer's address: not read.
+        let forged = request(&[(SECRET_HEADER, "0123456789abcdef0123456789abcdeX"), (HOST_HEADER, "api.example.com"), ("cloudfront-viewer-address", "203.0.113.9:1")]);
+        assert_eq!(front.viewer_host_of(&forged, edge()), None);
+        let bare = request(&[(HOST_HEADER, "api.example.com"), ("cloudfront-viewer-address", "203.0.113.9:1")]);
+        assert_eq!(front.viewer_host_of(&bare, edge()), None);
+        let no_viewer = request(&[(SECRET_HEADER, SECRET), (HOST_HEADER, "api.example.com")]);
+        assert_eq!(front.viewer_host_of(&no_viewer, edge()), None);
+        // Off: nothing is CloudFront's.
+        assert_eq!(Front::default().viewer_host_of(&through_cloudfront(&[]), edge()), None);
+        // The right secret from an address that isn't CloudFront's, once the list is in.
+        assert_eq!(front.install(&["130.176.88.0/21".to_owned()]), 1);
+        assert_eq!(front.viewer_host_of(&through_cloudfront(&[]), "198.51.100.1:4000".parse().unwrap()), None);
+        assert_eq!(front.viewer_host_of(&through_cloudfront(&[]), edge()).as_deref(), Some("api.example.com"));
     }
 
     #[test]

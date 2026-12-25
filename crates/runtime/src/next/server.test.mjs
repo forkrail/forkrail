@@ -33,7 +33,7 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
-import { createNextServer } from './server.mjs';
+import { createNextServer, mockExchange } from './server.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const routingPath = process.env.FORKRAIL_TEST_NEXT_ROUTING ?? path.join(here, '../../../../tools/next-n8/node_modules/@next/routing');
@@ -64,6 +64,37 @@ write(
     res.setHeader('content-type', 'application/json')
     res.end(JSON.stringify({ url: req.url, method: req.method, headers: req.headers, body: Buffer.concat(chunks).toString(), status: res.statusCode,
       meta: { query: meta.query, params: meta.params, initURL: meta.initURL, hostname: meta.hostname, initProtocol: meta.initProtocol, minimalMode: meta.minimalMode, postponed: meta.postponed, isRSCRequest: meta.isRSCRequest, segment: meta.segmentPrefetchRSCRequest, relativeProjectDir: meta.relativeProjectDir, hasRender404: typeof meta.render404, hasRevalidate: typeof meta.revalidate, invokeError: meta.invokeError && meta.invokeError.message } }))
+  }`,
+);
+// A partly prerendered page: tells the server's cache-entry hook which entry its shell came from
+// (`?entry=fallback|miss|kept|whole`), as Next's app-page handler does before it answers.
+write(
+  'fn/shell.js',
+  `exports.routeModule = { match: () => globalThis.__shellMatch }
+  exports.handler = async (req, res, ctx) => {
+    const search = new URL(req.url, 'http://x').searchParams
+    const kind = search.get('entry')
+    // The page's prerender entry: \`fallback=none\` kept no shell, \`left=0\` has no params left to prerender.
+    globalThis.__shellMatch = { route: { fallback: search.get('fallback') === 'none' ? null : '/shell/[id]', remainingPrerenderableParams: search.get('left') === '0' ? [] : [{ paramName: 'id' }] } }
+    const entry = { value: { kind: 'APP_PAGE', html: '', postponed: kind === 'whole' ? undefined : '{}' }, isFallback: kind === 'fallback', isMiss: kind === 'miss' }
+    const hook = ctx.requestMeta.onCacheEntryV2
+    const handled = hook ? await hook(entry, { url: req.url }) : false
+    if (kind === 'whole') res.setHeader('x-nextjs-cache', 'HIT')
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ hooked: typeof hook, handled }))
+  }`,
+);
+// A partly prerendered page's rest: says what of a resume it saw, and sends what comes after the
+// shell as HTML.
+write(
+  'fn/resume.js',
+  `exports.handler = async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    res.setHeader('x-saw', JSON.stringify({ method: req.method, resume: req.headers['next-resume'] ?? null, router: req.headers['x-forkrail-resume'] ?? null, body: Buffer.concat(chunks).toString() }))
+    res.setHeader('content-type', 'text/html; charset=utf-8')
+    res.write('<div>rest</div>')
+    res.end('</body></html>')
   }`,
 );
 write('fn/throws.js', `exports.handler = async () => { throw new Error('the page broke') }`);
@@ -147,6 +178,9 @@ const manifest = {
       { source: '/:path+/', sourceRegex: '^(?:\\/((?:[^\\/]+?)(?:\\/(?:[^\\/]+?))*))\\/$', headers: { Location: '/$1' }, status: 308, priority: true },
       { source: '/old/:slug', sourceRegex: '^\\/old(?:\\/([^\\/]+?))(?:\\/)?$', headers: { Location: '/blog/$1' }, status: 308 },
       { source: '/away', sourceRegex: '^\\/away(?:\\/)?$', headers: { Location: 'https://elsewhere.example/landing' }, status: 307 },
+      { source: '/mw/:path*', sourceRegex: '^\\/mw(?:\\/.*)?$', headers: { 'x-config-phase': 'config', 'x-mine': 'config' } },
+      { source: '/mw/config-redirect', sourceRegex: '^\\/mw\\/config-redirect(?:\\/)?$', headers: { Location: '/echo?stage=config-redirect' }, status: 307 },
+      { source: '/kept/:slug', sourceRegex: '^\\/kept(?:\\/([^\\/]+?))(?:\\/)?$', headers: { Location: '/echo?slug=$1' }, status: 308 },
     ],
     middlewareMatchers: [
       { source: '/mw/:path*', sourceRegex: '^\\/mw(?:\\/.*)?$' },
@@ -158,6 +192,8 @@ const manifest = {
       { source: '/ext/:path*', sourceRegex: '^\\/ext(?:\\/(.*))?$', destination: 'UPSTREAM/up/$1' },
       { source: '/posts/:slug', sourceRegex: '^\\/posts(?:\\/([^\\/]+?))(?:\\/)?$', destination: '/blog/$1' },
       { source: '/files/:path*', sourceRegex: '^\\/files(?:\\/((?:[^\\/]+?)(?:\\/(?:[^\\/]+?))*))?(?:\\/)?$', destination: '/$1' },
+      { source: '/closed/alias', sourceRegex: '^\\/closed\\/alias(?:\\/)?$', destination: '/closed/hello%20world' },
+      { source: '/closed/percent-alias', sourceRegex: '^\\/closed\\/percent-alias(?:\\/)?$', destination: '/closed/100%25' },
     ],
     dynamicRoutes: [{ source: '/blog/[slug]', sourceRegex: '^[/]?/blog/(?<nxtPslug>[^/]+?)(\\.rsc|\\.segments/.+\\.segment\\.rsc|)(?:/)?$', destination: '/blog/[slug]$2?nxtPslug=$nxtPslug' }],
     onMatch: [],
@@ -169,11 +205,16 @@ const manifest = {
     '/echo': fn('echo', 'APP_ROUTE'),
     '/page': fn('echo', 'APP_PAGE'),
     '/ssg': fn('echo', 'APP_PAGE', { ssg: true }),
-    '/blog/[slug]': fn('echo', 'APP_PAGE', { ssg: true }),
+    '/blog/[slug]': fn('echo', 'APP_PAGE', { ssg: true, id: '/blog/[slug]' }),
+    // Params closed (`unstable_paramMatching`, `dynamicParams = false`): no pattern in
+    // `dynamicRoutes`, only the paths the build made.
+    '/closed/[slug]': fn('echo', 'APP_PAGE', { ssg: true, id: '/closed/[slug]' }),
     '/old-page': fn('echo', 'PAGES'),
     '/_not-found': fn('echo', 'APP_PAGE', { ssg: true }),
     '/throws': fn('throws', 'APP_PAGE'),
     '/nofallback': fn('nofallback', 'APP_PAGE'),
+    '/shell': fn('shell', 'APP_PAGE'),
+    '/resume': fn('resume', 'APP_PAGE'),
     '/gone': fn('notfound-via-meta', 'PAGES'),
     '/stream': fn('stream', 'APP_PAGE'),
     '/later': fn('later', 'APP_ROUTE'),
@@ -183,7 +224,12 @@ const manifest = {
     '/mw/guarded': fn('echo', 'APP_PAGE'),
   },
   middleware: { id: 'middleware', type: 'MIDDLEWARE', file: 'fn/middleware.js', runtime: 'nodejs' },
-  prerenders: { '/_global-error': { parent: '/_global-error', routeType: 'APP_PAGE' } },
+  prerenders: { '/_global-error': { parent: '/_global-error', routeType: 'APP_PAGE' }, '/blog/100% sure': { parent: '/blog/[slug]', routeType: 'APP_PAGE' },
+    '/blog/literal%20value': { parent: '/blog/[slug]', routeType: 'APP_PAGE' },
+    '/closed/hello world': { parent: '/closed/[slug]', routeType: 'APP_PAGE' },
+    '/closed/100%': { parent: '/closed/[slug]', routeType: 'APP_PAGE' },
+    '/closed/literal%20value': { parent: '/closed/[slug]', routeType: 'APP_PAGE' },
+  },
   statics: { '/file.txt': 'public/file.txt', '/500': '.next/server/pages/500.html', '/router-only.txt': null, '/café.txt': null },
 };
 
@@ -332,6 +378,88 @@ test('G11: a path spelled with percent-encoded letters still runs the middleware
   assert.equal(globalThis.__calls.echo ?? 0, before);
 });
 
+test('a prerendered path with a literal percent in its name is its page, params and all', async () => {
+  const { status, json } = await call('/blog/100%25%20sure');
+  assert.equal(status, 200);
+  // Routed in the spelling the request used (`%25` for the `%`), the param read back as it reads.
+  assert.equal(json.meta.params.slug, '100% sure');
+});
+
+test('a prerendered param that reads like an escape is read once, not twice', async () => {
+  // `literal%20value` is the param; the URL spells it `literal%2520value`.
+  for (const [path, slug] of [
+    ['/blog/literal%2520value', 'literal%20value'],
+    ['/closed/literal%2520value', 'literal%20value'],
+    ['/closed/hello%20world', 'hello world'],
+    ['/closed/100%25', '100%'],
+  ]) {
+    const { status, json } = await call(path);
+    assert.equal(status, 200, path);
+    assert.equal(json.meta.params.slug, slug, path);
+  }
+  // Never decoded twice: `hello%2520world` is the param `hello%20world`, which the build didn't make.
+  assert.equal((await call('/closed/hello%2520world')).status, 404);
+});
+
+test('a rewrite onto a prerendered path of closed params finds it by its URL spelling', async () => {
+  for (const [path, slug] of [
+    ['/closed/alias', 'hello world'],
+    ['/closed/percent-alias', '100%'],
+  ]) {
+    const { status, json } = await call(path);
+    assert.equal(status, 200, path);
+    assert.equal(json.meta.params.slug, slug, path);
+  }
+});
+
+test("a partly prerendered page's shell is labelled by where Next's cache found it", async () => {
+  for (const [entry, label] of [
+    // The build's shell for a cache key not seen before.
+    ['fallback', 'PRERENDER'],
+    // The build kept no shell: Vercel makes the page first.
+    ['fallback&fallback=none', 'MISS'],
+    // No params left to prerender: the shell is the key's own entry.
+    ['fallback&left=0', 'HIT'],
+    ['miss', 'MISS'],
+    ['kept', 'HIT'],
+    // A page Next sends whole it labels itself.
+    ['whole', 'HIT'],
+  ]) {
+    const { status, headers, json } = await call(`/shell?entry=${entry}`);
+    assert.equal(status, 200, entry);
+    assert.equal(headers['x-nextjs-cache'], label, entry);
+    // The hook only looks: Next answers as it would without it.
+    assert.deepEqual(json, { hooked: 'function', handled: false }, entry);
+  }
+  // An RSC request's payload isn't the shell: no label.
+  const rsc = await call('/shell?entry=kept', { headers: { rsc: '1' } });
+  assert.equal(rsc.headers['x-nextjs-cache'], undefined);
+});
+
+test("the router's resume of a page is Next's resume, and only the router's", async () => {
+  const resume = (proof, headers = {}) => call('/resume', { method: 'POST', headers: { 'content-type': 'text/plain', ...(proof ? { 'x-forkrail-resume': proof } : {}), ...headers }, body: '{"state":1}' });
+  const saw = (answer) => JSON.parse(answer.headers['x-saw']);
+  const ours = await resume('pid');
+  assert.equal(ours.status, 200);
+  assert.deepEqual(saw(ours), { method: 'POST', resume: '1', router: null, body: '{"state":1}' });
+  assert.equal(ours.text, '<div>rest</div></body></html>', 'no mark outside test builds');
+  // Anyone else's: neither the router's header nor Next's own reaches the page.
+  for (const answer of [await resume('not-the-preview-id'), await resume('pi'), await resume(null, { 'next-resume': '1' })]) {
+    assert.deepEqual(saw(answer), { method: 'POST', resume: null, router: null, body: '{"state":1}' });
+  }
+  // Only a POST.
+  const get = await call('/resume', { headers: { 'x-forkrail-resume': 'pid' } });
+  assert.deepEqual(saw(get), { method: 'GET', resume: null, router: null, body: '' });
+  // In Next's test builds the rest begins with Next's mark, as Vercel's resume does.
+  process.env.__NEXT_TEST_MODE = '1';
+  try {
+    assert.equal((await resume('pid')).text, '<!-- PPR_BOUNDARY_SENTINEL --><div>rest</div></body></html>');
+    assert.equal((await call('/resume')).text, '<div>rest</div></body></html>', "a visitor's page isn't marked here");
+  } finally {
+    delete process.env.__NEXT_TEST_MODE;
+  }
+});
+
 test('G3: a middleware that throws is a 500, and the page never runs', async () => {
   const before = globalThis.__calls.echo ?? 0;
   const { status, headers } = await call('/mw/throw');
@@ -448,6 +576,61 @@ test("Next's own trailing-slash redirect comes before config headers and the mid
   assert.equal(globalThis.__calls.middleware, 0);
   const echo = await call('/echo/');
   assert.equal(echo.headers['x-from-config'], undefined);
+});
+
+test('with skipTrailingSlashRedirect a page answers with and without the slash, as under Next', async () => {
+  // No trailing-slash rule in the build: Next's own server then serves `/page/` as `/page`.
+  const routes = { ...manifest.routing, beforeMiddleware: manifest.routing.beforeMiddleware.filter((rule) => !rule.priority) };
+  const fresh = createNextServer({ root, manifest: { ...manifest, routing: routes }, routing, log: { error() {} } });
+  const local = http.createServer((req, res) => fresh.handle(req, res));
+  await new Promise((resolve) => local.listen(0, '127.0.0.1', resolve));
+  const get = (target) =>
+    new Promise((resolve, reject) => {
+      http
+        .get({ host: '127.0.0.1', port: local.address().port, path: target, agent: false, headers: { host: 'shop.example' } }, (res) => {
+          let text = '';
+          res.on('data', (c) => (text += c));
+          res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, json: JSON.parse(text) }));
+        })
+        .on('error', reject);
+    });
+  try {
+    for (const target of ['/page', '/page/', '/old-page/', '/blog/first/']) {
+      const { status, headers, json } = await get(target);
+      assert.equal(status, 200, target);
+      assert.equal(headers.location, undefined, target);
+      assert.equal(json.url, target);
+    }
+    assert.equal((await get('/blog/first/')).json.meta.params.slug, 'first');
+    assert.equal((await get('/nothing-here/')).status, 404);
+  } finally {
+    local.close();
+  }
+});
+
+test("a config redirect takes the request's query along, under the destination's own keys", async () => {
+  const kept = await call('/kept/captured?original=preserved&slug=theirs&_rsc=x');
+  assert.equal(kept.status, 308);
+  assert.equal(kept.headers.location, '/echo?original=preserved&slug=captured');
+  // Before the middleware, which never runs for it.
+  globalThis.__calls.middleware = 0;
+  const early = await call('/mw/config-redirect?original=preserved');
+  assert.equal(early.status, 307);
+  assert.equal(early.headers.location, '/echo?original=preserved&stage=config-redirect');
+  assert.equal(globalThis.__calls.middleware, 0);
+  // A middleware's own redirect names its whole target.
+  const mine = await call('/mw/redirect?original=preserved');
+  assert.equal(mine.headers.location, '/echo?from=mw');
+});
+
+test("a middleware's own answer carries next.config's headers, its own over them", async () => {
+  const { status, headers } = await call('/mw/guarded');
+  assert.equal(status, 401);
+  assert.equal(headers['x-config-phase'], 'config');
+  const respond = await call('/mw/respond');
+  assert.equal(respond.headers['x-config-phase'], 'config');
+  assert.equal(respond.headers['x-mine'], '1');
+  assert.equal(respond.headers.location, undefined);
 });
 
 test('repeated slashes redirect, and can never name another host', async () => {
@@ -746,4 +929,16 @@ test('a rewrite onto a static file the router serves and the package lacks: the 
   const held = await call('/files/file.txt');
   assert.equal(held.headers['x-forkrail-static'], undefined);
   assert.equal(held.status, 200);
+});
+
+test("a revalidation's or a priming render's answer closes once it has gone out, as a server's does", async () => {
+  // Next 16.5 ends the work it hands to `waitUntil` on the response's `close`: an answer that
+  // never closed kept the worker's next invocation open until its time ran out.
+  const { res, done } = mockExchange('/prime', { 'user-agent': 'test' });
+  const closed = new Promise((resolve) => res.once('close', () => resolve(true)));
+  res.end('ok');
+  await done;
+  const late = new Promise((resolve) => setTimeout(() => resolve(false), 1000).unref());
+  assert.equal(await Promise.race([closed, late]), true, 'the answer closed');
+  assert.equal(res.writableFinished, true);
 });

@@ -11,6 +11,9 @@
 #   deploy/release/publish.sh DIR --dry-run  everything but publishing: the files are in DIR.out
 #   deploy/release/publish.sh DIR --windows  only the Windows CLIs and install.ps1 (in DIR.windows),
 #                                            added to the version's release that's out already
+#   deploy/release/publish.sh DIR --pack     only the release file, its .sha256 (signed, with
+#                                            FORKRAIL_RELEASE_SIGNING_KEY) and forkrail-latest.json, in
+#                                            DIR.out: a release to try upgrades with from a bucket
 #
 # Only the files manifest.json names are packed, and the dashboard's build is checked first: no
 # source (bundle.sh builds it without), no source maps or .env files, nothing that looks like a key.
@@ -24,6 +27,13 @@
 # downloads the release of its own version, so publish a new version for every release.
 #
 # On a Mac it also builds the Mac app, Forkrail.dmg (deploy/macos/build-app.sh).
+#
+# Installs upgrade themselves (Settings > Updates, crates/cli/src/install/upgrade.rs) only to a
+# release whose .sha256 is signed with forkrail's release key, the private half of
+# deploy/release/release-key.pub (made once with `forkrail release-key new DIR`, kept off GitHub):
+# publishing needs its file in FORKRAIL_RELEASE_SIGNING_KEY, and adds the .sha256.sig and
+# forkrail-latest.json (this version, with deploy/release/release.json: its notes, monthly cost
+# and the oldest CLI that may change an install running it), which installs read daily.
 #
 # The macOS CLIs are signed with the Developer ID Application identity FORKRAIL_SIGN_IDENTITY
 # (`security find-identity -v -p codesigning` lists them) and notarized by Apple with the
@@ -44,7 +54,7 @@ WINDOWS_TARGETS="x86_64-pc-windows-gnu aarch64-pc-windows-gnullvm"
 log() { echo "==> $*" >&2; }
 die() { echo "$*" >&2; exit 1; }
 
-usage="usage: $0 DIR [--dry-run] [--windows]"
+usage="usage: $0 DIR [--dry-run] [--windows] [--pack]"
 [ $# -ge 1 ] || die "$usage"
 DIR="$(cd "$1" && pwd)"
 DRY=""
@@ -54,6 +64,7 @@ for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY=--dry-run ;;
     --windows) ONLY=windows ;;
+    --pack) ONLY=pack DRY=--dry-run ;;
     *) die "$usage" ;;
   esac
 done
@@ -63,15 +74,31 @@ grep -q '"web_built"' "$DIR/manifest.json" || die "$DIR has no built dashboard: 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/crates/cli/Cargo.toml" | head -1)"
 grep -q "\"version\": \"$version\"" "$DIR/manifest.json" || die "$DIR isn't version $version"
 grep -q '"notices"' "$DIR/manifest.json" && [ -f "$DIR/LICENSE" ] && [ -f "$DIR/NOTICE" ] || die "$DIR has no LICENSE, NOTICE and notices: make it again with this checkout's bundle.sh"
-for tool in cargo cargo-zigbuild tar zip shasum; do command -v "$tool" >/dev/null || die "needs $tool"; done
+for tool in cargo tar shasum; do command -v "$tool" >/dev/null || die "needs $tool"; done
+[ "$ONLY" = pack ] || for tool in cargo-zigbuild zip; do command -v "$tool" >/dev/null || die "needs $tool"; done
 # As bundle.sh: no paths of this machine's in the binaries.
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=~"
 [ "$DRY" = --dry-run ] || command -v gh >/dev/null || die "needs gh"
 SIGN="${FORKRAIL_SIGN_IDENTITY:-}"
 NOTARY="${FORKRAIL_NOTARY_PROFILE:-}"
-if [ "$(uname -s)" = Darwin ] && [ "$DRY" != --dry-run ] && [ "$ONLY" != windows ] && { [ -z "$SIGN" ] || [ -z "$NOTARY" ]; }; then
+if [ "$(uname -s)" = Darwin ] && [ "$DRY" != --dry-run ] && [ -z "$ONLY" ] && { [ -z "$SIGN" ] || [ -z "$NOTARY" ]; }; then
   die "set FORKRAIL_SIGN_IDENTITY and FORKRAIL_NOTARY_PROFILE: macOS CLIs are published signed and notarized"
 fi
+
+SIGNING_KEY="${FORKRAIL_RELEASE_SIGNING_KEY:-}"
+if [ "$DRY" != --dry-run ] && [ "$ONLY" != windows ] && [ ! -f "$SIGNING_KEY" ]; then
+  die "set FORKRAIL_RELEASE_SIGNING_KEY to the release key's file: installs upgrade only to a signed release"
+fi
+# A published release trusts forkrail's own key only: its CLIs (built here) and its upgrader (the
+# control function in DIR, built by bundle.sh) must not have been built with a test key.
+if [ "$DRY" != --dry-run ]; then
+  [ -z "${FORKRAIL_RELEASE_KEY:-}" ] || die "FORKRAIL_RELEASE_KEY is set (a test key): unset it to publish, and make DIR again with bundle.sh without it"
+  own_key="$(grep -v '^#' "$ROOT/deploy/release/release-key.pub" | grep -m1 . | tr -d '[:space:]')"
+  dir_key="$(sed -n 's/^ *"release_key": "\([^"]*\)".*/\1/p' "$DIR/manifest.json")"
+  [ -n "$own_key" ] && [ "$dir_key" = "$own_key" ] || die "$DIR was built to trust another release key ($dir_key), not deploy/release/release-key.pub's: make it again with bundle.sh, without FORKRAIL_RELEASE_KEY"
+fi
+min_cli="$(sed -n 's/^ *"min_cli": "\([^"]*\)".*/\1/p' "$ROOT/deploy/release/release.json")"
+printf '%s\n%s\n' "$min_cli" "$version" | sort -C -V || [ "$min_cli" = "$version" ] || die "deploy/release/release.json's min_cli ($min_cli) is newer than this version ($version)"
 
 # A Windows-only run keeps its files apart, so the whole release's DIR.out stays as it was.
 OUT="$DIR.out"
@@ -103,7 +130,7 @@ rm -rf "$stage/web"
 log "packing the release (version $version)"
 mkdir -p "$stage/forkrail-release-$version"
 ln -s "$DIR/manifest.json" "$stage/forkrail-release-$version/manifest.json"
-sed -n 's/^ *"\([a-z_]*\)": "\([^"]*\)",\{0,1\}$/\1 \2/p' "$DIR/manifest.json" | grep -Ev '^(version|commit) ' | cut -d' ' -f2 |
+sed -n 's/^ *"\([a-z_]*\)": "\([^"]*\)",\{0,1\}$/\1 \2/p' "$DIR/manifest.json" | grep -Ev '^(version|commit|release_key) ' | cut -d' ' -f2 |
   while IFS= read -r file; do
     case "$file" in */* | .*) die "manifest.json names $file, which isn't a file in $DIR" ;; esac
     [ -e "$DIR/$file" ] || die "$DIR has no $file"
@@ -150,7 +177,13 @@ build() {
       ;;
   esac
 }
-if [ "$ONLY" = windows ]; then
+if [ "$ONLY" = pack ]; then
+  # Only this machine's CLI, to sign with: built with the release key it was given
+  # (FORKRAIL_RELEASE_KEY), like the control function in DIR.
+  (cd "$ROOT" && cargo build --release -p forkrail-cli >&2)
+  mkdir -p "$ROOT/target/$(rustc -vV | sed -n 's/^host: //p')/release"
+  cp "$ROOT/target/release/forkrail" "$ROOT/target/$(rustc -vV | sed -n 's/^host: //p')/release/forkrail"
+elif [ "$ONLY" = windows ]; then
   log "only Windows: the release's other files stay as they are"
 elif [ "$(uname -s)" = Darwin ]; then
   for t in $MAC_TARGETS; do build "$t" cargo; done
@@ -161,19 +194,37 @@ elif [ "$(uname -s)" = Darwin ]; then
 else
   log "not on a Mac: no macOS CLI in this release"
 fi
-[ "$ONLY" = windows ] || for t in $LINUX_TARGETS; do build "$t" zig; done
-for t in $WINDOWS_TARGETS; do build "$t" zig; done
+[ -n "$ONLY" ] || for t in $LINUX_TARGETS; do build "$t" zig; done
+[ "$ONLY" = pack ] || for t in $WINDOWS_TARGETS; do build "$t" zig; done
 
 # macOS's /bin/sh (bash 3.2) misreads non-ASCII text next to a variable, and Windows PowerShell
 # reads a script with no byte order mark in the system's code page: keep both scripts ASCII.
 scripts="install.sh install.ps1"
 [ "$ONLY" != windows ] || scripts=install.ps1
+[ "$ONLY" != pack ] || scripts=""
 for script in $scripts; do
   ! LC_ALL=C grep -n '[^[:print:][:space:]]' "$ROOT/deploy/release/$script" || die "$script has non-ASCII characters"
   cp "$ROOT/deploy/release/$script" "$OUT/$script"
   sum "$OUT/$script"
 done
 [ "$ONLY" = windows ] || cp "$DIR/LICENSE" "$DIR/NOTICE" "$DIR/THIRD-PARTY-NOTICES.txt" "$OUT/"
+
+if [ "$ONLY" != windows ]; then
+  # What an install's daily look for a new release reads (crates/cli/src/install/upgrade.rs `Latest`).
+  python3 - "$ROOT/deploy/release/release.json" "$version" > "$OUT/forkrail-latest.json" <<'PY'
+import json, sys
+about = json.load(open(sys.argv[1]))
+print(json.dumps({"version": sys.argv[2], "notes": about.get("notes", []), "monthly_usd": about.get("monthly_usd", 0), "min_cli": about.get("min_cli", sys.argv[2])}, indent=2))
+PY
+  # Signed by this machine's own CLI, which refuses a key that isn't the one it was built with.
+  signer="$ROOT/target/$(rustc -vV | sed -n 's/^host: //p')/release/forkrail"
+  if [ -f "$SIGNING_KEY" ]; then
+    [ -x "$signer" ] || die "no CLI for this machine at $signer to sign the release with"
+    "$signer" release-key sign --key "$SIGNING_KEY" "$OUT/forkrail-release-$version.tar.sha256"
+  else
+    log "dry run without FORKRAIL_RELEASE_SIGNING_KEY: the release isn't signed"
+  fi
+fi
 
 log "the release's files, in $OUT:"
 ls -l "$OUT" >&2
@@ -192,7 +243,9 @@ or on Windows, in PowerShell:
 
     irm https://forkrail.com/install.ps1 | iex
 
-then run \`forkrail install\`. On a Mac you can use the app instead: https://forkrail.com/download/mac (Forkrail.dmg). forkrail is open source under the Apache License 2.0."
+then run \`forkrail install\`. On a Mac you can use the app instead: https://forkrail.com/download/mac (Forkrail.dmg). forkrail is open source under the Apache License 2.0.
+
+Already installed? Upgrade from the dashboard (Settings > Updates), or update the CLI as above and run \`forkrail upgrade\`."
 if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
   log "updating the release $tag in $REPO"
   gh release upload "$tag" --repo "$REPO" --clobber "$OUT"/*

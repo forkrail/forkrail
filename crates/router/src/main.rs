@@ -2,7 +2,9 @@
 //!
 //! Configuration (environment variables):
 //! - `FORKRAIL_LISTEN`: plain HTTP for the tester (load tests, the default pool), default
-//!   `0.0.0.0:8080`. On AWS the security group opens it to the tester's IP only
+//!   `127.0.0.1:8080`: this machine only, whatever its firewall lets through. A test router
+//!   reached from the tester's own machine sets `0.0.0.0:8080` (`deploy/aws/router-init.sh`), and
+//!   its security group opens it to the tester's IP only
 //! - `FORKRAIL_TLS_LISTEN`: HTTPS for everyone, e.g. `0.0.0.0:443`; off by default. TLS 1.2 and
 //!   1.3, h2 and http/1.1, with the base domain's wildcard certificate (see `certs.rs`). It starts
 //!   once there's a certificate. Hosts the table doesn't have get 404 `DEPLOYMENT_NOT_FOUND`
@@ -201,9 +203,9 @@
 //! - What CloudFront may keep of the routers' answers (see `edge_cache.rs`), off unless
 //!   `FORKRAIL_EDGE_CACHE` is `all` or names projects (commas between): a deployment's files and
 //!   the answers whose own headers ask for it are then kept at CloudFront for those projects, and
-//!   every other answer through CloudFront is marked `private`. Unset, no answer is changed. Set
-//!   it on every router before the distribution's cache policy stores anything
-//!   (`deploy/aws/cloudfront.sh cache`)
+//!   every other answer through CloudFront is marked `private`. Unset, every answer through
+//!   CloudFront is marked `private` (nothing is kept there, whatever the app's headers say);
+//!   answers that don't come through CloudFront are never changed
 //! - CloudFront's real-time log stream (see `edge_stream.rs`), off unless `FORKRAIL_EDGE_STREAM`
 //!   names the Kinesis stream (its name or ARN; `FORKRAIL_EDGE_STREAM_REGION` where that isn't the
 //!   table's, `FORKRAIL_EDGE_STREAM_SAMPLE` the log configuration's rate, default 100): one router
@@ -254,8 +256,8 @@
 //!   a paused project answers 503 `DEPLOYMENT_PAUSED` and its workers are stopped. Pauses go to
 //!   control's queue, `FORKRAIL_SPEND_QUEUE`, which records them and sets the function's reserved
 //!   concurrency to 0; thresholds and fast spending to the events queue (`FORKRAIL_EVENTS_QUEUE`).
-//!   `FORKRAIL_SPEND_BLIND_FACTOR` (default 2): how many times over this router's own spend counts
-//!   while ClickHouse can't be read. A router with a base domain publishes its month to date
+//!   `FORKRAIL_SPEND_BLIND_FACTOR` (default: the number of regions with a router, at least 2): how
+//!   many times over this router's own spend counts while ClickHouse can't be read. A router with a base domain publishes its month to date
 //!   every 5 minutes to `state/spend/<region>.json` in the routing table's bucket, for the guard
 //!   (crates/guard) to hold AWS's own numbers against; every router reads `state/spend/own.json`
 //!   as often, what the guard counted of forkrail's own costs (storage, the tables, control), and
@@ -314,6 +316,7 @@ mod ja4;
 mod keepwarm;
 mod logs;
 mod loops;
+mod own_host;
 mod pool;
 mod protection;
 mod proxy;
@@ -1257,7 +1260,7 @@ async fn main() -> Result<(), BoxError> {
         }
     };
 
-    let listen = env_or("FORKRAIL_LISTEN", "0.0.0.0:8080");
+    let listen = env_or("FORKRAIL_LISTEN", "127.0.0.1:8080");
     let tunnel_listen = env_or("FORKRAIL_TUNNEL_LISTEN", "0.0.0.0:7443");
     let (tunnel_listener, tunnel_addr) =
         tunnel_listener(&tunnel_listen, &env_or("FORKRAIL_TUNNEL_ADDR", "127.0.0.1:7443")).await?;
@@ -1332,6 +1335,7 @@ async fn main() -> Result<(), BoxError> {
     // requests reach its function is settled with its pool (`routers.rs`).
     let directory = routers_from_env(&registry, &tunnel_addr).await?;
     registry.set_routers(directory.get());
+    budgets::budgets().set_routers(directory.get().by_region.len());
     // The response cache, made before the tunnel so functions' purges reach it.
     let cache = cache_from_env(&directory.get()).await?;
     {
@@ -1342,6 +1346,7 @@ async fn main() -> Result<(), BoxError> {
             while known.changed().await.is_ok() {
                 let routers = known.borrow_and_update().clone();
                 registry.set_routers(routers.clone());
+                budgets::budgets().set_routers(routers.by_region.len());
                 if let Some(link) = &link {
                     link.set_peers(routers.peers());
                 }
@@ -1425,11 +1430,11 @@ async fn main() -> Result<(), BoxError> {
     }
     proxy.edge_cache = edge_cache::switch().clone();
     let edge_cache = proxy.edge_cache.set(&env_or(edge_cache::ENV, ""));
-    if proxy.edge_cache.on() {
-        match proxy.front.enabled() {
-            true => info!("what CloudFront keeps is the routers' to say: {edge_cache}; every other answer through it is marked private"),
-            false => warn!("{} is set, but CloudFront isn't in front (no secret): nothing comes through it", edge_cache::ENV),
-        }
+    match (proxy.edge_cache.on(), proxy.front.enabled()) {
+        (true, true) => info!("what CloudFront keeps is the routers' to say: {edge_cache}; every other answer through it is marked private"),
+        (true, false) => warn!("{} is set, but CloudFront isn't in front (no secret): nothing comes through it", edge_cache::ENV),
+        (false, true) => info!("{} is off: CloudFront keeps nothing, every answer through it is marked private", edge_cache::ENV),
+        (false, false) => {}
     }
     // The firewall follows the routing table; the first configurations are in force before any
     // listener opens, so a restart never lets through what the firewall refuses.
@@ -1473,6 +1478,9 @@ async fn main() -> Result<(), BoxError> {
     let (https_up_tx, https_up) = tokio::sync::oneshot::channel::<()>();
     let mut https_up = tls_listen.is_some().then_some(https_up);
     if let Some(tls_listen) = tls_listen.clone() {
+        if let Some(port) = tls_listen.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()).filter(|port| *port != 443) {
+            let _ = proxy::HTTPS_PORT.set(port);
+        }
         let base = base_domain.clone().ok_or("FORKRAIL_TLS_LISTEN needs FORKRAIL_BASE_DOMAIN")?;
         let certs = certs_from_env(&base).await?;
         all_certs = Some(certs.clone());

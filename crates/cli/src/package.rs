@@ -12,6 +12,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -22,6 +24,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
 use crate::buildlog::{self, BuildLog};
+use crate::modulepack;
 use crate::vercel::{Language, Spec};
 
 /// Lambda's limit on a function's unzipped code.
@@ -216,16 +219,14 @@ pub fn build_with(
     }
     add_tree(&mut entries, &app, "app")?;
 
-    let unzipped = write_zip(path, &entries)?;
-    if unzipped > MAX_UNZIPPED {
-        let _ = std::fs::remove_file(path);
-        bail!("the package is {} MB unzipped, over Lambda's 250 MB", unzipped >> 20);
-    }
+    let entries: BTreeMap<String, Entry> = entries.into_iter().map(|(name, file)| (name, Entry::file(file))).collect();
+    let wanted = modulepack::Wanted::new(&spec.runtime(), &spec.entry, Vec::new(), env);
+    let (unzipped, count) = write_package(path, &entries, wanted.as_ref().map(|wanted| (modulepack::App::Folder(&app), wanted)), log)?;
     Ok(Package {
         zipped: std::fs::metadata(path)?.len(),
         sha256: forkrail_common::hex(&file_sha256(path)?),
         unzipped,
-        entries: entries.len(),
+        entries: count,
         deps_cached,
         reads_sealed_env,
         app_aws_keys,
@@ -630,8 +631,52 @@ pub(crate) fn write_zip(path: &Path, entries: &BTreeMap<String, PathBuf>) -> Res
     write_zip_entries(path, &entries)
 }
 
+/// A file up to this size is read whole and then zipped; a larger one (a source may hold a file of
+/// hundreds of MB, and the control function zips sources in 1 GB of memory) is zipped as it's read.
+/// Not all of them streamed: a deflate stream depends on how its input is written, and whole files
+/// keep the bytes, and so the hashes, of the zips made before.
+const READ_WHOLE_UP_TO: u64 = 256 << 20;
+
 /// `write_zip`, for entries that may be links or keep their own times.
 pub(crate) fn write_zip_entries(path: &Path, entries: &BTreeMap<String, Entry>) -> Result<u64> {
+    zip_entries(path, entries, READ_WHOLE_UP_TO)
+}
+
+/// `write_zip_entries`, reading files over `read_whole_up_to` bytes as they're zipped.
+fn zip_entries(path: &Path, entries: &BTreeMap<String, Entry>, read_whole_up_to: u64) -> Result<u64> {
+    write_zip_then(path, entries, read_whole_up_to, |_| None)
+}
+
+/// Write a package's zip, and make its module pack meanwhile (modulepack.rs), which goes in last
+/// when the package has room for it. Returns the size of its files, and how many entries it has.
+fn write_package(path: &Path, entries: &BTreeMap<String, Entry>, pack: Option<(modulepack::App, &modulepack::Wanted)>, log: &dyn BuildLog) -> Result<(u64, usize)> {
+    let zipped = OnceLock::new();
+    let made = OnceLock::new();
+    let written = std::thread::scope(|scope| {
+        let zipped = &zipped;
+        let making = pack.map(|(app, wanted)| scope.spawn(move || modulepack::make_for(&app, wanted, &|| zipped.get().copied(), log)));
+        let written = write_zip_then(path, entries, READ_WHOLE_UP_TO, |total| {
+            let _ = zipped.set(Instant::now());
+            let pack = making?.join().ok()?.filter(|pack| total + pack.bytes <= MAX_UNZIPPED)?;
+            Some((modulepack::FILE, made.get_or_init(|| pack).path()))
+        });
+        let _ = zipped.set(Instant::now());
+        written
+    });
+    let unzipped = written?;
+    if unzipped > MAX_UNZIPPED {
+        let _ = std::fs::remove_file(path);
+        bail!("the package is {} MB unzipped, over Lambda's 250 MB", unzipped >> 20);
+    }
+    if let Some(made) = made.get() {
+        log.info(&made.describe());
+    }
+    Ok((unzipped, entries.len() + usize::from(made.get().is_some())))
+}
+
+/// `zip_entries`, with a last entry that `last` names once the others are written, given their
+/// size: a compressed file, stored as it is.
+fn write_zip_then(path: &Path, entries: &BTreeMap<String, Entry>, read_whole_up_to: u64, last: impl FnOnce(u64) -> Option<(&'static str, PathBuf)>) -> Result<u64> {
     let mut zip = ZipWriter::new(BufWriter::new(File::create(path)?));
     let base = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
@@ -666,10 +711,19 @@ pub(crate) fn write_zip_entries(path: &Path, entries: &BTreeMap<String, Entry>) 
             }
             None => zip.start_file(name, base.unix_permissions(mode))?,
         }
-        buf.clear();
-        File::open(file).and_then(|mut f| f.read_to_end(&mut buf)).with_context(|| format!("reading {}", file.display()))?;
-        total += buf.len() as u64;
-        zip.write_all(&buf)?;
+        let mut from = File::open(file).with_context(|| format!("reading {}", file.display()))?;
+        if from.metadata().with_context(|| format!("reading {}", file.display()))?.len() > read_whole_up_to {
+            total += std::io::copy(&mut from, &mut zip).with_context(|| format!("zipping {}", file.display()))?;
+        } else {
+            buf.clear();
+            from.read_to_end(&mut buf).with_context(|| format!("reading {}", file.display()))?;
+            total += buf.len() as u64;
+            zip.write_all(&buf)?;
+        }
+    }
+    if let Some((name, file)) = last(total) {
+        zip.start_file(name, base.compression_method(CompressionMethod::Stored).unix_permissions(0o644))?;
+        total += std::io::copy(&mut File::open(&file).with_context(|| format!("reading {}", file.display()))?, &mut zip)?;
     }
     zip.finish()?.flush()?;
     Ok(total)
@@ -687,8 +741,8 @@ fn zip_time(time: std::time::SystemTime) -> Option<(DateTime, u32)> {
 
 /// A package made of entries the caller has laid out (their names relative to `app/`), with the
 /// runtime as `bootstrap`: for a build whose files stay where they are and may be links (next.rs),
-/// where `build_with` copies a project's files first.
-pub fn build_entries(app: &BTreeMap<String, Entry>, opts: &Options, path: &Path) -> Result<Package> {
+/// where `build_with` copies a project's files first. `pack` is the app its module pack is for.
+pub fn build_entries(app: &BTreeMap<String, Entry>, pack: Option<&modulepack::Wanted>, opts: &Options, path: &Path, log: &dyn BuildLog) -> Result<Package> {
     check_bootstrap(&opts.bootstrap)?;
     let runtime = std::fs::read(&opts.bootstrap)?;
     let reads_sealed_env = forkrail_common::envfile::runtime_opens(&runtime);
@@ -696,16 +750,12 @@ pub fn build_entries(app: &BTreeMap<String, Entry>, opts: &Options, path: &Path)
     drop(runtime);
     let mut entries: BTreeMap<String, Entry> = app.iter().map(|(name, entry)| (format!("app/{name}"), entry.clone())).collect();
     entries.insert("bootstrap".to_owned(), Entry::file(&opts.bootstrap));
-    let unzipped = write_zip_entries(path, &entries)?;
-    if unzipped > MAX_UNZIPPED {
-        let _ = std::fs::remove_file(path);
-        bail!("the package is {} MB unzipped, over Lambda's 250 MB", unzipped >> 20);
-    }
+    let (unzipped, count) = write_package(path, &entries, pack.map(|wanted| (modulepack::App::Entries(app), wanted)), log)?;
     Ok(Package {
         zipped: std::fs::metadata(path)?.len(),
         sha256: forkrail_common::hex(&file_sha256(path)?),
         unzipped,
-        entries: entries.len(),
+        entries: count,
         deps_cached: None,
         reads_sealed_env,
         app_aws_keys,
@@ -875,6 +925,61 @@ mod tests {
         if Command::new("unzip").arg("-q").arg(&path).current_dir(&run).status().is_ok_and(|s| s.success()) {
             assert_eq!(std::fs::read_link(run.join("app/node_modules/next")).unwrap(), Path::new(".pnpm/next@16/node_modules/next"));
             assert_eq!(std::fs::metadata(run.join("app/page.html")).unwrap().modified().unwrap(), when);
+        }
+    }
+
+    #[test]
+    fn a_package_ends_with_its_module_pack() {
+        let dir = TempDir::new("zip-pack").unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("server.js"), (0..150).map(|i| format!("require('./m{i}');\n")).collect::<String>()).unwrap();
+        for i in 0..150 {
+            std::fs::write(app.join(format!("m{i}.js")), format!("exports.n = {i};")).unwrap();
+        }
+        let node = Command::new("node").args(["-p", "process.versions.node.split('.')[0]"]).output().expect("this test needs Node");
+        let wanted = modulepack::Wanted { entry: "server.js".into(), node: String::from_utf8(node.stdout).unwrap().trim().to_owned(), roots: Vec::new(), path: None };
+        let mut files = BTreeMap::new();
+        add_tree(&mut files, &app, "app").unwrap();
+        let entries: BTreeMap<String, Entry> = files.into_iter().map(|(name, file)| (name, Entry::file(file))).collect();
+        let write = |name: &str, wanted: Option<&modulepack::Wanted>| {
+            let path = dir.path().join(name);
+            let written = write_package(&path, &entries, wanted.map(|w| (modulepack::App::Folder(&app), w)), &buildlog::Terminal).unwrap();
+            (path, written)
+        };
+        let (plain, (size, count)) = write("plain.zip", None);
+        let (packed, (packed_size, packed_count)) = write("packed.zip", Some(&wanted));
+        assert_eq!((count, packed_count), (151, 152));
+        let mut zip = zip::ZipArchive::new(File::open(&packed).unwrap()).unwrap();
+        let pack = zip.by_index(151).unwrap();
+        assert_eq!((pack.name().unwrap().as_ref(), pack.compression()), (modulepack::FILE, CompressionMethod::Stored));
+        assert_eq!(packed_size, size + pack.size());
+        // The same bytes every build, and without a pack the same as before there were any.
+        assert_eq!(file_sha256(&packed).unwrap(), file_sha256(&write("again.zip", Some(&wanted)).0).unwrap());
+        let before = dir.path().join("before.zip");
+        write_zip_entries(&before, &entries).unwrap();
+        assert_eq!(file_sha256(&plain).unwrap(), file_sha256(&before).unwrap());
+    }
+
+    #[test]
+    fn a_big_file_zipped_as_its_read_unzips_the_same() {
+        let dir = TempDir::new("zip-stream").unwrap();
+        let (big, small) = (dir.path().join("big.bin"), dir.path().join("small.txt"));
+        std::fs::write(&big, (0..300_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        std::fs::write(&small, "hello").unwrap();
+        let entries: BTreeMap<String, Entry> = [("big.bin".to_owned(), Entry::file(&big)), ("small.txt".to_owned(), Entry::file(&small))].into();
+        // Every file streamed (a limit of 0), and none: the same files, the same total.
+        let (streamed, whole) = (dir.path().join("streamed.zip"), dir.path().join("whole.zip"));
+        let total = zip_entries(&streamed, &entries, 0).unwrap();
+        assert_eq!(total, zip_entries(&whole, &entries, u64::MAX).unwrap());
+        assert_eq!(total, 1_200_000 + 5);
+        for zipped in [&streamed, &whole] {
+            let mut archive = zip::ZipArchive::new(File::open(zipped).unwrap()).unwrap();
+            for (name, file) in [("big.bin", &big), ("small.txt", &small)] {
+                let mut read = Vec::new();
+                archive.by_name(name).unwrap().read_to_end(&mut read).unwrap();
+                assert_eq!(read, std::fs::read(file).unwrap(), "{name}");
+            }
         }
     }
 

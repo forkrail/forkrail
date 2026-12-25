@@ -361,7 +361,10 @@ pub async fn stage_package(ctx: &Ctx, region: &str, key: &str, local: Option<&Pa
     let bucket = ensure_code_bucket(ctx, region).await?;
     let s3 = ctx.s3_in(region);
     match s3.head_object().bucket(&bucket).key(key).send().await {
-        Ok(_) => return Ok(bucket),
+        // While a sweep runs, the one there may be one it found unused a moment ago: sent again,
+        // which the sweep then keeps (storage.rs).
+        Ok(_) if !crate::storage::sweeping(ctx).await => return Ok(bucket),
+        Ok(_) => {}
         Err(e) if e.as_service_error().is_some_and(|e| e.is_not_found()) => {}
         Err(e) => bail!("checking s3://{bucket}/{key}: {}", DisplayErrorContext(&e)),
     }
@@ -439,6 +442,20 @@ pub async fn replicate(ctx: &Ctx, id: &str, region: &str) -> Result<Option<Strin
     }
     cfg.kms_key_arn = ctx.env_key(region).await?;
     let bucket = stage_package(ctx, region, &rec.package_key, None).await?;
+    // A production deployment's copy has the project's code cache too; a preview's never does, nor
+    // does one built without the build cache, but for the one made from itself, nor one from behind
+    // the project's floor (codecache.rs `before_floor`).
+    let code_cache = match crate::codecache::ships(rec.target, &rec.runtime, &rec.entry) {
+        true => {
+            // The floor read after the cache, so that one set in between is seen.
+            let newest = crate::codecache::newest(ctx, &entry.project).await;
+            let project = ctx.store.get_value::<state::Project>(&state::project_key(&entry.project)).await?;
+            newest
+                .filter(|cache| (!rec.no_cache || cache.deployment == rec.id) && cache.usable(project.as_ref()))
+                .and_then(|cache| cache.layers.get(region).cloned())
+        }
+        false => None,
+    };
     let (version, _) = ctx
         .lambda_in(region)
         .publish_package(
@@ -448,6 +465,7 @@ pub async fn replicate(ctx: &Ctx, id: &str, region: &str) -> Result<Option<Strin
             (&bucket, &rec.package_key),
             &code_sha256,
             &format!("forkrail deployment {id}"),
+            code_cache.as_deref(),
         )
         .await?;
     let (region_owned, version_owned) = (region.to_owned(), version.clone());
@@ -470,6 +488,8 @@ pub async fn replicate(ctx: &Ctx, id: &str, region: &str) -> Result<Option<Strin
             Ok(r)
         })
         .await?;
+    // Its own code cache goes there with the next round, which starts now (codecache.rs).
+    crate::codecache::begin(ctx, &rec).await;
     Ok(Some(version))
 }
 

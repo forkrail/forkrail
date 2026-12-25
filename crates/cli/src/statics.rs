@@ -346,8 +346,9 @@ pub async fn upload_object(ctx: &Ctx, region: &str, out: Option<&Path>, key: &st
     let home = region == ctx.install.home_region;
     let bucket = if home { ctx.store.bucket.clone() } else { crate::regions::ensure_code_bucket(ctx, region).await? };
     let s3 = ctx.s3_in(region);
-    // While a sweep deletes static files, a build's own objects are sent whatever the bucket has.
-    let resend = out.is_some() && crate::storage::sweeping(ctx).await;
+    // While a sweep deletes static files, a build's own objects are sent whatever the bucket has, and
+    // so is another region's copy of the home bucket's.
+    let resend = (out.is_some() || !home) && crate::storage::sweeping(ctx).await;
     match s3.head_object().bucket(&bucket).key(&key).send().await {
         Ok(_) if !resend => return Ok(()),
         Ok(_) => {}
@@ -438,7 +439,8 @@ pub async fn replicate(ctx: &Ctx, region: &str, id: &str) -> Result<usize> {
     let manifest: Manifest = serde_json::from_slice(&text).context("the static manifest isn't valid")?;
     let bucket = crate::regions::ensure_code_bucket(ctx, region).await?;
     let s3 = ctx.s3_in(region);
-    let present = list(&s3, &bucket, "static/").await?;
+    // While a sweep deletes static files, nothing already there is counted on (as `upload`).
+    let present = if crate::storage::sweeping(ctx).await { Default::default() } else { list(&s3, &bucket, "static/").await? };
     let mut keys: Vec<String> = objects_of(&manifest).into_iter().map(|o| o.key).filter(|k| !present.contains(k)).collect();
     keys.push(manifest_key.clone());
     let copied = keys.len();

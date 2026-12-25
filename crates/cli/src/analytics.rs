@@ -2,8 +2,12 @@
 //! each router fills from the router's log. `logs`, `stats` and `usage` query it over HTTPS as the
 //! read-only `reader` user. The box's address and certificate are in `state/analytics/` (the
 //! certificate is self-signed, so it's pinned by its SHA-256), the password in SSM.
+//!
+//! The box's firewall lets in the routers and the addresses allowed on it. A computer it doesn't
+//! let in is added once, with the credentials that read the password (`allow_this_computer`): its
+//! address alone, on the HTTPS port alone, and the rules this adds that are over a month old go.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +36,16 @@ use tokio_rustls::TlsConnector;
 use crate::deploy::Ctx;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a first connection may take before this computer is taken as not let in.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long a rule just added may take to let it in.
+const ALLOWED_WITHIN: Duration = Duration::from_secs(30);
+/// The box's firewall (deploy/install/install-network.yaml, deploy/aws/analytics.sh).
+const BOX_GROUP: &str = "forkrail-analytics";
+/// The start of the description on the rules `allow_this_computer` adds, then the day it did.
+const ALLOWED_BY_CLI: &str = "forkrail CLI, added ";
+/// A rule the CLI added this many days ago goes when it adds another.
+const ALLOWED_DAYS: i64 = 31;
 
 #[derive(Deserialize)]
 struct Endpoint {
@@ -67,7 +81,7 @@ impl Analytics {
             .store
             .get_value(ENDPOINT_KEY)
             .await?
-            .context("no analytics box yet: run deploy/aws/analytics.sh up")?;
+            .context("this install has no log store yet (`forkrail install` sets one up)")?;
         let pem = match ctx.store.s3.get_object().bucket(&ctx.store.bucket).key(CERT_KEY).send().await {
             Ok(out) => out.body.collect().await.context("reading the analytics box's certificate")?.into_bytes(),
             Err(e) => bail!("reading s3://{}/{CERT_KEY}: {}", ctx.store.bucket, DisplayErrorContext(&e)),
@@ -91,8 +105,10 @@ impl Analytics {
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
+        let ip: IpAddr = endpoint.public_ip.parse().context("the analytics box's address")?;
+        reach(ctx, ip, endpoint.https_port).await?;
         Ok(Self {
-            ip: endpoint.public_ip.parse().context("the analytics box's address")?,
+            ip,
             port: endpoint.https_port,
             database: endpoint.database,
             authorization: format!("Basic {credentials}"),
@@ -155,7 +171,7 @@ impl Analytics {
 
     async fn open(&self) -> Result<SendRequest<Full<Bytes>>> {
         let addr = (self.ip, self.port);
-        let hint = "is this machine's address allowed? deploy/aws/analytics.sh allow-me";
+        let hint = "is the box running, and was this computer's address allowed? (`forkrail logs` allows it once)";
         let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
             .with_context(|| format!("connecting to the analytics box at {}:{} timed out ({hint})", self.ip, self.port))?
@@ -167,6 +183,84 @@ impl Analytics {
         });
         Ok(sender)
     }
+}
+
+/// Whether this computer reaches the box at `ip`:`port`; if it doesn't in a moment, let its address
+/// in (`allow_this_computer`) and wait until it does.
+async fn reach(ctx: &Ctx, ip: IpAddr, port: u16) -> Result<()> {
+    if knocks(ip, port, PROBE_TIMEOUT).await {
+        return Ok(());
+    }
+    let me = allow_this_computer(ctx, port).await?;
+    let start = std::time::Instant::now();
+    while start.elapsed() < ALLOWED_WITHIN {
+        if knocks(ip, port, PROBE_TIMEOUT).await {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    bail!("this computer ({me}) is allowed through the log store's firewall, yet {ip}:{port} doesn't answer: is the analytics box running?")
+}
+
+async fn knocks(ip: IpAddr, port: u16, within: Duration) -> bool {
+    matches!(tokio::time::timeout(within, TcpStream::connect((ip, port))).await, Ok(Ok(_)))
+}
+
+/// Let this computer's public address reach the box on `port`: a rule on the box's firewall for
+/// that address alone, described with today's date; the rules this added more than
+/// `ALLOWED_DAYS` ago go (their computers are let in again the next time they ask). The address.
+pub async fn allow_this_computer(ctx: &Ctx, port: u16) -> Result<Ipv4Addr> {
+    let me = public_address().await?;
+    let region = aws_config::Region::new(ctx.install.home_region.clone());
+    let ec2 = aws_sdk_ec2::Client::from_conf(aws_sdk_ec2::config::Builder::from(&ctx.config).region(region).build());
+    let refused = |what: &str, e: &dyn std::fmt::Display| {
+        anyhow::anyhow!(
+            "this computer ({me}) can't reach the install's log store, and {what} failed: {e}. Credentials that may change the {BOX_GROUP} security group can let it in; `forkrail login` reads logs through the dashboard instead"
+        )
+    };
+    let groups = ec2
+        .describe_security_groups()
+        .filters(aws_sdk_ec2::types::Filter::builder().name("group-name").values(BOX_GROUP).build())
+        .send()
+        .await
+        .map_err(|e| refused("reading its firewall", &aws_sdk_ec2::error::DisplayErrorContext(&e)))?;
+    let group = groups.security_groups().first().with_context(|| format!("no {BOX_GROUP} security group in {}", ctx.install.home_region))?;
+    let id = group.group_id().context("the box's security group has no id")?;
+    let today = chrono::Utc::now().date_naive();
+    let rule = |cidr: &str, description: Option<&str>| {
+        aws_sdk_ec2::types::IpPermission::builder()
+            .ip_protocol("tcp")
+            .from_port(i32::from(port))
+            .to_port(i32::from(port))
+            .ip_ranges(aws_sdk_ec2::types::IpRange::builder().cidr_ip(cidr).set_description(description.map(str::to_owned)).build())
+            .build()
+    };
+    let description = format!("{ALLOWED_BY_CLI}{today}");
+    match ec2.authorize_security_group_ingress().group_id(id).ip_permissions(rule(&format!("{me}/32"), Some(&description))).send().await {
+        Ok(_) => eprintln!("Let this computer ({me}) through the log store's firewall, on port {port} alone."),
+        Err(e) if e.as_service_error().and_then(aws_sdk_ec2::error::ProvideErrorMetadata::code) == Some("InvalidPermission.Duplicate") => {}
+        Err(e) => return Err(refused("adding its address to the firewall", &aws_sdk_ec2::error::DisplayErrorContext(&e))),
+    }
+    let ranges = group.ip_permissions().iter().filter(|p| p.from_port() == Some(i32::from(port)) && p.to_port() == Some(i32::from(port))).flat_map(|p| p.ip_ranges());
+    for (cidr, added) in ranges.filter_map(|r| Some((r.cidr_ip()?, added_on(r.description()?)?))) {
+        if cidr != format!("{me}/32") && (today - added).num_days() > ALLOWED_DAYS {
+            // Best effort: a rule left over only lets in an address that had been let in.
+            let _ = ec2.revoke_security_group_ingress().group_id(id).ip_permissions(rule(cidr, None)).send().await;
+        }
+    }
+    Ok(me)
+}
+
+/// The day a rule `allow_this_computer` added was added, from its description.
+fn added_on(description: &str) -> Option<chrono::NaiveDate> {
+    chrono::NaiveDate::parse_from_str(description.strip_prefix(ALLOWED_BY_CLI)?, "%Y-%m-%d").ok()
+}
+
+/// This computer's public IPv4 address, as AWS sees it.
+async fn public_address() -> Result<Ipv4Addr> {
+    let body = crate::fetch::Http::new()?.get("https://checkip.amazonaws.com/").await?.context("checkip.amazonaws.com answered nothing")?;
+    let text = String::from_utf8_lossy(&body);
+    text.trim().parse().with_context(|| format!("checkip.amazonaws.com answered {:?}, not an address", text.trim()))
 }
 
 /// A URL query value, percent-encoded.
@@ -249,6 +343,13 @@ mod tests {
     fn query_values_are_encoded() {
         assert_eq!(encode("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
         assert_eq!(encode("atlas-v_1.2~"), "atlas-v_1.2~");
+    }
+
+    #[test]
+    fn only_the_rules_this_added_have_a_day() {
+        assert_eq!(added_on("forkrail CLI, added 2026-12-24"), chrono::NaiveDate::from_ymd_opt(2026, 12, 24));
+        assert_eq!(added_on("ClickHouse HTTPS, tester (CLI)"), None);
+        assert_eq!(added_on("forkrail CLI, added someday"), None);
     }
 
     #[test]

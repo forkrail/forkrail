@@ -66,8 +66,7 @@ pub fn build(dir: &Path, files: &[String], config: Option<&Value>, work: &Path, 
     if package.is_some() && ((install == Install::Always && !installed) || !dir.join("node_modules").is_dir()) {
         log.step(buildlog::INSTALLING);
         let command = config.and_then(|c| c.get("installCommand")).and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| framework::flat_install_command(dir));
-        log.info(&command);
-        buildlog::run(Command::new("sh").arg("-c").arg(&command).current_dir(dir), &format!("`{command}`"), env, log)?;
+        framework::run_install(dir, &command, env, log)?;
     }
     log.step(buildlog::BUILDING);
     let module_package = package.as_ref().and_then(|p| p.get("type")).and_then(Value::as_str) == Some("module");
@@ -159,7 +158,7 @@ pub fn entry_source(files: &[String], module_package: bool) -> String {
 }
 
 /// The npm packages an esbuild metafile's inputs import (bare names, not Node's own modules).
-fn external_packages(meta: &Path) -> Result<BTreeSet<String>> {
+pub(crate) fn external_packages(meta: &Path) -> Result<BTreeSet<String>> {
     let text = std::fs::read_to_string(meta).with_context(|| format!("reading {}", meta.display()))?;
     let meta: Value = serde_json::from_str(&text).context("esbuild's metafile isn't JSON")?;
     let mut out = BTreeSet::new();
@@ -249,10 +248,17 @@ fn resolve(dir: &Path, from: &str, name: &str) -> Option<String> {
 }
 
 /// Whether a project file goes in the package: anything outside `node_modules`, and inside it only
-/// what's in one of `dirs` (from `package_dirs`).
+/// what's in one of `dirs` (from `package_dirs`), or in a folder a tool generated there, which no
+/// package names as a dependency (Prisma's client, `.prisma/client`); not the tools' own `.bin`
+/// links and caches.
 pub fn keeps(rel: &str, dirs: &BTreeSet<String>) -> bool {
-    if !rel.starts_with("node_modules/") {
+    let Some(inside) = rel.strip_prefix("node_modules/") else {
         return true;
+    };
+    if let Some((folder, _)) = inside.split_once('/')
+        && folder.starts_with('.')
+    {
+        return ![".bin", ".cache", ".vite", ".vite-temp"].contains(&folder);
     }
     // The longest folder at or above the file is enough: `dirs` holds whole packages.
     let mut at = rel;
@@ -357,6 +363,12 @@ mod tests {
         assert!(!keeps("node_modules/vite/package.json", &dirs));
         assert!(!keeps("node_modules/b/package.json", &dirs), "only the copy a uses");
         assert!(!keeps("node_modules/.package-lock.json", &dirs));
+        // What a tool generated (Prisma's client), not the tools' links and caches.
+        assert!(keeps("node_modules/.prisma/client/index.js", &dirs));
+        assert!(keeps("node_modules/.prisma/client/libquery_engine-linux-arm64-openssl-3.0.x.so.node", &dirs));
+        assert!(!keeps("node_modules/.bin/tsc", &dirs));
+        assert!(!keeps("node_modules/.cache/babel-loader/x.json", &dirs));
+        assert!(!keeps("node_modules/.vite/deps/x.js", &dirs));
     }
 
     #[test]

@@ -214,6 +214,7 @@ pub async fn add(
                 redirect: redirect.clone(),
                 branch: branch.clone(),
                 checked_at: None,
+                unknown: Default::default(),
             };
             routes.domains.insert(domain.clone(), entry);
             repoint(&mut routes, &domain, p.production.as_deref(), &settings)?;
@@ -670,6 +671,7 @@ mod tests {
             created: None,
             skew_id: None,
             next: None,
+            unknown: Default::default(),
         };
         routes.deployments.insert("prod1".into(), d("shop"));
         routes.deployments.insert("prev2".into(), d("shop"));

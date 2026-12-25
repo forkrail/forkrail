@@ -437,9 +437,10 @@ cache_state() {
 # behavior (or on a behavior for PATH alone, to try it), in place of AWS's CachingDisabled. The
 # routers decide what is kept and for how long (crates/router/src/edge_cache.rs): with
 # FORKRAIL_EDGE_CACHE set, every answer through CloudFront either carries the s-maxage it may be
-# kept for or is marked private. A router WITHOUT it leaves the apps' own headers for CloudFront
-# to read, which stores far more than a router would let it (a browser's max-age, an answer that
-# sets a cookie): so every router first, then this; and to go back, this off first.
+# kept for or is marked private. A router without it marks every answer private, so CloudFront
+# keeps nothing it answers (routers built before that left the apps' own headers for CloudFront to
+# read, which stores far more than a router would let it: a browser's max-age, an answer that sets
+# a cookie). Every router first, then this; and to go back, this off first.
 # Errors: CloudFront keeps a 404 or a 5xx for 10 seconds whatever it says, unless the
 # distribution says 0 for each status, which `on` does (a 404 or 410 an app wants kept still is,
 # by its s-maxage). `off` for the last behavior that kept anything takes those entries away again.
@@ -518,7 +519,7 @@ cmd_cache() {
       echo "  AWS_REGION=$region deploy/aws/test-env.sh router-env FORKRAIL_EDGE_CACHE=<all|project,project>"
     done <<<"$(routers 2>/dev/null || true)"
     [ -n "$listed" ] || echo "  AWS_REGION=<each router's region> deploy/aws/test-env.sh router-env FORKRAIL_EDGE_CACHE=<all|project,project>"
-    echo "One without it leaves CloudFront to store by the apps' own headers, which no router has checked."
+    echo "One without it has nothing kept (an older router build leaves CloudFront to store by the apps' own headers)."
     confirm "every router has it, and CloudFront may keep what they say${path:+ under $path}?"
   else
     confirm "have CloudFront keep nothing${path:+ under $path} again?"

@@ -101,6 +101,20 @@ pub fn prefix(version: &str, sha256: &str) -> String {
 /// Copies the release at `url` (SHA-256 `sha256`, version `version`) into the account. Errors are
 /// one line: the installer copies the release itself then.
 pub async fn copy(cx: &Cx, url: &str, version: &str, sha256: &str) -> Result<Copied, String> {
+    let started = start(cx, url, version, sha256).await?;
+    finish(cx, &started, None).await.map(|copied| copied.expect("no deadline"))
+}
+
+/// A copy the account was asked for: where its files go, and its status object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Started {
+    pub prefix: String,
+    pub status_key: String,
+}
+
+/// Asks the account to copy the release at `url` (SHA-256 `sha256`, version `version`): the copier
+/// function is made or updated, then started. [`finish`] waits for it.
+pub async fn start(cx: &Cx, url: &str, version: &str, sha256: &str) -> Result<Started, String> {
     let s3 = aws_sdk_s3::Client::new(&cx.config);
     let bucket = cx.bucket();
     let key = code_key();
@@ -126,18 +140,32 @@ pub async fn copy(cx: &Cx, url: &str, version: &str, sha256: &str) -> Result<Cop
     cx.call("release", "starting the copy in your account", || lambda.invoke().function_name(&function).invocation_type(InvocationType::Event).payload(Blob::new(payload.clone())).send().map_err_text())
         .await
         .map_err(|p| p.said)?;
-
-    let watched = watch(cx, &s3, &bucket, &status_key).await;
-    let _ = s3.delete_object().bucket(&bucket).key(&status_key).send().await;
-    let status = watched?;
-    Ok(Copied { prefix, files: status.files, image_digest: status.image_digest })
+    Ok(Started { prefix, status_key })
 }
 
-/// Reads the copy's status until it's done or failed, saying its lines as they come.
-async fn watch(cx: &Cx, s3: &aws_sdk_s3::Client, bucket: &str, key: &str) -> Result<Status, String> {
+/// Waits for the copy `started` until it's done or failed, or, with `until`, until then: `None`
+/// when it's still going (the status object stays for the next look).
+pub async fn finish(cx: &Cx, started: &Started, until: Option<Instant>) -> Result<Option<Copied>, String> {
+    let s3 = aws_sdk_s3::Client::new(&cx.config);
+    let bucket = cx.bucket();
+    let watched = watch(cx, &s3, &bucket, &started.status_key, until).await;
+    if matches!(watched, Ok(None)) {
+        return Ok(None);
+    }
+    let _ = s3.delete_object().bucket(&bucket).key(&started.status_key).send().await;
+    let status = watched?.expect("not None");
+    Ok(Some(Copied { prefix: started.prefix.clone(), files: status.files, image_digest: status.image_digest }))
+}
+
+/// Reads the copy's status until it's done or failed, saying its lines as they come; `None` once
+/// `until` comes first.
+async fn watch(cx: &Cx, s3: &aws_sdk_s3::Client, bucket: &str, key: &str, until: Option<Instant>) -> Result<Option<Status>, String> {
     let started = Instant::now();
     let (mut said, mut beat, mut moved) = (0usize, 0u64, Instant::now());
     loop {
+        if until.is_some_and(|until| Instant::now() + EVERY >= until) {
+            return Ok(None);
+        }
         tokio::time::sleep(EVERY).await;
         let status = match s3.get_object().bucket(bucket).key(key).send().await {
             Ok(out) => match out.body.collect().await {
@@ -164,7 +192,7 @@ async fn watch(cx: &Cx, s3: &aws_sdk_s3::Client, bucket: &str, key: &str) -> Res
                         if let Some(secs) = status.secs {
                             cx.report.note(format!("     Your account copied forkrail in {secs} seconds."));
                         }
-                        return Ok(status);
+                        return Ok(Some(status));
                     }
                     "failed" => return Err(status.error.unwrap_or_else(|| "the copy failed".into())),
                     _ => {}

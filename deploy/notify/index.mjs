@@ -38,7 +38,7 @@ import { CreateEmailIdentityCommand, GetAccountCommand, GetEmailIdentityCommand,
 import { ChangeMessageVisibilityCommand, SQSClient, SendMessageCommand } from '@aws-sdk/client-sqs'
 import { marshall, unmarshall } from '@aws-sdk/util-dynamodb'
 
-import { MAX_DELAY_S, NOTIFIED, ONCE_A_MONTH, TIMEOUT_MS, allows, email, fromHeader, holdFor, isPublicAddress, message, nextTry, recipients, sign, urlProblem, wants } from './lib.mjs'
+import { GROUP_MS, MAX_DELAY_S, NOTIFIED, ONCE_A_MONTH, TIMEOUT_MS, allows, email, fromHeader, groupKey, holdFor, isPublicAddress, message, nextTry, recipients, sign, urlProblem, wants, withMissed } from './lib.mjs'
 
 const TABLE = process.env.WEB_TABLE || 'forkrail-web'
 const QUEUE_URL = process.env.EVENTS_QUEUE_URL || ''
@@ -272,6 +272,41 @@ async function members() {
   return rows.map((m) => ({ id: m.id, role: m.role, login: login.get(m.id) ?? null }))
 }
 
+/**
+ * Whether `user` is emailed this failure of `project` (lib.mjs GROUP_MS): `{send: true, missed}`
+ * with how many failed since the last email, or `{send: false}` if one went out less than GROUP_MS
+ * ago, and this one is counted for the next. A conditional write decides it, so two failures at
+ * once send one email.
+ */
+async function failureEmail(user, project) {
+  const key = groupKey(user, project)
+  if (!key) return { send: true, missed: 0 }
+  const now = Date.now()
+  const ttl = Math.ceil(now / 1000) + 3 * DAY_S
+  try {
+    const out = await db.send(new UpdateItemCommand({
+      TableName: TABLE,
+      Key: marshall(key),
+      UpdateExpression: 'SET #at = :now, #missed = :zero, #ttl = :ttl',
+      ConditionExpression: 'attribute_not_exists(#at) OR #at < :since',
+      ExpressionAttributeNames: { '#at': 'at', '#missed': 'missed', '#ttl': 'ttl' },
+      ExpressionAttributeValues: marshall({ ':now': now, ':zero': 0, ':ttl': ttl, ':since': now - GROUP_MS }),
+      ReturnValues: 'ALL_OLD',
+    }))
+    return { send: true, missed: Number(out.Attributes?.missed?.N ?? 0) }
+  } catch (e) {
+    if (e.name !== 'ConditionalCheckFailedException') throw e
+  }
+  await db.send(new UpdateItemCommand({
+    TableName: TABLE,
+    Key: marshall(key),
+    UpdateExpression: 'ADD #missed :one SET #ttl = :ttl',
+    ExpressionAttributeNames: { '#missed': 'missed', '#ttl': 'ttl' },
+    ExpressionAttributeValues: marshall({ ':one': 1, ':ttl': ttl }),
+  }))
+  return { send: false }
+}
+
 /** Tell the people `event` concerns: in the bell, and by email where they and the team allow it. */
 async function notifyPeople(event) {
   const what = message(event, DASHBOARD)
@@ -290,7 +325,13 @@ async function notifyPeople(event) {
       config ??= (await emailConfig()) ?? false
       if (!config) continue
       try {
-        await send(config, p.email, email({ ...what, settings: DASHBOARD ? `${DASHBOARD}/account/notifications` : null }))
+        // A project's failures: one email per person every GROUP_MS, the rest in the bell.
+        const grouped = what.type === 'deployment_failed' ? await failureEmail(id, what.project) : { send: true, missed: 0 }
+        if (!grouped.send) {
+          console.log(JSON.stringify({ email_skipped: event.id, user: id, type: what.type, why: 'grouped' }))
+          continue
+        }
+        await send(config, p.email, email({ ...withMissed(what, grouped.missed), settings: DASHBOARD ? `${DASHBOARD}/account/notifications` : null }))
       } catch (e) {
         console.log(JSON.stringify({ email_failed: event.id, user: id, error: said(e) }))
       }

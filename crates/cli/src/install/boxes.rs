@@ -18,6 +18,11 @@ pub const IMAGE_PARAM: &str = "/aws/service/ami-amazon-linux-latest/al2023-ami-k
 pub const CLICKHOUSE_VERSION: &str = "26.8.9.10";
 
 /// The scripts and files the machines' setup uses, by the name they get on the machine.
+///
+/// A change to the log server's tables that isn't safe to run again (schema.sql's are) is a
+/// migration, added here as `("migration-NNNN-what.sql", include_str!(...
+/// "deploy/aws/clickhouse/migrations/NNNN-what.sql"))`, the next number: analytics.sh runs each
+/// once, in order, on new installs and on upgrades.
 pub const ANALYTICS_FILES: &[(&str, &str)] = &[
     ("analytics.sh", include_str!("../../../../deploy/install/box/analytics.sh")),
     ("config.xml", include_str!("../../../../deploy/aws/clickhouse/config.xml")),
@@ -227,5 +232,21 @@ mod tests {
                 assert!(body.starts_with("#!/bin/bash") || body.starts_with("# "), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn migrations_are_numbered_in_order() {
+        let numbers: Vec<u32> = ANALYTICS_FILES
+            .iter()
+            .filter_map(|(name, _)| name.strip_prefix("migration-"))
+            .map(|rest| {
+                assert!(rest.ends_with(".sql") && rest.as_bytes().get(4) == Some(&b'-'), "migration-{rest}: migration-NNNN-what.sql");
+                rest[..4].parse().unwrap_or_else(|_| panic!("migration-{rest}: four digits"))
+            })
+            .collect();
+        let expected: Vec<u32> = (1..=numbers.len() as u32).collect();
+        assert_eq!(numbers, expected, "migrations are numbered from 0001, one after another, in order");
+        let script = ANALYTICS_FILES.iter().find(|(n, _)| *n == "analytics.sh").unwrap().1;
+        assert!(script.contains("migration-[0-9][0-9][0-9][0-9]-*.sql"), "analytics.sh runs what's named so");
     }
 }

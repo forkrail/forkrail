@@ -71,6 +71,12 @@ pub struct Job {
     pub log_endpoint: Option<String>,
     pub order_url: String,
     pub source_url: String,
+    /// The same source's other copy, read when `source_url` finds nothing: a source with nothing
+    /// the dashboard's copy leaves out is kept once, as that copy (`stored_source`), and publishing
+    /// a build of it may have deleted the upload since this job was made. None from a forkrail
+    /// before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_fallback_url: Option<String>,
     /// Read every few seconds to see a cancel: the deployment's record as it was canceled
     /// (`state/deployments/<id>.cancel`), missing until then. The builder has no rights of its
     /// own, and the record itself may be in the install's table, out of a URL's reach.
@@ -149,6 +155,11 @@ pub struct Outcome {
     /// (`build::OutOfMemory`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub out_of_memory: bool,
+    /// The build used the target's own dependencies' cache as it was, with nothing new to write:
+    /// control copies it onto itself, so the bucket's rule that deletes a cache 7 days after it
+    /// was written counts from this build (cache.rs).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_used: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,13 +242,27 @@ impl Zipped {
 /// sent.
 async fn put_source(ctx: &Ctx, zipped: &Zipped, project: &str) -> Result<bool> {
     let key = upload_key(project, &zipped.archive.sha256);
-    if ctx.store.exists(&key).await? {
+    if stored_source(ctx, project, &zipped.archive.sha256).await?.is_some() {
         return Ok(false);
     }
     let kms = ctx.env_key(&ctx.install.home_region).await?;
     let body = ByteStream::from_path(&zipped.path).await.context("reading the zipped source")?;
     ctx.store.put_sealed(&key, body, "application/zip", &kms).await?;
     Ok(true)
+}
+
+/// Where `project`'s source zip with the SHA-256 `sha256` is kept, if it is: the upload a remote
+/// build reads (`uploads/`, sealed under the env key, since it may hold a committed `.env`), or else
+/// the dashboard's copy of the same bytes (`sources/`). A source that holds nothing the dashboard's
+/// copy leaves out zips to the very same bytes as that copy, so once a build of it is published its
+/// upload goes and the one copy serves both (publish.rs `keep_one_source`).
+pub(crate) async fn stored_source(ctx: &Ctx, project: &str, sha256: &str) -> Result<Option<String>> {
+    for key in [upload_key(project, sha256), source::archive_key(project, sha256)] {
+        if ctx.store.exists(&key).await? {
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
 }
 
 /// What a deploy says first: the project, where it goes and what it is.
@@ -276,7 +301,7 @@ pub async fn upload_url(ctx: &Ctx, project: &str, sha256: &str, bytes: u64) -> R
         bail!("a source of {bytes} bytes zipped: from 1 byte to {} MB", MAX_UPLOAD_ZIP_BYTES >> 20);
     }
     let key = upload_key(project, sha256);
-    if ctx.store.exists(&key).await? {
+    if stored_source(ctx, project, sha256).await?.is_some() {
         return Ok(UploadUrl { exists: true, url: None, headers: Vec::new() });
     }
     let kms = ctx.env_key(&ctx.install.home_region).await?;
@@ -415,9 +440,8 @@ pub async fn start(ctx: &Ctx, s: Start) -> Result<Started> {
     if s.publish.skip_domain && s.target != Target::Production {
         bail!("--skip-domain is for production deployments");
     }
-    let source_key = upload_key(&s.project, &s.upload.value().sha256);
-    if !ctx.store.exists(&source_key).await? {
-        bail!("no source at {source_key}: upload it first");
+    if stored_source(ctx, &s.project, &s.upload.value().sha256).await?.is_none() {
+        bail!("no source at {}: upload it first", upload_key(&s.project, &s.upload.value().sha256));
     }
     let reserved = reserve(
         ctx,
@@ -496,7 +520,7 @@ pub async fn reserve(ctx: &Ctx, r: Reserve) -> Result<Reserved> {
 /// was canceled meanwhile, nothing is sent. A failure to send is recorded on the deployment.
 pub async fn launch(ctx: &Ctx, r: &Reserved, s: Start) -> Result<Launched> {
     let id = &r.id;
-    let source_key = upload_key(&s.project, &s.upload.value().sha256);
+    let source_key = stored_source(ctx, &s.project, &s.upload.value().sha256).await?.unwrap_or_else(|| upload_key(&s.project, &s.upload.value().sha256));
     let updated = ctx
         .store
         .update::<DeploymentRecord, _>(&state::deployment_key(id), |current| {
@@ -604,6 +628,11 @@ async fn job_for(ctx: &Ctx, project: &str, target: Target, dashboard: Option<&st
         log_endpoint: track::endpoint_url(dashboard, id),
         order_url: ctx.store.presign_get(&order_key, URL_TTL).await?,
         source_url: ctx.store.presign_get(source_key, URL_TTL).await?,
+        // `uploads/<project>/<sha>.zip`'s other copy is `sources/<project>/<sha>.zip`.
+        source_fallback_url: match source_key.strip_prefix("uploads/") {
+            Some(rest) => Some(ctx.store.presign_get(&format!("sources/{rest}"), URL_TTL).await?),
+            None => None,
+        },
         record_url: ctx.store.presign_get(&cancel_key(id), URL_TTL).await?,
         output_url: ctx.store.presign_put(&build_key(project, id, OUTPUT_FILE), URL_TTL).await?,
         log_url: ctx.store.presign_put(&track::log_key(project, id), URL_TTL).await?,
@@ -623,11 +652,23 @@ async fn job_for(ctx: &Ctx, project: &str, target: Target, dashboard: Option<&st
 /// No build for a paused project (spend protection: its budget or the install's is reached, or a
 /// person paused it): a build costs too, and the routers would serve nothing of it.
 async fn refuse_paused(ctx: &Ctx, project: &str) -> Result<()> {
-    let routes = ctx.store.get::<forkrail_common::routes::Routes>(state::ROUTES_KEY).await?.map(|(r, _)| r).unwrap_or_default();
-    if routes.projects.get(project).and_then(|p| p.spend.as_ref()).is_some_and(|s| s.paused.is_some()) {
-        bail!("{project} is paused (spend protection), so nothing of it builds: raise the budget and resume it first (Settings → Spend, or `forkrail spend resume {project}`)");
+    match paused_why(ctx, project).await? {
+        Some(why) => bail!(why),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Why nothing of `project` builds, if it's paused.
+pub(crate) async fn paused_why(ctx: &Ctx, project: &str) -> Result<Option<String>> {
+    let routes = ctx.store.get::<forkrail_common::routes::Routes>(state::ROUTES_KEY).await?.map(|(r, _)| r).unwrap_or_default();
+    Ok(why_paused(&routes, project))
+}
+
+pub(crate) fn why_paused(routes: &forkrail_common::routes::Routes, project: &str) -> Option<String> {
+    if !crate::spend::is_paused(routes, project) {
+        return None;
+    }
+    Some(format!("{project} is paused (spend protection), so nothing of it builds: raise the budget and resume it first (Settings → Spend, or `forkrail spend resume {project}`)"))
 }
 
 /// The longest a builder runs (deploy/install/builder.yaml's `Timeout`, 900 s), with a minute
@@ -895,7 +936,8 @@ pub(crate) const AGAIN: &str = "The build ran out of the builder's memory: build
 /// builds start on the large builder (`Project::large_builds`).
 async fn again_large(ctx: &Ctx, job: &Job, rec: &DeploymentRecord) -> Result<String> {
     let id = job.id.clone();
-    let source = rec.upload.as_ref().map(|u| upload_key(&job.project, &u.value().sha256)).context("its source isn't recorded")?;
+    let upload = rec.upload.as_ref().context("its source isn't recorded")?;
+    let source = stored_source(ctx, &job.project, &upload.value().sha256).await?.unwrap_or_else(|| upload_key(&job.project, &upload.value().sha256));
     let key = state::deployment_key(&id);
     let moved = |to: &'static str, from: &'static str| {
         let id = id.clone();
@@ -979,6 +1021,13 @@ async fn ended_with(ctx: &Ctx, job: &Job, rec: &DeploymentRecord, outcome: &Outc
             Ok(format!("built, but canceled first ({timings})"))
         }
         Ending::Built if status.in_progress() => {
+            if outcome.cache_used {
+                let key = cache_key(&job.project, rec.target.as_str());
+                if let Err(e) = ctx.store.touch(&key).await {
+                    // At worst the cache goes a week after it was written, and a build makes it again.
+                    eprintln!("warning: noting the build cache's use: {e:#}");
+                }
+            }
             publish_built(ctx, job, rec, outcome).await?;
             Ok(format!("published ({timings})"))
         }
@@ -1044,6 +1093,7 @@ async fn publish_built(ctx: &Ctx, job: &Job, rec: &DeploymentRecord, outcome: &O
             skip_domain: order.publish.skip_domain || newer.is_some(),
             same_source: order.publish.same_source,
             redeploy_of: order.publish.redeploy_of.clone(),
+            no_cache: order.no_cache,
         };
         publish::publish(ctx, &dest, Files::Folder(&out), &build, &opts, started).await
     };
@@ -1245,6 +1295,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_paused_project_is_told_why_nothing_builds() {
+        use forkrail_common::routes::{ProjectRouting, ProjectSpend, Routes, SpendPause};
+        let mut routes = Routes::default();
+        let pause = SpendPause { at: "2026-12-23T09:00:00Z".into(), reason: "project_budget".into(), ..Default::default() };
+        routes.projects.insert("shop".into(), ProjectRouting { spend: Some(ProjectSpend { paused: Some(pause), ..Default::default() }), ..Default::default() });
+        routes.projects.insert("blog".into(), ProjectRouting { spend: Some(ProjectSpend::default()), ..Default::default() });
+        // What a deploy, a push and a deploy hook are told: the reason and how to go on.
+        let why = why_paused(&routes, "shop").expect("paused");
+        assert!(why.starts_with("shop is paused (spend protection)") && why.contains("forkrail spend resume shop"), "{why}");
+        assert_eq!((why_paused(&routes, "blog"), why_paused(&routes, "none")), (None, None));
+    }
+
+    #[test]
     fn why_a_builder_stopped() {
         assert!(stopped("EventAgeExceeded", None, false).contains("no builder was free"));
         let oom = json!({"errorType": "Runtime.OutOfMemory", "errorMessage": "RequestId: x Error: Runtime exited with error: signal: killed"});
@@ -1324,9 +1387,11 @@ mod tests {
             log_kept: true,
             timings: Timings { queued_ms: 30, fetch_ms: 120, build_ms: 30_000, restore_ms: 900, ..Default::default() },
             out_of_memory: true,
+            cache_used: false,
         };
         let back: Outcome = serde_json::from_value(serde_json::to_value(&outcome).unwrap()).unwrap();
-        assert_eq!((back.ending, back.lines, back.error.unwrap().step.as_deref(), back.out_of_memory), (Ending::Failed, 42, Some("Building"), true));
+        assert_eq!((back.ending, back.lines, back.error.unwrap().step.as_deref(), back.out_of_memory, back.cache_used), (Ending::Failed, 42, Some("Building"), true, false));
+        assert!(serde_json::to_value(&outcome).unwrap().get("cache_used").is_none(), "said only when it's so");
         assert_eq!(back.timings.restore_ms, 900);
         assert_eq!(serde_json::to_value(Ending::Built).unwrap(), json!("built"));
         assert_eq!(serde_json::from_value::<Ending>(json!("skipped")).unwrap(), Ending::Skipped);

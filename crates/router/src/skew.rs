@@ -261,6 +261,7 @@ mod tests {
             created: age_s.map(|a| NOW - a),
             skew_id: None,
             next: None,
+            unknown: Default::default(),
         }
     }
 

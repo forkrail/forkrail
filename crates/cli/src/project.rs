@@ -61,7 +61,7 @@ pub struct Change {
 
 /// forkrail's own roles, which no project may run as (the dashboard's is the dashboard
 /// project's; the image optimizer's are `forkrail-image-<region>`).
-const INTERNAL_ROLES: [&str; 11] = [
+const INTERNAL_ROLES: [&str; 13] = [
     "forkrail-control",
     "forkrail-router",
     "forkrail-notify",
@@ -73,6 +73,8 @@ const INTERNAL_ROLES: [&str; 11] = [
     "forkrail-retention",
     "forkrail-scheduler",
     "forkrail-spend-backstop",
+    "forkrail-upgrade",
+    "forkrail-upgrade-check",
 ];
 
 impl Change {
@@ -531,6 +533,11 @@ async fn remove_everything(
     crate::edge::drop_projects(ctx, &[project.to_owned()].into()).await?;
     out.schedules = schedules::delete_group(ctx, project).await?;
     out.env_vars = Secrets::new(ctx).delete_project(project).await?;
+    // Its code cache's layer versions: a new project of the same name starts without them (its
+    // deployments' own go below, once their records have).
+    if let Err(e) = crate::codecache::forget(ctx, project).await {
+        crate::deploy::warn(&format!("{project}'s code cache is left for `forkrail sweep`: {e:#}"));
+    }
     let function = function_name(project);
     for region in regions {
         if ctx.lambda_in(region).delete_function(&function, project).await.with_context(|| format!("in {region}"))? {
@@ -540,6 +547,9 @@ async fn remove_everything(
     for id in ids {
         ctx.store.delete(&state::deployment_key(id)).await?;
         ctx.store.delete(&cancel_key(id)).await?;
+    }
+    if let Err(e) = crate::codecache::forget_live(ctx, project, &regions.iter().cloned().collect::<Vec<_>>()).await {
+        crate::deploy::warn(&format!("{project}'s deployments' code caches are left: {e:#}"));
     }
     for key in records.iter().filter_map(|r| r.log.as_ref().and_then(|l| l.kept.clone())) {
         ctx.store.delete(&key).await?;
@@ -609,11 +619,24 @@ mod tests {
         assert!(Change { max_duration_s: Some(Some(901)), ..Default::default() }.check().is_err());
         assert!(Change { role: Some(Some("forkrail-dashboard".into())), ..Default::default() }.check().is_ok());
         assert!(Change { role: Some(Some("no spaces".into())), ..Default::default() }.check().is_err());
-        for internal in ["forkrail-notify", "arn:aws:iam::123456789012:role/forkrail-builder", "forkrail-image-us-east-1"] {
+        for internal in ["forkrail-notify", "arn:aws:iam::123456789012:role/forkrail-builder", "forkrail-image-us-east-1", "forkrail-upgrade", "arn:aws:iam::123456789012:role/forkrail-upgrade-check"] {
             assert!(Change { role: Some(Some(internal.into())), ..Default::default() }.check().is_err(), "{internal}");
         }
         assert!(Change { egress: Some(vec!["Analytics".into()]), ..Default::default() }.check().is_err());
         assert!(Change::default().is_empty());
+    }
+
+    #[test]
+    fn control_never_passes_the_roles_projects_may_not_run_as() {
+        // The CLI refuses them for a project, and control's own IAM refuses passing them at all
+        // (but the scheduler's, which control passes to EventBridge Scheduler).
+        let template = include_str!("../../../deploy/install/control.yaml");
+        let deny = template.split("Sid: NeverPassOwnRoles").nth(1).expect("control.yaml denies passing forkrail's roles");
+        let deny = deny.split("- Sid:").next().unwrap();
+        for role in INTERNAL_ROLES.iter().filter(|r| **r != "forkrail-scheduler") {
+            assert!(deny.contains(&format!(":role/{role}\n")), "control.yaml's NeverPassOwnRoles misses {role}");
+        }
+        assert!(deny.contains(":role/forkrail-image-*"));
     }
 
     #[test]

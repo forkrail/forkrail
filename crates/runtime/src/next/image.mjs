@@ -66,10 +66,18 @@ export function createImages({ distDir, require, handle, render404 }) {
             if (innerReq.url === req.url) throw new Error('Invariant attempted to optimize _next/image itself');
             await handle(innerReq, innerRes);
           };
+          // Next 16.5 changed two signatures (its `getImageOptimizerTransformOptions` came with
+          // them): a local source is fetched with the images config, which it now follows
+          // redirects by, and the optimizer takes the transform options instead of the whole
+          // config. Each line's own calls, as its `next-server.ts` makes them.
+          const since165 = typeof optimizer.getImageOptimizerTransformOptions === 'function';
           const upstream = params.isAbsolute
             ? await optimizer.fetchExternalImage(params.href, config.dangerouslyAllowLocalIP, config.maximumResponseBody, config.maximumRedirects)
-            : await optimizer.fetchInternalImage(params.href, req, res, config.maximumResponseBody, inner);
-          const { buffer, contentType, maxAge, upstreamEtag, etag } = await optimizer.imageOptimizer(upstream, params, nextConfig, { isDev: false, previousCacheEntry });
+            : since165
+              ? await optimizer.fetchInternalImage(params.href, req, res, inner, config)
+              : await optimizer.fetchInternalImage(params.href, req, res, config.maximumResponseBody, inner);
+          const transform = since165 ? optimizer.getImageOptimizerTransformOptions(nextConfig) : nextConfig;
+          const { buffer, contentType, maxAge, upstreamEtag, etag } = await optimizer.imageOptimizer(upstream, params, transform, { isDev: false, previousCacheEntry });
           return { value: { kind: 'IMAGE', buffer, etag, extension: image.getExtension(contentType), upstreamEtag }, cacheControl: { revalidate: maxAge, expire: undefined } };
         },
         { routeKind: 'IMAGE', incrementalCache: image.cache, isFallback: false },

@@ -4,13 +4,15 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+base64 = "0.23.1"
 bytes = "1.12.1"
-forkrail-common = { version = "0.1.0", path = "../common", features = ["envfile"] }
+forkrail-common = { version = "0.1.0", path = "../common", features = ["envfile", "codecache"] }
 http-body-util = { version = "0.1.5", features = ["channel"] }
 hyper = { version = "1.12.0", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
 lambda_runtime = "1.5.0"
 libc = "0.2.191"
+ring = "0.17.14"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "logging"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

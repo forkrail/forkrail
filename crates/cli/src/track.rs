@@ -128,6 +128,8 @@ async fn insert(ctx: &Ctx, dest: &Destination, id: &str, how: Begin) -> Result<(
         reads_sealed_env: false,
         app_aws_keys: false,
         system_env: false,
+        no_cache: false,
+        seq: 0,
         env_keys: how.env.keys().cloned().collect(),
         hosts: hosts_for(&dest.project, id, &dest.settings.base_domain, false),
         config: None,
@@ -158,6 +160,7 @@ async fn insert(ctx: &Ctx, dest: &Destination, id: &str, how: Begin) -> Result<(
         outline: None,
         next: None,
         next_router: None,
+        unknown: Default::default(),
     };
     if !ctx.store.create(&state::deployment_key(id), &record).await? {
         bail!("a deployment {id} exists already; try again for a new id");

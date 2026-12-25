@@ -1,4 +1,4 @@
-import type { AnalyticsProps } from './index'
+import type { AnalyticsProps } from './index.js'
 
 /** The Nuxt module: add '@forkrail/analytics/nuxt' to `modules`; options go under `analytics`. */
 declare const module: any

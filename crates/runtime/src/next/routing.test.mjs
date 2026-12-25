@@ -29,6 +29,7 @@ import {
   untrusted,
   versionVerdict,
   withRsc,
+  prerenderSpelling,
   urlSpelling,
 } from './routing.mjs';
 
@@ -183,7 +184,9 @@ test('an output is found through a prerendered path of it, and routing knows tho
   for (const name of ['/', '/index', '/blog/first', '/blog/first/', '/something/', '/_next/data/B/something.json', '/logo.svg']) assert.ok(names.includes(name), name);
   // A file's address never ends in a slash.
   assert.ok(!names.includes('/logo.svg/'));
-  assert.ok(!routablePathnames({ ...manifest, trailingSlash: false }).includes('/something/'));
+  // Without `trailingSlash` too: where no redirect takes the slash off, Next's server serves
+  // `/something/` as `/something`.
+  assert.ok(routablePathnames({ ...manifest, trailingSlash: false }).includes('/something/'));
 });
 
 test("a redirect on the visitor's origin is a path, elsewhere a whole URL", () => {
@@ -231,6 +234,10 @@ test("the RSC cache-busting parameter is the hash Next's client computes", async
   assert.deepEqual(await rscHash({}), { hash: '', legacy: '' });
   // A prefetch value Next doesn't know counts as none.
   assert.deepEqual(await rscHash({ 'next-router-prefetch': '9' }), { hash: '', legacy: '' });
+  // Each kind Next 16.5's client sends, with the `_rsc` it computed for a bare prefetch of a page
+  // (2026-12-12, prefetch-app-shell on 16.5.1): 4 is 16.5's runtime navigation prefetch.
+  const kinds = { 1: 'HEAvJdHAQJrUAe2K', 2: 'gO6pH-93hUwkIF31', 3: 'Ui4g2KKTT-CAh2it', 4: 'j6kuyIKuzW4rKFR5' };
+  for (const [kind, hash] of Object.entries(kinds)) assert.equal((await rscHash({ 'next-router-prefetch': kind })).hash, hash, kind);
   const a = await rscHash({ 'next-router-state-tree': 'x', 'next-url': '/a' });
   const b = await rscHash({ 'next-router-state-tree': 'x', 'next-url': '/b' });
   assert.notEqual(a.hash, b.hash);
@@ -256,6 +263,9 @@ test('only verified release lines are served by this server', () => {
   assert.equal(versionVerdict('16.5.0', verified).ok, false);
   assert.equal(versionVerdict('16.3.9', verified).ok, false);
   assert.equal(versionVerdict('17.0.0', verified).ok, false);
+  // 16.5 passed the suite with 0e41f16, b9e3ec1 and 5cac8a6; a later line waits for its own run.
+  assert.deepEqual(versionVerdict('16.5.1', ['16.4', '16.5']), { ok: true, minor: '16.5' });
+  assert.equal(versionVerdict('16.6.0', ['16.4', '16.5']).ok, false);
   // A prerelease of a verified line is still not verified.
   assert.equal(versionVerdict('16.4.0-canary.48', verified).ok, false);
   assert.equal(versionVerdict('16.4.7-rc.1', verified).ok, false);
@@ -284,6 +294,12 @@ test("a static file's name as a URL spells it", () => {
   assert.equal(urlSpelling('/another.txt'), '/another.txt');
   assert.equal(urlSpelling('/report 2024.pdf'), '/report%202024.pdf');
   assert.equal(urlSpelling('/café.txt'), '/caf%C3%A9.txt');
+  assert.equal(prerenderSpelling('/closed/hello world'), '/closed/hello%20world');
+  assert.equal(prerenderSpelling('/closed/100%'), '/closed/100%25');
+  assert.equal(prerenderSpelling('/closed/literal%20value'), '/closed/literal%2520value');
+  // An encoded slash the build kept in the name stays one.
+  assert.equal(prerenderSpelling('/open/a%2Fb c'), '/open/a%2Fb%20c');
+  assert.equal(prerenderSpelling('/plain'), '/plain');
   assert.equal(urlSpelling('/100%.txt'), '/100%25.txt');
   // Next's own chunk names keep their brackets, as browsers send them.
   assert.equal(urlSpelling('/_next/static/chunks/app/[slug]/page-1a2b.js'), '/_next/static/chunks/app/[slug]/page-1a2b.js');

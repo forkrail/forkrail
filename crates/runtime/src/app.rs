@@ -35,6 +35,7 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -43,8 +44,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use forkrail_common::{
-    APP_ERROR_HEADER, FUNCTION_HEADER, LOCAL_PAYLOAD_ENV, RETRY_APP_CONNECTION, RETRY_APP_EXITED, RETRY_HEADER, strip_hop_by_hop,
+    APP_ERROR_HEADER, CRASHED_HEADER, FUNCTION_HEADER, LOCAL_PAYLOAD_ENV, RETRY_APP_CONNECTION, RETRY_APP_EXITED, RETRY_HEADER,
+    strip_hop_by_hop,
 };
+use forkrail_common::install::ROLE_KEY_VARS;
 use http_body_util::{BodyExt, Empty};
 use http_body_util::combinators::BoxBody;
 use hyper::body::Incoming;
@@ -227,7 +230,15 @@ impl Supervisor {
             return Ok(app.clone());
         }
         *current = None;
-        let app = Arc::new(UserApp::start(&self.config).await?);
+        let started = match UserApp::start(&self.config).await {
+            // Both asked, so that neither's answer is left for a later start.
+            Err(e) if crate::codecache::again() | crate::modulepack::again() => {
+                warn!(error = %e, "the app didn't start: trying once more without its module pack and code cache, in case they're why");
+                UserApp::start(&self.config).await
+            }
+            started => started,
+        };
+        let app = Arc::new(started?);
         *current = Some(app.clone());
         Ok(app)
     }
@@ -330,6 +341,9 @@ enum Message {
         /// What priming took before this was sent, when the server primed itself (shim.mjs).
         #[serde(default)]
         prime: Option<Prime>,
+        /// What came of the code cache, when the app started with one (codecache.rs).
+        #[serde(default)]
+        code_cache: Option<String>,
     },
     Uncaught { origin: String, request_id: Option<String>, error: String },
     /// An outgoing HTTP call the app made: method, url, status or error, start time and duration.
@@ -445,6 +459,8 @@ impl UserApp {
                     command.arg("--import").arg(path);
                 }
                 command.arg(&config.entry);
+                command.envs(crate::codecache::node_env(crate::codecache::mode()));
+                command.envs(crate::modulepack::node_env(&config.dir, &dir)?);
                 // Vercel runs every Node function with NODE_ENV=production, previews too, unless
                 // the project sets its own (seen on the React Router and Remix copies; Vercel's
                 // forum, 2024-09: set by the platform, Express-style servers included). Express,
@@ -510,10 +526,12 @@ impl UserApp {
             Ok(listening) => listening,
             Err(e) => {
                 // Give the exit status and the last of the app's output a moment to arrive.
-                let status = match tokio::time::timeout(EXIT_GRACE, child.wait()).await {
-                    Ok(status) => status?.to_string(),
-                    Err(_) => "still running".to_owned(),
-                };
+                let ended = tokio::time::timeout(EXIT_GRACE, child.wait()).await.ok().transpose()?;
+                if config.language == Language::Node {
+                    crate::codecache::failed_to_start(ended.and_then(|status| status.signal()));
+                    crate::modulepack::failed_to_start(ended, started.elapsed());
+                }
+                let status = ended.map_or_else(|| "still running".to_owned(), |status| status.to_string());
                 let _ = tokio::time::timeout(EXIT_GRACE, async {
                     for task in output.into_iter().flatten() {
                         let _ = task.await;
@@ -533,9 +551,13 @@ impl UserApp {
         mem::set_app_pid(pid);
 
         let (exited_tx, exited) = watch::channel(false);
+        let node = config.language == Language::Node;
         tokio::spawn(async move {
             let status = child.wait().await;
             warn!(pid, ?status, "app exited");
+            if node {
+                crate::codecache::exited(status.as_ref().ok().and_then(|status| status.signal()));
+            }
             background_reset();
             let _ = exited_tx.send(true);
         });
@@ -684,6 +706,23 @@ impl UserApp {
         self.start_ms.swap(0, Ordering::Relaxed)
     }
 
+    /// The shim's answer to the runtime's request for the app's code cache (codecache.rs): headers
+    /// and a body of at most `max` bytes. The request carries the secret the app started with in
+    /// `header`, so the shim answers it and the app never sees it.
+    pub async fn code_cache(&self, header: &'static str, secret: &str, max: usize) -> Result<(hyper::HeaderMap, Bytes), String> {
+        let body = Empty::<Bytes>::new().map_err(|never| match never {}).boxed();
+        // Node turns down an HTTP/1.1 request without a host, and the client sets none itself.
+        let request = Request::post(format!("http://{}/", self.authority)).header(HOST, &self.authority).header(header, secret).body(body).map_err(|e| e.to_string())?;
+        let client = self.client.lock().unwrap().clone();
+        let response = client.request(request).await.map_err(|e| format!("asking the app: {e}"))?;
+        let (parts, body) = response.into_parts();
+        let body = http_body_util::Limited::new(body, max).collect().await.map_err(|e| format!("reading the app's answer: {e}"))?.to_bytes();
+        if !parts.status.is_success() {
+            return Err(format!("the app answered {}: {}", parts.status, String::from_utf8_lossy(&body[..body.len().min(300)])));
+        }
+        Ok((parts.headers, body))
+    }
+
     /// Send one request from the tunnel to the app.
     pub async fn handle(&self, req: Request<Incoming>) -> Result<Response<AppBody>, Error> {
         let (mut parts, body) = req.into_parts();
@@ -694,6 +733,8 @@ impl UserApp {
         }
         // The router already answered it.
         parts.headers.remove(EXPECT);
+        // The runtime's own request for the code cache, never a visitor's (codecache.rs).
+        parts.headers.remove(crate::codecache::HEADER);
         // Several functions: the one the router's routes reached, else the one the path is.
         let named = parts.headers.remove(FUNCTION_HEADER);
         let authority = match &self.table {
@@ -773,10 +814,14 @@ impl UserApp {
                 }
                 let _ = tokio::time::timeout(EXIT_GRACE, self.control_closed.clone().wait_for(|closed| *closed)).await;
                 match self.culprit.lock().unwrap().clone() {
+                    // This request threw what killed the app: it's the app's 500, as Vercel answers
+                    // a function that crashed, and the router doesn't run it again (it would only
+                    // kill the next worker too).
+                    Some(Some(culprit)) if request_id.as_deref() == Some(culprit.as_str()) => return Ok(crashed()),
                     // The app died of an error in another request, or in none. Tell the router
                     // this one wasn't the cause, so it retries it like any other unfinished request.
                     Some(culprit) if culprit != request_id => return Ok(retry_elsewhere(RETRY_APP_EXITED, None)),
-                    // This request threw, or the cause is unknown (a heap overflow, `process.exit`).
+                    // The cause is unknown (a heap overflow, `process.exit`).
                     _ => {}
                 }
                 // Leave it hanging. The worker drops the tunnel with it in flight, and the router
@@ -811,11 +856,17 @@ fn app_client() -> Client<HttpConnector, AppBody> {
 /// `PORT`, its output piped to the runtime.
 fn app_command(program: &std::path::Path, dir: &std::path::Path, port: &str) -> Command {
     let mut command = Command::new(program);
+    // Before the sealed file's variables, which may give the project's own keys back.
+    keep_role_keys_out(&mut command, crate::rolekeys::shared_role(), crate::userenv::own_keys_without_token());
     command
         .current_dir(dir)
         // A sealed file's variables, before the runtime's own; its key stays here.
         .envs(crate::userenv::from_file())
         .env_remove(forkrail_common::envfile::KEY_VAR)
+        // Where the deployment's own code cache is stored is the runtime's to know (livecache.rs), and
+        // so is the token control asks for it with (main.rs `code_cache_asked`).
+        .env_remove(forkrail_common::codecache::PLACE_ENV)
+        .env_remove(forkrail_common::codecache::TOKEN_ENV)
         .envs(crate::userenv::region_vars())
         .env("PORT", port)
         .envs(crate::egress::app_env().iter().map(|(k, v)| (k, v)))
@@ -828,11 +879,27 @@ fn app_command(program: &std::path::Path, dir: &std::path::Path, port: &str) -> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // The project's own AWS keys without a token of their own: Lambda's belongs to the role's.
-    if crate::userenv::own_keys_without_token() {
-        command.env_remove("AWS_SESSION_TOKEN");
-    }
     command
+}
+
+/// Keep Lambda's keys for the function's role from the app `command` starts. Run as the shared role
+/// (`shared_role`, publish's FORKRAIL_SHARED_ROLE), none of them: the role has no rights, the app
+/// has no use for them (an app on Vercel gets no AWS keys either), and something in the account
+/// that lets in any principal of it would let the app in too. Else, when the project set its own
+/// keys without a token (`own_keys_without_token`), the token alone: it belongs to the role's
+/// keys, and the SDK would pair the two. Done before the project's own variables are added, which
+/// put its own keys back.
+fn keep_role_keys_out(command: &mut Command, shared_role: bool, own_keys_without_token: bool) {
+    let keys: &[&str] = if shared_role {
+        &ROLE_KEY_VARS
+    } else if own_keys_without_token {
+        &["AWS_SESSION_TOKEN"]
+    } else {
+        &[]
+    };
+    for key in keys {
+        command.env_remove(key);
+    }
 }
 
 fn kill_all(pids: &[u32]) {
@@ -851,6 +918,18 @@ fn not_found() -> Response<AppBody> {
     *response.status_mut() = StatusCode::NOT_FOUND;
     response.headers_mut().insert(hyper::header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
     response.headers_mut().insert("x-forkrail-error", HeaderValue::from_static("NOT_FOUND"));
+    response
+}
+
+/// The app died of an error this request threw: Vercel's 500 for a function that crashed, marked
+/// for the router (`CRASHED_HEADER`), which takes the mark off.
+fn crashed() -> Response<AppBody> {
+    let body = http_body_util::Full::new(Bytes::from_static(b"A server error has occurred\n\nFUNCTION_INVOCATION_FAILED\n")).map_err(|never| match never {}).boxed();
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    response.headers_mut().insert(hyper::header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    response.headers_mut().insert("x-forkrail-error", HeaderValue::from_static("FUNCTION_INVOCATION_FAILED"));
+    response.headers_mut().insert(CRASHED_HEADER, HeaderValue::from_static("1"));
     response
 }
 
@@ -931,7 +1010,11 @@ async fn port_open(child: &mut tokio::process::Child, port: &str) -> Result<Stri
 async fn listening(messages: &mut Lines<BufReader<pipe::Receiver>>, culprit: &Culprit) -> Result<(String, bool, Option<Prime>), Error> {
     while let Some(line) = messages.next_line().await? {
         match serde_json::from_str(&line) {
-            Ok(Message::Listening { host: Some(host), port: Some(port), replies, prime, .. }) => {
+            Ok(Message::Listening { host: Some(host), port: Some(port), replies, prime, code_cache, .. }) => {
+                if let Some(outcome) = &code_cache {
+                    info!(code_cache = %outcome, "app code cache");
+                }
+                crate::codecache::set_outcome(code_cache);
                 let authority = match host.parse::<IpAddr>() {
                     // Node listens dual-stack on `::` by default.
                     Ok(ip) if ip.is_unspecified() => format!("127.0.0.1:{port}"),
@@ -961,5 +1044,51 @@ fn handle_message(line: &str, culprit: &Culprit) {
         Ok(Message::Wait { delta }) => background_changed(delta),
         Ok(Message::Listening { .. }) => {}
         Err(e) => warn!(error = %e, line, "bad message from the shim"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `command` does to `name`: None if it leaves it to the parent's environment, Some(None) if it takes it out.
+    fn env_of<'a>(command: &'a Command, name: &str) -> Option<Option<&'a std::ffi::OsStr>> {
+        command.as_std().get_envs().find(|(k, _)| *k == name).map(|(_, v)| v)
+    }
+
+    #[test]
+    fn the_runtimes_own_variables_never_reach_the_app() {
+        let command = app_command("node".as_ref(), ".".as_ref(), "3000");
+        for key in [forkrail_common::codecache::TOKEN_ENV, forkrail_common::codecache::PLACE_ENV, forkrail_common::envfile::KEY_VAR, LOCAL_PAYLOAD_ENV] {
+            assert_eq!(env_of(&command, key), Some(None), "{key}");
+        }
+        assert_eq!(env_of(&command, "PORT"), Some(Some("3000".as_ref())));
+    }
+
+    #[test]
+    fn an_app_on_the_shared_role_gets_none_of_its_keys() {
+        let mut command = Command::new("app");
+        keep_role_keys_out(&mut command, true, false);
+        for key in ROLE_KEY_VARS {
+            assert_eq!(env_of(&command, key), Some(None), "{key}");
+        }
+        // The project's own keys, from its sealed file, still reach it.
+        command.envs([("AWS_ACCESS_KEY_ID", "own"), ("AWS_SECRET_ACCESS_KEY", "own-secret")]);
+        assert_eq!(env_of(&command, "AWS_ACCESS_KEY_ID"), Some(Some("own".as_ref())));
+        assert_eq!(env_of(&command, "AWS_SECRET_ACCESS_KEY"), Some(Some("own-secret".as_ref())));
+        assert_eq!(env_of(&command, "AWS_SESSION_TOKEN"), Some(None));
+        assert_eq!(env_of(&command, "AWS_REGION"), None, "the region isn't a key");
+    }
+
+    #[test]
+    fn an_app_on_its_own_role_keeps_them() {
+        let mut command = Command::new("app");
+        keep_role_keys_out(&mut command, false, false);
+        assert_eq!(command.as_std().get_envs().count(), 0);
+        // Its own keys without a token: the role's token stays out.
+        let mut command = Command::new("app");
+        keep_role_keys_out(&mut command, false, true);
+        assert_eq!(env_of(&command, "AWS_SESSION_TOKEN"), Some(None));
+        assert_eq!(env_of(&command, "AWS_ACCESS_KEY_ID"), None);
     }
 }

@@ -1,19 +1,26 @@
 //! Lambda worker runtime. Each invocation dials the router, then serves HTTP/2
 //! requests the router sends over that connection until the router retires it.
 //! A warm invocation (`{"warm": true}`) only makes sure the app has started and
-//! returns, leaving the environment frozen for the first worker that needs it.
+//! returns, leaving the environment frozen for the first worker that needs it. A code cache
+//! invocation (`{"code_cache": true}`, sent by control once a deployment is live, with the token
+//! only control and this version know) answers with the code cache of what the app has compiled by
+//! then (`codecache.rs`).
 //! Requests go to the user's app, Node or Python (see `app.rs` for its configuration), or
 //! to the built-in echo app when none is configured.
 
+mod codecache;
 mod cpu;
 mod echo;
 mod egress;
+mod livecache;
 mod logs;
 mod mem;
+mod modulepack;
 mod net;
 mod nextcache;
 mod ownhosts;
 mod purge;
+mod rolekeys;
 mod app;
 mod tls;
 mod userenv;
@@ -23,9 +30,9 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use forkrail_common::{APP_START_FAILED, EndReason, InvokePayload, LOCAL_PAYLOAD_ENV, WARM_HOLD_MAX_MS, WarmReport, WarmRequest, random_hex};
+use forkrail_common::{APP_START_FAILED, CodeCacheReport, EndReason, InvokePayload, LOCAL_PAYLOAD_ENV, WARM_HOLD_MAX_MS, WarmReport, WarmRequest, random_hex};
 use lambda_runtime::{Diagnostic, Error, LambdaEvent, service_fn};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::app::Supervisor;
@@ -47,22 +54,23 @@ fn next_invocation() -> u64 {
     INVOCATIONS.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Error> {
+fn main() -> Result<(), Error> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(std::io::stderr)
         .without_time()
         .init();
 
-    // Before anything else: nothing of this process may be read by the app, which runs as the same
-    // user. Not dumpable, its /proc files (`environ`, with FORKRAIL_ENV_KEY and Lambda's keys;
-    // `mem`, with the worker's token) belong to root. The app's own process, started by exec, is
-    // dumpable again (its memory figures keep coming from /proc).
+    // Before anything else: nothing of this process should be read by the app, which runs as the
+    // same user. Not dumpable, its /proc files (`environ`, `mem`) belong to root. The app's own
+    // process, started by exec, is dumpable again (its memory figures keep coming from /proc).
+    // Lambda refuses the call, though: there the app can read all of this process. So nothing may
+    // be left in it that's worth more than what the app has anyway, as its worker's token is (good
+    // for this worker, of its own project) and the role's keys aren't: those go, below.
     #[cfg(target_os = "linux")]
     // SAFETY: a plain syscall on this process.
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
-        warn!(error = %std::io::Error::last_os_error(), "couldn't make the runtime undumpable");
+        debug!(error = %std::io::Error::last_os_error(), "the runtime stays dumpable");
     }
     // The deployment's sealed env file, when its variables didn't fit Lambda's environment.
     match userenv::load() {
@@ -73,6 +81,18 @@ async fn main() -> Result<(), Error> {
             return Err(e.into());
         }
     }
+    // SAFETY: this is the only thread until the async runtime is made, below.
+    let cache = unsafe { livecache::asked() };
+    if rolekeys::shared_role() {
+        // SAFETY: as above.
+        unsafe { rolekeys::forget() };
+    }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(cache))
+}
+
+async fn run(cache: Option<livecache::Asked>) -> Result<(), Error> {
+    // First of all, for it to arrive as Node is ready to load the app: it runs beside all that follows.
+    livecache::start(cache);
     // Before the app starts, which is told where the listeners are.
     egress::start();
     purge::start();
@@ -87,8 +107,13 @@ async fn main() -> Result<(), Error> {
     }
 
     if let Ok(raw) = std::env::var(LOCAL_PAYLOAD_ENV) {
-        if let Some(request) = warm_request(&serde_json::from_str(&raw)?) {
+        let local: serde_json::Value = serde_json::from_str(&raw)?;
+        if let Some(request) = warm_request(&local) {
             println!("{}", serde_json::to_string(&warm(&supervisor, &request).await)?);
+            return Ok(());
+        }
+        if let Some(allowed) = code_cache_asked(&local) {
+            println!("{}", serde_json::to_string(&code_cache(&supervisor, allowed).await)?);
             return Ok(());
         }
         let payload: InvokePayload = serde_json::from_str(&raw)?;
@@ -110,6 +135,9 @@ async fn main() -> Result<(), Error> {
         async move {
             if let Some(request) = warm_request(&event.payload) {
                 return Ok(serde_json::to_value(warm(&supervisor, &request).await).map_err(Error::from)?);
+            }
+            if let Some(allowed) = code_cache_asked(&event.payload) {
+                return Ok(serde_json::to_value(code_cache(&supervisor, allowed).await).map_err(Error::from)?);
             }
             let deadline = event.context.deadline();
             let payload: InvokePayload = serde_json::from_value(event.payload).map_err(Error::from)?;
@@ -153,8 +181,58 @@ async fn warm(supervisor: &Option<Arc<Supervisor>>, request: &WarmRequest) -> Wa
             Err(e) => (false, 0, Some(e.to_string())),
         },
     };
-    tokio::time::sleep(Duration::from_millis(request.hold_ms.min(WARM_HOLD_MAX_MS))).await;
+    // Frozen before its cache arrived, the environment would be left with half of one.
+    tokio::join!(tokio::time::sleep(Duration::from_millis(request.hold_ms.min(WARM_HOLD_MAX_MS))), livecache::ended());
     WarmReport { warm: true, ok, env_id: env_id().to_owned(), env_invocations, app_start_ms, error }
+}
+
+/// Whether the payload asks for the code cache (None if it doesn't), and with the token this
+/// version was published with: anything else that may invoke the function (a router) gets none of
+/// its compiled code.
+fn code_cache_asked(payload: &serde_json::Value) -> Option<bool> {
+    if payload.get("code_cache").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    let token = payload.get("token").and_then(serde_json::Value::as_str);
+    Some(token_matches(std::env::var(forkrail_common::codecache::TOKEN_ENV).ok().as_deref(), token))
+}
+
+/// A version published without a token takes no code cache request at all.
+fn token_matches(own: Option<&str>, given: Option<&str>) -> bool {
+    match (own.filter(|own| !own.is_empty()), given) {
+        (Some(own), Some(given)) => worker::constant_time_eq(own.as_bytes(), given.as_bytes()),
+        _ => false,
+    }
+}
+
+/// A code cache invocation: the app's code cache as it stands, made by the app (started in init,
+/// as always, and in an environment that has served requests, what they compiled too). Not
+/// `allowed` (`code_cache_asked`), nothing; nor is the app started for it.
+async fn code_cache(supervisor: &Option<Arc<Supervisor>>, allowed: bool) -> CodeCacheReport {
+    let mut report = CodeCacheReport { code_cache: true, ..Default::default() };
+    if !allowed {
+        report.error = Some("refused: a code cache request needs this deployment's token".to_owned());
+        // As after any invocation, the environment may freeze next: not with half a cache.
+        livecache::ended().await;
+        return report;
+    }
+    let Some(supervisor) = supervisor else {
+        report.error = Some("the deployment has no app of its own".to_owned());
+        return report;
+    };
+    let app = match supervisor.ready().await {
+        Ok(app) => app,
+        Err(e) => {
+            report.error = Some(format!("the app didn't start: {}", e.to_string().chars().take(1000).collect::<String>()));
+            return report;
+        }
+    };
+    report.app_start_ms = app.take_start_ms();
+    if let Err(e) = codecache::collect(&app, &mut report).await {
+        report.error = Some(e);
+    }
+    livecache::ended().await;
+    report
 }
 
 async fn current_app(supervisor: &Option<Arc<Supervisor>>) -> Result<App, Error> {
@@ -162,4 +240,24 @@ async fn current_app(supervisor: &Option<Arc<Supervisor>>) -> Result<App, Error>
         Some(supervisor) => App::User(supervisor.ready().await?),
         None => App::Echo,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_code_cache_request_needs_the_versions_token() {
+        assert!(token_matches(Some("abc123"), Some("abc123")));
+        assert!(!token_matches(Some("abc123"), Some("abc124")));
+        assert!(!token_matches(Some("abc123"), Some("abc12")));
+        assert!(!token_matches(Some("abc123"), None));
+        // Published without one: none is right.
+        assert!(!token_matches(None, Some("")));
+        assert!(!token_matches(Some(""), Some("")));
+        assert!(!token_matches(None, None));
+        assert_eq!(code_cache_asked(&serde_json::json!({"warm": true})), None);
+        assert_eq!(code_cache_asked(&serde_json::json!({"code_cache": false})), None);
+        assert_eq!(code_cache_asked(&serde_json::json!({"code_cache": true, "token": "x"})), Some(false));
+    }
 }

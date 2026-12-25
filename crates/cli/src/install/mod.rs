@@ -19,9 +19,11 @@ pub mod page;
 pub mod problem;
 pub mod record;
 pub mod release;
+pub mod sign;
 pub mod stacks;
 pub mod steps;
 pub mod uninstall;
+pub mod upgrade;
 
 use std::io::{IsTerminal, Write as _};
 use std::path::PathBuf;
@@ -370,6 +372,13 @@ async fn run(options: Options, report: Reporter, page: Option<&page::Page>) -> R
         Found::Ours(record) => {
             if record.finished_ms.is_some() {
                 report.note(format!("forkrail is installed in this account already: {}", record.dashboard_url()));
+                // A newer CLI updates it with `forkrail upgrade`, which keeps what runs until each
+                // new part answers; running the install's steps again wouldn't change what they made.
+                let runs = if record.forkrail.is_empty() { "an earlier release".to_owned() } else { format!("forkrail {}", record.forkrail) };
+                if upgrade::newer(env!("CARGO_PKG_VERSION"), &record.forkrail) {
+                    report.note(format!("It runs {runs}, and this CLI is {}: run `forkrail upgrade` to update it.", env!("CARGO_PKG_VERSION")));
+                    return Ok(());
+                }
             } else {
                 report.note(format!("continuing the install started here for {} in {}", record.domain, record.home_region));
             }

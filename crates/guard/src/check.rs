@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn a_budget_the_floor_reaches_pauses() {
         let mut r = routes();
-        r.spend = Some(InstallSpend { budget_n: 100 * D, auto: false, stepped: None });
+        r.spend = Some(InstallSpend { budget_n: 100 * D, auto: false, stepped: None, unknown: Default::default() });
         r.projects.insert("shop".into(), ProjectRouting { spend: Some(ProjectSpend { budget_n: Some(5 * D), ..Default::default() }), ..Default::default() });
         r.projects.insert("forkrail-web".into(), ProjectRouting { spend: Some(ProjectSpend { exempt: true, ..Default::default() }), ..Default::default() });
         let floor: BTreeMap<String, Nanos> = [("shop".to_owned(), 5 * D), ("blog".to_owned(), 10 * D)].into();

@@ -1,0 +1,14 @@
+{
+  "monthly_usd": 55,
+  "min_cli": "0.2.0",
+  "notes": [
+    "Upgrades: press Upgrade in Settings > Updates, or run forkrail upgrade in a terminal, and Go back to the release before if you need to.",
+    "Faster Node cold starts: smaller packages, and a code cache and module pack made at deploy for production.",
+    "Next.js 16.5 runs on forkrail's own server, with partial prerendering. Next.js is out of beta.",
+    "Security: visitors can't send forkrail's own headers, apps can't set cookies for the dashboard or other apps, HTTPS answers say HTTPS only, and the image optimizer can't be stalled.",
+    "Builds: Bun 1.4.5, Vercel's lockfile order, a compiler for packages with no arm64 binary, monorepo workspaces, and a paused project builds nothing on a push.",
+    "An app that can't start answers 500 at once and says why in its logs, instead of waiting 15 seconds for a 503.",
+    "Spend counts only what the install pays for, and forkrail logs and forkrail usage work from your own computer.",
+    "After upgrading, redeploy each production app once: a deployment keeps the runtime it was made with, so older ones don't get this release's protections."
+  ]
+}

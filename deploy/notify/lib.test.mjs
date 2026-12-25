@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
 import { test } from 'node:test'
 
-import { GIVE_UP_AFTER_MS, MAX_DELAY_S, MAX_HOLD_S, allows, email, fromHeader, holdFor, isPublicAddress, message, nextTry, recipients, sign, urlProblem, wants } from './lib.mjs'
+import { GIVE_UP_AFTER_MS, GROUP_MS, MAX_DELAY_S, MAX_HOLD_S, allows, email, fromHeader, groupKey, holdFor, isPublicAddress, message, nextTry, recipients, sign, urlProblem, wants, withMissed } from './lib.mjs'
 
 const failed = {
   id: 'evt_1',
@@ -189,4 +189,23 @@ test('spend: the bill against the ledger', () => {
   const m = message({ type: 'spend.blind', payload: { source: 'bill', date: '2026-11-20', billN: 7.5e9, ledgerN: 5e9 } }, null)
   assert.equal(m.title, "AWS's bill shows more than was counted (2026-11-20)")
   assert.match(m.body, /2026-11-20 shows \$7\.50 .* than the \$5\.00 the routers counted/)
+})
+
+test("a project's failures are grouped per person and project, by a key the notifier may write", () => {
+  assert.equal(GROUP_MS, 30 * 60 * 1000)
+  assert.deepEqual(groupKey(12, 'Shop-2'), { pk: 'notif#mail', sk: 'fail#12#shop-2' })
+  // Nothing of the project's name can reach past its own part of the key.
+  assert.deepEqual(groupKey(12, 'a#b/../c d'), { pk: 'notif#mail', sk: 'fail#12#ab..cd' })
+  assert.equal(groupKey(12, ''), null)
+  assert.equal(groupKey(12, null), null)
+})
+
+test('a grouped failure email says how many more failed since the last one', () => {
+  const m = message(failed, 'https://app.example.com')
+  assert.equal(withMissed(m, 0), m)
+  assert.equal(withMissed(m, undefined), m)
+  const g = withMissed(m, 3)
+  assert.equal(g.title, 'Deployment failed: shop (3 more since)')
+  assert.ok(g.body.startsWith(m.body) && g.body.endsWith("3 more failed since the last email; each is in the dashboard's notifications."), g.body)
+  assert.equal(g.link, m.link)
 })

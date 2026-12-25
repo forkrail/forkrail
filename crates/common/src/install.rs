@@ -10,6 +10,21 @@ pub const TAG_VALUE: &str = "forkrail";
 pub const PROJECT_TAG: &str = "forkrail-project";
 /// The role a project's functions run as unless it names its own (`forkrail project --role`).
 pub const WORKER_ROLE: &str = "forkrail-worker";
+/// In a function's environment when it runs as [`WORKER_ROLE`]: its runtime then hands the app
+/// none of the role's keys. The role's one right is to read its function's own code caches
+/// (`crate::codecache`), which the runtime does, and anything in the account that
+/// lets every principal in it in (an SNS topic with AWS's default policy) would let the app in too.
+pub const SHARED_ROLE_ENV: &str = "FORKRAIL_SHARED_ROLE";
+/// The names Lambda gives the function role's keys by (a container's credential addresses too):
+/// what a process that runs code forkrail didn't write keeps from it.
+pub const ROLE_KEY_VARS: [&str; 6] = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN"];
+
+/// Whether functions given `role` (a name or an ARN; none for the default) run as [`WORKER_ROLE`].
+/// IAM tells role names apart without their case, so neither does this: `Forkrail-Worker` is the same
+/// role, and its keys must stay from the app all the same.
+pub fn shared_role(role: Option<&str>) -> bool {
+    role.is_none_or(|r| r.rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case(WORKER_ROLE)))
+}
 pub const DEFAULT_HOME_REGION: &str = "us-east-1";
 /// Every function's environment names the install's home region, where its state is.
 pub const HOME_REGION_ENV: &str = "FORKRAIL_HOME_REGION";
@@ -17,6 +32,17 @@ pub const HOME_REGION_ENV: &str = "FORKRAIL_HOME_REGION";
 /// State, in the install's bucket.
 pub const ROUTES_KEY: &str = "state/routes.json";
 pub const SETTINGS_KEY: &str = "state/settings.json";
+/// The release the install runs, the one it ran before, and the oldest CLI that may change it
+/// (crates/cli/src/install/upgrade.rs `Installed`): written by `forkrail install` and `forkrail
+/// upgrade` alone, read by the CLI and the dashboard.
+pub const RELEASE_KEY: &str = "state/release.json";
+/// The latest upgrade's progress (upgrade.rs `Run`), which the dashboard shows.
+pub const UPGRADE_KEY: &str = "state/upgrade.json";
+/// The last upgrade request the upgrader refused before anything changed (crates/cli/src/install/upgrade.rs `refused`), for the dashboard.
+pub const REFUSED_KEY: &str = "state/upgrade-refused.json";
+/// The install's upgrader (deploy/install/upgrade.yaml): control's code, run with the rights an
+/// upgrade needs, started by control when an owner presses Upgrade in the dashboard.
+pub const UPGRADER_FUNCTION: &str = "forkrail-upgrade";
 pub const PROJECTS_PREFIX: &str = "state/projects/";
 pub const CERTS_PREFIX: &str = "state/certs/";
 pub const ANALYTICS_ENDPOINT_KEY: &str = "state/analytics/endpoint.json";
@@ -288,6 +314,12 @@ impl Install {
         format!("https://sqs.{}.{domain}/{}/{EVENTS_QUEUE}", self.home_region, self.account)
     }
 
+    /// The queue that times when deployments' code caches are taken (`crate::codecache::QUEUE`).
+    pub fn code_cache_queue_url(&self) -> String {
+        let domain = if self.partition == "aws-cn" { "amazonaws.com.cn" } else { "amazonaws.com" };
+        format!("https://sqs.{}.{domain}/{}/{}", self.home_region, self.account, crate::codecache::QUEUE)
+    }
+
     /// The role EventBridge Scheduler sends runs to the queue as.
     pub fn scheduler_role_arn(&self) -> String {
         format!("arn:{}:iam::{}:role/{}", self.partition, self.account, crate::schedules::SCHEDULER_ROLE)
@@ -384,5 +416,15 @@ mod tests {
         assert_eq!(partition_of("arn:aws:sts::1:assumed-role/r/s"), Some("aws"));
         assert_eq!(partition_of("arn:aws-us-gov:iam::1:user/u"), Some("aws-us-gov"));
         assert_eq!(partition_of("not an arn"), None);
+    }
+
+    #[test]
+    fn which_roles_are_the_shared_one() {
+        for shared in [None, Some("forkrail-worker"), Some("arn:aws:iam::1:role/forkrail-worker"), Some("arn:aws:iam::1:role/a/path/forkrail-worker"), Some("Forkrail-Worker"), Some("arn:aws:iam::1:role/FORKRAIL-WORKER")] {
+            assert!(shared_role(shared), "{shared:?}");
+        }
+        for own in [Some("forkrail-dashboard"), Some("arn:aws:iam::1:role/forkrail-worker-2"), Some("arn:aws:iam::1:role/my-forkrail-worker"), Some("")] {
+            assert!(!shared_role(own), "{own:?}");
+        }
     }
 }

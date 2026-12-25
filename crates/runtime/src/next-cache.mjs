@@ -690,42 +690,53 @@ export function create({ at, client: given, memoryBytes = 16 << 20, next = nextO
 
   // ---- `cacheHandlers`: `'use cache'` ----
 
+  /// A `'use cache'` read. Past its `revalidate` time an entry is a miss for `'use cache'`, as
+  /// with Next's own handler (`next start`, and Vercel): the next visitor gets a fresh value, made
+  /// while they wait. `'use cache: remote'` (`keepStale`) still serves it, and Next makes a fresh
+  /// one in the background, as Next's docs allow a shared store, until `expire`. Either way an
+  /// entry is shared by every instance until then, and one stale by a tag is served while the
+  /// router's leading reader makes it again.
+  async function readFunction(cacheKey, softTags, keepStale) {
+    try {
+      await pendingSets.get(cacheKey);
+      const found = await read('d', sha256(cacheKey), { soft: softTags });
+      if (!found || found.meta.kind !== 'USE_CACHE') return undefined;
+      const { meta, parts, verdict } = found;
+      // The entry's own time, in this process's clock.
+      const timestamp = (meta.ts ?? found.t) - lag();
+      let revalidate = meta.rev ?? Infinity;
+      if (!keepStale && performance.timeOrigin + performance.now() > timestamp + revalidate * 1000) return undefined;
+      const value = Buffer.from(parts.get('value') ?? '');
+      if (verdict === 'lead') {
+        revalidate = -1;
+        holdForRegeneration(`u:${sha256(cacheKey)}`, found.asked, true);
+      } else if (verdict === 'wait') {
+        // Another reader is making it again: not due here until that's had its time.
+        const age = (performance.timeOrigin + performance.now() - timestamp) / 1000;
+        revalidate = Math.max(revalidate, age + LEASE_MS / 1000);
+      }
+      return {
+        value: new ReadableStream({
+          start(controller) {
+            controller.enqueue(value);
+            controller.close();
+          },
+        }),
+        tags: found.head.tags,
+        stale: meta.stale ?? 0,
+        timestamp,
+        expire: meta.exp ?? Infinity,
+        revalidate,
+      };
+    } catch (error) {
+      console.error('forkrail: reading a cached function failed:', error);
+      return undefined;
+    }
+  }
+
   const useCache = {
     async get(cacheKey, softTags = []) {
-      try {
-        await pendingSets.get(cacheKey);
-        const found = await read('d', sha256(cacheKey), { soft: softTags });
-        if (!found || found.meta.kind !== 'USE_CACHE') return undefined;
-        const { meta, parts, verdict } = found;
-        const value = Buffer.from(parts.get('value') ?? '');
-        // The entry's own time, in this process's clock.
-        const timestamp = (meta.ts ?? found.t) - lag();
-        let revalidate = meta.rev ?? Infinity;
-        if (verdict === 'lead') {
-          revalidate = -1;
-          holdForRegeneration(`u:${sha256(cacheKey)}`, found.asked, true);
-        } else if (verdict === 'wait') {
-          // Another reader is making it again: not due here until that's had its time.
-          const age = (performance.timeOrigin + performance.now() - timestamp) / 1000;
-          revalidate = Math.max(revalidate, age + LEASE_MS / 1000);
-        }
-        return {
-          value: new ReadableStream({
-            start(controller) {
-              controller.enqueue(value);
-              controller.close();
-            },
-          }),
-          tags: found.head.tags,
-          stale: meta.stale ?? 0,
-          timestamp,
-          expire: meta.exp ?? Infinity,
-          revalidate,
-        };
-      } catch (error) {
-        console.error('forkrail: reading a cached function failed:', error);
-        return undefined;
-      }
+      return readFunction(cacheKey, softTags, false);
     },
 
     async set(cacheKey, pendingEntry) {
@@ -808,7 +819,14 @@ export function create({ at, client: given, memoryBytes = 16 << 20, next = nextO
     },
   };
 
-  return { IncrementalCache, useCache, state, marks, memory, holds, stats, read, write, revalidate, onFrame, flushTags };
+  const remoteCache = {
+    ...useCache,
+    async get(cacheKey, softTags = []) {
+      return readFunction(cacheKey, softTags, true);
+    },
+  };
+
+  return { IncrementalCache, useCache, remoteCache, state, marks, memory, holds, stats, read, write, revalidate, onFrame, flushTags };
 }
 
 const AT = process.env.FORKRAIL_NEXT_CACHE_AT ?? '';
@@ -819,5 +837,5 @@ if (AT) {
   globalThis[Symbol.for('forkrail.next-cache')] = api;
   // Next 15 and later take these when the project's config names no handler of its own.
   const handlers = Symbol.for('@next/cache-handlers');
-  globalThis[handlers] = { ...globalThis[handlers], FetchCache: api.IncrementalCache, DefaultCache: api.useCache, RemoteCache: api.useCache };
+  globalThis[handlers] = { ...globalThis[handlers], FetchCache: api.IncrementalCache, DefaultCache: api.useCache, RemoteCache: api.remoteCache };
 }

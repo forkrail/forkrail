@@ -752,6 +752,28 @@ fn prepend_path(env: &mut BTreeMap<String, String>, bin: &Path) {
     env.insert("PATH".to_owned(), joined);
 }
 
+/// Run a Node project's package install (`command`, in `dir`): every install of `node_modules` goes
+/// through here. A package with native code brings ready binaries for the usual machines, but many
+/// have none for arm64 Linux (`utf-8-validate` 5), so npm compiles it with node-gyp, which needs
+/// make and a C and C++ compiler. The builder's are in the folder FORKRAIL_NODE_CC names, on PATH
+/// for this command alone: nothing else (pip) finds a compiler it never had.
+pub fn run_install(dir: &Path, command: &str, env: &BTreeMap<String, String>, log: &dyn BuildLog) -> Result<()> {
+    let cc = std::env::var_os("FORKRAIL_NODE_CC").map(PathBuf::from).filter(|d| d.is_dir());
+    shell(dir, command, &with_compiler(env, cc.as_deref()), log)
+}
+
+/// `env` with the compiler's folder `cc` last on its PATH, so it hides no program that's there.
+fn with_compiler(env: &BTreeMap<String, String>, cc: Option<&Path>) -> BTreeMap<String, String> {
+    let mut env = env.clone();
+    if let Some(cc) = cc {
+        let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
+        if let Ok(joined) = std::env::join_paths(std::env::split_paths(&path).chain(std::iter::once(cc.to_path_buf()))) {
+            env.insert("PATH".to_owned(), joined.to_string_lossy().into_owned());
+        }
+    }
+    env
+}
+
 /// Whether an Astro project's config asks for a server.
 fn astro_server(dir: &Path) -> bool {
     ["astro.config.mjs", "astro.config.ts", "astro.config.js", "astro.config.mts"].iter().any(|name| {
@@ -878,7 +900,7 @@ impl Framework {
             log.step(buildlog::INSTALLING);
             let mut env = env.clone();
             env.extend(self.install_env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
-            shell(dir, &self.install, &env, log)?;
+            run_install(dir, &self.install, &env, log)?;
         }
         // A preset's own command (`ember build`) runs with the project's tools on PATH, as Vercel's.
         if package {
@@ -1046,11 +1068,12 @@ pub fn install_command(dir: &Path) -> String {
 
 /// The install command for a server whose `node_modules` is packaged as it is (a backend preset's):
 /// every package in a plain folder of its own, since the package can't hold pnpm's links, nor
-/// Yarn's Plug'n'Play.
+/// Yarn's Plug'n'Play, nor the links of Bun's isolated installs (its default in a workspace).
 pub fn flat_install_command(dir: &Path) -> String {
     match PackageManager::of(dir) {
         PackageManager::Pnpm => "pnpm install --config.node-linker=hoisted".to_owned(),
         PackageManager::Yarn => "YARN_NODE_LINKER=node-modules yarn install".to_owned(),
+        PackageManager::Bun => "bun install --linker hoisted".to_owned(),
         manager => manager.install().to_owned(),
     }
 }
@@ -1075,15 +1098,23 @@ impl PackageManager {
     /// lockfile in a home folder decides nothing. With no lockfile anywhere, the one
     /// `package.json` names in `packageManager`.
     fn of(dir: &Path) -> Self {
+        // A folder with more than one lockfile goes by Vercel's order (build-utils'
+        // `scanParentDirs`): Bun when a yarn.lock is beside its bun.lock (`bun install --yarn`
+        // writes both), then Yarn, pnpm, npm, and Bun last, so a project that keeps both
+        // package-lock.json and bun.lock installs with npm, as it does on Vercel.
         let here = |dir: &Path| {
-            if dir.join("pnpm-lock.yaml").is_file() {
-                Some(Self::Pnpm)
-            } else if dir.join("yarn.lock").is_file() {
-                Some(Self::Yarn)
-            } else if dir.join("bun.lock").is_file() || dir.join("bun.lockb").is_file() {
+            let has = |name: &str| dir.join(name).is_file();
+            let bun = has("bun.lock") || has("bun.lockb");
+            if bun && has("yarn.lock") {
                 Some(Self::Bun)
-            } else if dir.join("package-lock.json").is_file() || dir.join("npm-shrinkwrap.json").is_file() {
+            } else if has("yarn.lock") {
+                Some(Self::Yarn)
+            } else if has("pnpm-lock.yaml") {
+                Some(Self::Pnpm)
+            } else if has("package-lock.json") || has("npm-shrinkwrap.json") {
                 Some(Self::Npm)
+            } else if bun {
+                Some(Self::Bun)
             } else {
                 None
             }
@@ -1445,6 +1476,25 @@ mod tests {
     }
 
     #[test]
+    fn more_than_one_lockfile_goes_by_vercels_order() {
+        // Vercel's order: Bun with a yarn.lock beside it, Yarn, pnpm, npm, then Bun.
+        let manager = |files: &[&str]| {
+            let dir = project(&files.iter().map(|f| (*f, "")).chain([("package.json", "{}")]).collect::<Vec<_>>());
+            (package_manager_name(&dir), flat_install_command(&dir))
+        };
+        // A Bun project that kept its package-lock.json (an Express app, 2026-12-12):
+        // npm, as Vercel installs it, not Bun.
+        assert_eq!(manager(&["bun.lock", "package-lock.json"]).0, "npm");
+        assert_eq!(manager(&["bun.lockb", "npm-shrinkwrap.json"]).0, "npm");
+        assert_eq!(manager(&["bun.lock", "yarn.lock"]).0, "bun");
+        assert_eq!(manager(&["bun.lock", "yarn.lock", "pnpm-lock.yaml"]).0, "bun");
+        assert_eq!(manager(&["yarn.lock", "pnpm-lock.yaml", "package-lock.json"]).0, "yarn");
+        assert_eq!(manager(&["pnpm-lock.yaml", "package-lock.json", "bun.lock"]).0, "pnpm");
+        assert_eq!(manager(&["bun.lock"]), ("bun", "bun install --linker hoisted".to_owned()));
+        assert_eq!(manager(&["bun.lockb"]).0, "bun");
+    }
+
+    #[test]
     fn refuses_what_isnt_supported() {
         let start = project(&[("package.json", r#"{"scripts": {"build": "vite build"}, "dependencies": {"@tanstack/react-start": "1"}}"#)]);
         assert!(detect(&start, None).unwrap_err().to_string().contains("without Nitro"));
@@ -1710,6 +1760,20 @@ mod tests {
         assert_eq!(prefix(r#"{"@sveltejs/kit": "2", "@sveltejs/adapter-static": "3"}"#), "");
         assert_eq!(prefix(r#"{"@tanstack/react-start": "1", "nitro": "3"}"#), "");
         assert_eq!(prefix(r#"{"@ionic/react": "8", "react-scripts": "5"}"#), "");
+    }
+
+    #[test]
+    fn a_package_install_alone_gets_the_builders_compiler() {
+        let env: BTreeMap<String, String> = [("PATH", "/var/lang/bin:/usr/bin"), ("CI", "1")].into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+        // Last on PATH, so it hides nothing; the rest of the build's variables stay as they are.
+        let with = with_compiler(&env, Some(Path::new("/opt/gcc/cc-bin")));
+        assert_eq!(with["PATH"], "/var/lang/bin:/usr/bin:/opt/gcc/cc-bin");
+        assert_eq!(with["CI"], "1");
+        // On a developer's machine, and in an image without one, nothing changes.
+        assert_eq!(with_compiler(&env, None), env);
+        // A build without a PATH of its own gets this process's, and the compiler after it.
+        let with = with_compiler(&BTreeMap::new(), Some(Path::new("/opt/gcc/cc-bin")));
+        assert_eq!(with["PATH"], format!("{}:/opt/gcc/cc-bin", std::env::var("PATH").unwrap()));
     }
 
     #[test]

@@ -8,6 +8,10 @@
 //! (forkrail_common::envfile), published as a version of the layer `forkrail-env-<project>` just
 //! for it and deleted once the function version using it is published: the version keeps the
 //! file, and nothing else can fetch it.
+//!
+//! A Node app's deployment is published with its project's code cache, a version of another layer,
+//! `forkrail-cache-<project>`, kept for the project's next deployments (codecache.rs): Lambda
+//! takes only one version of a layer per function.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
@@ -16,7 +20,7 @@ use anyhow::{Result, bail};
 use aws_sdk_lambda::error::DisplayErrorContext;
 use aws_sdk_lambda::primitives::Blob;
 use aws_sdk_lambda::types::{Architecture, Environment, FunctionCode, LastUpdateStatus, LayerVersionContentInput, Runtime, State};
-use forkrail_common::envfile;
+use forkrail_common::{codecache, envfile};
 
 pub use forkrail_common::install::{FUNCTION_PREFIX, PROJECT_TAG, TAG_KEY, TAG_VALUE, function_name};
 
@@ -264,7 +268,9 @@ impl Lambda {
     /// Make `$LATEST` the package at `bucket`/`key` with `cfg`, creating the function if need be,
     /// and publish it as a version, which is returned with the memory it got (less than `cfg`'s
     /// only where the account allows less, `fit`). `code_sha256` is the package's base64 SHA-256:
-    /// a function left with other code (another deploy at the same time) is an error.
+    /// a function left with other code (another deploy at the same time) is an error. A Node app's
+    /// version gets the layer version `code_cache`, the project's code cache, if Lambda takes it.
+    #[allow(clippy::too_many_arguments)]
     pub async fn publish_package(
         &self,
         name: &str,
@@ -273,6 +279,7 @@ impl Lambda {
         (bucket, key): (&str, &str),
         code_sha256: &str,
         description: &str,
+        code_cache: Option<&str>,
     ) -> Result<(String, u32)> {
         let exists = self.check(name, project).await?;
         // A sealed env file's layer takes seconds to publish: it goes up while the code does.
@@ -297,8 +304,25 @@ impl Lambda {
             (Err(e), _) => return Err(e),
         };
         let layers: Vec<String> = layer.iter().map(|(arn, _)| arn.clone()).collect();
+        let entry = cfg.env.get("FORKRAIL_APP_ENTRY").map(String::as_str).unwrap_or_default();
+        let code_cache = code_cache.filter(|_| crate::codecache::node_app(&cfg.runtime, entry));
         let published = async {
-            let memory = if exists { self.update_config(name, cfg, &layers).await? } else { self.create(name, project, cfg, bucket, key, &layers).await? };
+            let configure = |layers: Vec<String>| async move {
+                if exists { self.update_config(name, cfg, &layers).await } else { self.create(name, project, cfg, bucket, key, &layers).await }
+            };
+            let memory = match code_cache {
+                Some(cache) => match configure(layers.iter().cloned().chain([cache.to_owned()]).collect()).await {
+                    Ok(memory) => memory,
+                    // Gone, or too big beside the package: it starts as it would without. Why
+                    // goes to the operator's log only, in Lambda's words.
+                    Err(e) => {
+                        crate::deploy::log(&format!("{name}: published without its code cache"));
+                        eprintln!("{name}: the code cache {cache} wasn't taken: {e:#}");
+                        configure(layers.clone()).await?
+                    }
+                },
+                None => configure(layers.clone()).await?,
+            };
             let (revision, settled) = self.wait(name).await?;
             if settled != code_sha256 {
                 bail!("{name} has other code than this package, probably another deploy at the same time; deploy again");
@@ -306,7 +330,7 @@ impl Lambda {
             Ok((self.publish(name, &settled, &revision, description).await?, memory))
         }
         .await;
-        // Published or not, the layer version goes: the function version keeps its file.
+        // Published or not, the env file's layer version goes: the function version keeps its file.
         if let Some((_, version)) = layer
             && let Err(e) = self.delete_env_layer(project, version).await
         {
@@ -317,13 +341,20 @@ impl Lambda {
 
     /// Publish a sealed env file as a new version of the project's env layer: its ARN and number.
     async fn publish_env_layer(&self, project: &str, file: &[u8], description: &str) -> Result<(String, i64)> {
-        let layer = envfile::layer_name(project);
-        let content = LayerVersionContentInput::builder().zip_file(Blob::new(env_layer_zip(file)?)).build();
+        self.publish_layer(&envfile::layer_name(project), env_layer_zip(file)?, &format!("{description}: its env vars, sealed")).await
+    }
+
+    /// Publish `zip` as a new version of `layer`, one of forkrail's (`ours`): its ARN and number.
+    pub(crate) async fn publish_layer(&self, layer: &str, zip: Vec<u8>, description: &str) -> Result<(String, i64)> {
+        if !ours(layer) {
+            bail!("refusing to publish {layer}: not one of forkrail's layers");
+        }
+        let content = LayerVersionContentInput::builder().zip_file(Blob::new(zip)).build();
         let out = self
             .client
             .publish_layer_version()
-            .layer_name(&layer)
-            .description(format!("{description}: its env vars, sealed"))
+            .layer_name(layer)
+            .description(description)
             .content(content)
             .compatible_architectures(Architecture::Arm64)
             .send()
@@ -335,16 +366,19 @@ impl Lambda {
         }
     }
 
-    /// Env layer versions in this region (`only`'s, or every project's) made over an hour ago: what
-    /// a publish failed to delete. A younger one may belong to a publish under way. Any version can
-    /// go: a function version using it keeps its file.
-    pub async fn env_layer_leftovers(&self, only: Option<&str>) -> Result<Vec<(String, i64)>> {
-        let prefix = only.map_or_else(|| envfile::layer_name(""), envfile::layer_name);
+    /// Env and code cache layer versions in this region (`only`'s, or every project's) made over an
+    /// hour ago: what a publish failed to delete. A younger one may belong to a publish under way,
+    /// and those in `kept` are projects' code caches (codecache.rs). Any other version can go: a
+    /// function version using it keeps its file.
+    pub async fn env_layer_leftovers(&self, only: Option<&str>, kept: &std::collections::BTreeSet<String>) -> Result<Vec<(String, i64)>> {
         let mut layers = Vec::new();
         let mut pages = self.client.list_layers().into_paginator().send();
         while let Some(page) = pages.next().await {
             let page = page.map_err(|e| anyhow::anyhow!("listing layers: {}", DisplayErrorContext(&e)))?;
-            layers.extend(page.layers().iter().filter_map(|l| l.layer_name()).filter(|n| if only.is_some() { *n == prefix } else { n.starts_with(&prefix) }).map(str::to_owned));
+            layers.extend(page.layers().iter().filter_map(|l| l.layer_name()).filter(|n| match only {
+                Some(project) => *n == envfile::layer_name(project) || *n == codecache::layer_name(project),
+                None => ours(n),
+            }).map(str::to_owned));
         }
         let hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
         let mut leftovers = Vec::new();
@@ -354,7 +388,7 @@ impl Lambda {
                 let page = page.map_err(|e| anyhow::anyhow!("listing {layer}'s versions: {}", DisplayErrorContext(&e)))?;
                 for v in page.layer_versions() {
                     let created = v.created_date().and_then(layer_created);
-                    if created.is_some_and(|c| c < hour_ago) {
+                    if created.is_some_and(|c| c < hour_ago) && !v.layer_version_arn().is_some_and(|arn| kept.contains(arn)) {
                         leftovers.push((layer.clone(), v.version()));
                     }
                 }
@@ -364,8 +398,8 @@ impl Lambda {
     }
 
     pub async fn delete_layer_version(&self, layer: &str, version: i64) -> Result<()> {
-        if !layer.starts_with(&envfile::layer_name("")) {
-            bail!("refusing to delete {layer}:{version}: not one of forkrail's env layers");
+        if !ours(layer) {
+            bail!("refusing to delete {layer}:{version}: not one of forkrail's layers");
         }
         self.client
             .delete_layer_version()
@@ -453,6 +487,12 @@ fn check_tags(name: &str, project: &str, tags: &HashMap<String, String>) -> Resu
 /// When a layer version was made, from Lambda's `2026-11-15T08:22:56.615+0000`.
 fn layer_created(date: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     chrono::DateTime::parse_from_str(date, "%Y-%m-%dT%H:%M:%S%.f%z").ok()
+}
+
+/// forkrail's own layers: projects' sealed env files (`forkrail-env-<project>`) and code caches
+/// (`forkrail-cache-<project>`). No other layer is published or deleted here.
+fn ours(layer: &str) -> bool {
+    layer.starts_with(&envfile::layer_name("")) || layer.starts_with(codecache::LAYER_PREFIX)
 }
 
 /// A layer holding just the sealed env file, where the runtime looks for it.

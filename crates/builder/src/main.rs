@@ -30,6 +30,15 @@ fn main() -> Result<(), Error> {
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
         eprintln!("couldn't make the builder undumpable: {}", std::io::Error::last_os_error());
     }
+    // Lambda starts this process with umask 002, so the folders a build makes would be writable
+    // by the group, and some tools refuse such folders for their caches (@swc/core 1.16, which the
+    // `workflow` package brings in, refuses XDG_CACHE_HOME and TMPDIR). 022 is what a build gets
+    // on a developer's machine and in other CI.
+    #[cfg(unix)]
+    // SAFETY: a plain syscall on this process, before any thread starts.
+    unsafe {
+        libc::umask(0o022);
+    }
     let root = std::env::var_os(ROOT_ENV).map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
     // Where the project's tools keep their files (npm's cache, pip's, forkrail's own): all in the
     // scratch folder, the only one Lambda lets anything write to.

@@ -942,7 +942,8 @@ pub fn push_refused(project: &crate::state::Project, role: Option<&str>) -> Opti
 pub enum Pushed {
     /// A deployment of the commit, building.
     Started(Started),
-    /// No deployment: the project's `vercel.json` turns pushes to this branch off. Why, in words.
+    /// No deployment: the project's `vercel.json` turns pushes to this branch off, the pusher may
+    /// not deploy it, or it's paused. Why, in words.
     Skipped(String),
 }
 
@@ -980,6 +981,13 @@ pub async fn pushed(ctx: &Ctx, api: &Api, push: Push) -> Result<Pushed> {
     let Some(commit) = api.commit(&token, link.repo_id, &rev).await.with_context(|| format!("reading commit {rev}"))? else {
         bail!("{} has no commit {rev}", link.repo);
     };
+    // A paused project builds nothing, however the build was asked for: the commit says why.
+    if let Some(why) = remote::paused_why(ctx, &push.project).await? {
+        if let Err(e) = api.set_status(&token, link.repo_id, &commit.sha, &push.project, "error", &why, None).await {
+            eprintln!("warning: {e:#}");
+        }
+        return Ok(Pushed::Skipped(why));
+    }
     let settings = ctx.store.settings().await?;
     let target = if push.branch == link.production_branch { Target::Production } else { Target::Preview };
     let git = GitCommit {
@@ -1862,25 +1870,25 @@ mod tests {
 
     #[test]
     fn how_a_deployment_stands_on_github() {
-        let settings = Settings { base_domain: "forkrail.dev".into(), dashboard: Some("https://dash.forkrail.dev/".into()), ..Default::default() };
+        let settings = Settings { base_domain: "example.com".into(), dashboard: Some("https://dash.example.com/".into()), ..Default::default() };
         let mut project = Project { name: "pyapp".into(), ..Default::default() };
 
         // A preview that holds its branch's host: "View deployment" opens the deployment itself,
         // and the pull request's comment links the host that follows the branch.
-        let ready = record(json!({"status": "ready", "hosts": ["pyapp-a1b2c3d4.forkrail.dev", "pyapp-git-feature-logs.forkrail.dev"]}));
+        let ready = record(json!({"status": "ready", "hosts": ["pyapp-a1b2c3d4.example.com", "pyapp-git-feature-logs.example.com"]}));
         let s = standing(&ready, &project, &settings).unwrap();
         assert_eq!((s.commit, s.deployment, s.description.as_str()), ("success", "success", "Preview ready"));
-        assert_eq!(s.address.as_deref(), Some("https://pyapp-a1b2c3d4.forkrail.dev"));
-        assert_eq!(s.preview.as_deref(), Some("https://pyapp-git-feature-logs.forkrail.dev"));
+        assert_eq!(s.address.as_deref(), Some("https://pyapp-a1b2c3d4.example.com"));
+        assert_eq!(s.preview.as_deref(), Some("https://pyapp-git-feature-logs.example.com"));
         // One that left the host to a newer deployment links its own.
-        let older = record(json!({"status": "ready", "hosts": ["pyapp-a1b2c3d4.forkrail.dev"]}));
-        assert_eq!(standing(&older, &project, &settings).unwrap().preview.as_deref(), Some("https://pyapp-a1b2c3d4.forkrail.dev"));
+        let older = record(json!({"status": "ready", "hosts": ["pyapp-a1b2c3d4.example.com"]}));
+        assert_eq!(standing(&older, &project, &settings).unwrap().preview.as_deref(), Some("https://pyapp-a1b2c3d4.example.com"));
 
         // Production, live: its own name.
-        let live = record(json!({"status": "ready", "target": "production", "hosts": ["pyapp-a1b2c3d4.forkrail.dev", "pyapp.forkrail.dev"]}));
+        let live = record(json!({"status": "ready", "target": "production", "hosts": ["pyapp-a1b2c3d4.example.com", "pyapp.example.com"]}));
         project.production = Some("a1b2c3d4".into());
         let s = standing(&live, &project, &settings).unwrap();
-        assert_eq!((s.description.as_str(), s.address.as_deref()), ("Production is at this commit", Some("https://pyapp.forkrail.dev")));
+        assert_eq!((s.description.as_str(), s.address.as_deref()), ("Production is at this commit", Some("https://pyapp.example.com")));
 
         let failed = record(json!({"status": "error", "error": {"step": "Building", "message": "`npm run build` failed (exit status: 1)"}}));
         let s = standing(&failed, &project, &settings).unwrap();
@@ -1898,7 +1906,7 @@ mod tests {
         let building = record(json!({"status": "building", "building_at": state::now_rfc3339_ms()}));
         assert!(standing(&building, &project, &settings).is_none());
         assert_eq!(note_of(&building, &project, &settings).status, "⏳ Building");
-        assert_eq!(page_of(&settings, "pyapp", "a1b2c3d4").as_deref(), Some("https://dash.forkrail.dev/projects/pyapp/deployments/a1b2c3d4"));
+        assert_eq!(page_of(&settings, "pyapp", "a1b2c3d4").as_deref(), Some("https://dash.example.com/projects/pyapp/deployments/a1b2c3d4"));
     }
 
     #[test]
@@ -1907,8 +1915,8 @@ mod tests {
             project: "pyapp",
             name: "pyapp",
             status: "✅ Ready".into(),
-            preview: Some("https://pyapp-git-feature-logs.forkrail.dev".into()),
-            page: Some("https://dash.forkrail.dev/projects/pyapp/deployments/a1b2c3d4".into()),
+            preview: Some("https://pyapp-git-feature-logs.example.com".into()),
+            page: Some("https://dash.example.com/projects/pyapp/deployments/a1b2c3d4".into()),
             sha: "0123456789abcdef0123456789abcdef01234567",
         };
         let body = comment_body(&note, "2026-11-12T15:04:05Z");
@@ -1919,7 +1927,7 @@ mod tests {
         let row = body.lines().last().unwrap();
         assert_eq!(
             row,
-            "| ✅ Ready ([build log](https://dash.forkrail.dev/projects/pyapp/deployments/a1b2c3d4)) | [pyapp-git-feature-logs.forkrail.dev](https://pyapp-git-feature-logs.forkrail.dev) | `0123456` | 2026-11-12 15:04 |"
+            "| ✅ Ready ([build log](https://dash.example.com/projects/pyapp/deployments/a1b2c3d4)) | [pyapp-git-feature-logs.example.com](https://pyapp-git-feature-logs.example.com) | `0123456` | 2026-11-12 15:04 |"
         );
         // A failure's words can't break the table, and with no dashboard there's no log to link.
         let failed = Note { project: "pyapp", name: "pyapp", status: "❌ Failed: a | b\nc".into(), preview: None, page: None, sha: "0123456" };

@@ -190,7 +190,8 @@ pub async fn run(proxy: &Arc<Proxy>, target: &Target, head: &mut UpstreamHead, i
             Step::Mitigate { .. } => unreachable!("settled above"),
             Step::Decided(decision) => {
                 let Some(statics) = proxy.statics.as_ref() else { unreachable!("routes ran, so the router has statics") };
-                let routed = settle(proxy, target, head, log, &pending.engine, pending.manifest.as_ref(), statics, decision).await;
+                let varies = decision.varies;
+                let routed = by_visitor(settle(proxy, target, head, log, &pending.engine, pending.manifest.as_ref(), statics, decision).await, varies);
                 let routed = match routed {
                     Routed::Done(response) => Routed::Done(onto(response, &added)),
                     Routed::Function(mut effects) => {
@@ -296,6 +297,12 @@ async fn call(pool: &Arc<Pool>, head: &UpstreamHead, body: &mut UpstreamBody, fu
             Err(_) => return Err(timed_out(log)),
         };
         match sent {
+            Ok(response) if response.headers().contains_key(CRASHED_HEADER) => {
+                // The app died of an error the middleware threw: the worker goes with it.
+                warn!(request = %log.request_id, worker = %lease.worker.id, "middleware's app crashed");
+                pool.worker_died(&lease.worker);
+                return Err(failed(log, "MIDDLEWARE_INVOCATION_FAILED"));
+            }
             Ok(response) if response.headers().contains_key(RETRY_HEADER) => {
                 // The app or its connection failed under it: the middleware's failure, as a
                 // function's crash is (its request may have run partway).

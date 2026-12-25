@@ -16,6 +16,21 @@ Resources:
     Properties:
       RoleName: forkrail-worker
       Description: "forkrail Lambda workers. No policies: logs go to the router, not CloudWatch."
+      # But one right: to read the code caches of its function's own project
+      # (crates/common/src/codecache.rs). Lambda names a session after its function, and with the
+      # role's id that's `aws:userid`, so every function has a folder that no other can read. None of
+      # them writes: forkrail-control does. Apps never get this role's keys (crates/runtime/src/app.rs).
+      Policies:
+        - PolicyName: forkrail-worker
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: OwnCodeCaches
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/code-cache/${!aws:userid}/*
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}-*/code-cache/${!aws:userid}/*
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -47,7 +62,8 @@ Resources:
               # Not control, and not the notifier (it sends email as the team): the router sends events
               # to its queue instead, below. Nor the rest of forkrail's own, which it never calls: the
               # builders (a job of its making would run anything and report to control), the spend
-              # guard, the screenshot and cost-tag functions, the release copier. A router faces the internet.
+              # guard, the screenshot and cost-tag functions, the release copier, the upgrader. A router
+              # faces the internet.
               - Effect: Deny
                 Action: lambda:*
                 Resource:
@@ -61,6 +77,8 @@ Resources:
                   - !Sub arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:forkrail-cost-tags*
                   # The installer's release copier: it writes the release and the builder's image.
                   - !Sub arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:forkrail-install-fetch*
+                  # The upgrader (upgrade.yaml): it changes the install itself, and only control asks it.
+                  - !Sub arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:forkrail-upgrade*
               - Effect: Allow
                 Action: sqs:SendMessage
                 Resource:

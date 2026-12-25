@@ -511,6 +511,32 @@ test("'use cache' entries: pending sets, tags, soft tags and one regeneration", 
   assert.equal(await b.useCache.get('big', []), undefined);
 });
 
+test("'use cache' past its revalidate time is a miss, as with Next's own handler; 'use cache: remote' still serves it", async () => {
+  const router = new Router();
+  const [a, b] = [router.worker(), router.worker()];
+  const stream = (text) => new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(text)); c.close(); } });
+  const text = async (entry) => Buffer.from(await new Response(entry.value).arrayBuffer()).toString();
+  const at = (ago) => performance.timeOrigin + performance.now() - ago;
+  // Made 2 s ago with `cacheLife({ stale: 0, revalidate: 1, expire: 60 })`.
+  await a.useCache.set('["build","old",[]]', Promise.resolve({ value: stream('old'), tags: [], stale: 0, timestamp: at(2_000), expire: 60, revalidate: 1 }));
+  assert.equal(await b.useCache.get('["build","old",[]]', []), undefined, 'a miss: the visitor gets a fresh value');
+  assert.equal(await a.useCache.get('["build","old",[]]', []), undefined, 'from memory too');
+  await a.remoteCache.set('["remote","old",[]]', Promise.resolve({ value: stream('old'), tags: [], stale: 0, timestamp: at(2_000), expire: 60, revalidate: 1 }));
+  const remote = await b.remoteCache.get('["remote","old",[]]', []);
+  assert.equal(await text(remote), 'old', 'remote: served');
+  assert.equal(remote.revalidate, -1, 'remote: and made again in the background');
+  // Within its time it is shared by every instance, either way.
+  await a.useCache.set('["build","new",[]]', Promise.resolve({ value: stream('new'), tags: [], stale: 0, timestamp: at(200), expire: 60, revalidate: 1 }));
+  assert.equal(await text(await b.useCache.get('["build","new",[]]', [])), 'new');
+  assert.equal((await b.remoteCache.get('["build","new",[]]', [])).revalidate, 1);
+  // One without a revalidate time never goes by time.
+  await a.useCache.set('["build","ever",[]]', Promise.resolve({ value: stream('ever'), tags: [], stale: 0, timestamp: at(3_600_000), expire: Infinity, revalidate: Infinity }));
+  assert.equal(await text(await b.useCache.get('["build","ever",[]]', [])), 'ever');
+  // The rest of the handler is the same object's.
+  assert.equal(a.remoteCache.set, a.useCache.set);
+  assert.equal(a.remoteCache.updateTags, a.useCache.updateTags);
+});
+
 test('the router away: reads miss, writes are dropped, tag invalidations are kept and sent', async () => {
   const router = new Router();
   const a = router.worker();

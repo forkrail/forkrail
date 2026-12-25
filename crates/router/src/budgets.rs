@@ -20,8 +20,10 @@
 //!
 //! The check is the same every time from the same numbers, so a router that restarts pauses again
 //! at once, and two routers decide alike. While ClickHouse can't be read, the month to date is the
-//! last one read plus what this router counted since, `FORKRAIL_SPEND_BLIND_FACTOR` times (default
-//! 2: as if the other region spent as much), so being blind never lets spend through unseen.
+//! last one read plus what this router counted since, as many times over as the install has
+//! routers (at least 2), as if every other region spent as much, so being blind never lets spend
+//! through unseen. The routers are those `routers.rs` knows, counted again whenever they change;
+//! `FORKRAIL_SPEND_BLIND_FACTOR` fixes the factor instead.
 //!
 //! The team hears at 50, 75 and 100% of a budget and each further 100% up to 1,000%
 //! (`budget.reached`, with the payload webhooks written for the platform this copies expect), and
@@ -32,6 +34,7 @@
 //! budget in the table nothing is paused by it, and the router says so.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -187,7 +190,10 @@ struct State {
 pub struct Budgets {
     verdict: RwLock<Arc<Verdict>>,
     state: Mutex<State>,
-    blind_factor: i64,
+    /// `FORKRAIL_SPEND_BLIND_FACTOR`, when set: the factor, however many routers there are.
+    blind_set: Option<i64>,
+    /// Regions with a router (`routers.rs`), this one's included.
+    routers: AtomicI64,
     /// Projects paused by a check that had no registry (a new table, applied while the registry
     /// is locked): their workers are let go at the next check that has one.
     to_stop: Mutex<HashSet<String>>,
@@ -208,7 +214,8 @@ static BUDGETS: LazyLock<Budgets> = LazyLock::new(|| Budgets {
         blind_said: None,
         warned_no_budget: false,
     }),
-    blind_factor: std::env::var("FORKRAIL_SPEND_BLIND_FACTOR").ok().and_then(|v| v.parse().ok()).unwrap_or(2).max(1),
+    blind_set: std::env::var("FORKRAIL_SPEND_BLIND_FACTOR").ok().and_then(|v| v.parse::<i64>().ok()).map(|f| f.max(1)),
+    routers: AtomicI64::new(1),
     to_stop: Mutex::default(),
 });
 
@@ -221,7 +228,25 @@ pub fn paused(project: &str) -> Option<Why> {
     BUDGETS.verdict.read().unwrap().paused(project)
 }
 
+/// How many times over a blind router counts its own spend: `set` if given, else one for each
+/// region with a router and never under 2, as if each other region spent as much as this one.
+fn blind_factor_of(set: Option<i64>, routers: i64) -> i64 {
+    set.unwrap_or(routers.max(2))
+}
+
 impl Budgets {
+    /// The routers changed (`routers.rs`): `regions` have one, this router's included.
+    pub fn set_routers(&self, regions: usize) {
+        let regions = i64::try_from(regions).unwrap_or(i64::MAX).max(1);
+        if self.routers.swap(regions, Ordering::Relaxed) != regions {
+            info!(routers = regions, blind_factor = blind_factor_of(self.blind_set, regions), "spend: routers counted");
+        }
+    }
+
+    fn blind_factor(&self) -> i64 {
+        blind_factor_of(self.blind_set, self.routers.load(Ordering::Relaxed))
+    }
+
     /// The routing table changed.
     pub fn set_table(&self, routes: &Routes) {
         let table = Table::of(routes);
@@ -263,7 +288,7 @@ impl Budgets {
         }
         let mut spent: HashMap<String, Nanos> = match &state.read {
             Some((at, read, mine_then)) => {
-                let factor = if at.elapsed() >= BLIND_AFTER { self.blind_factor } else { 1 };
+                let factor = if at.elapsed() >= BLIND_AFTER { self.blind_factor() } else { 1 };
                 let mut spent = read.clone();
                 for (project, now) in &mine {
                     let since = now - mine_then.get(project).copied().unwrap_or(0);
@@ -494,7 +519,7 @@ impl Budgets {
                     let since = state.read.as_ref().map(|(at, ..)| at.elapsed());
                     if since.is_none_or(|d| d >= BLIND_WARN_AFTER) && state.blind_said.is_none_or(|at| at.elapsed() >= Duration::from_secs(600)) {
                         state.blind_said = Some(Instant::now());
-                        warn!(error = %e, blind_s = since.map(|d| d.as_secs()), factor = self.blind_factor, "spend: month to date can't be read; counting this router's own spend that many times over");
+                        warn!(error = %e, blind_s = since.map(|d| d.as_secs()), factor = self.blind_factor(), "spend: month to date can't be read; counting this router's own spend that many times over");
                         crate::events::send("spend.blind", json!({ "error": e, "blindS": since.map(|d| d.as_secs()) }));
                     }
                     None
@@ -728,7 +753,7 @@ mod tests {
                 .iter()
                 .map(|(name, budget, paused, exempt)| {
                     let paused = paused.then(|| SpendPause { at: "2026-11-19T00:00:00Z".into(), reason: "manual".into(), reserved: None });
-                    (name.to_string(), ProjectSpend { budget_n: *budget, paused, exempt: *exempt, builds: None })
+                    (name.to_string(), ProjectSpend { budget_n: *budget, paused, exempt: *exempt, builds: None, unknown: Default::default() })
                 })
                 .collect(),
         }
@@ -835,6 +860,15 @@ mod tests {
         assert_eq!(threshold(250, 100), 200);
         assert_eq!(threshold(5000, 100), 1000);
         assert_eq!(threshold(1, 0), 1000, "any spend against a zero budget is over it");
+    }
+
+    #[test]
+    fn a_blind_router_counts_its_spend_once_for_every_region_with_a_router() {
+        assert_eq!(blind_factor_of(None, 1), 2, "one router: as if another region spent as much, as before");
+        assert_eq!(blind_factor_of(None, 2), 2);
+        assert_eq!(blind_factor_of(None, 3), 3, "us-east-1, us-west-1 and Germany");
+        assert_eq!(blind_factor_of(Some(5), 2), 5, "FORKRAIL_SPEND_BLIND_FACTOR wins");
+        assert_eq!(blind_factor_of(Some(1), 3), 1);
     }
 
     #[test]

@@ -99,6 +99,9 @@ async function onBuildComplete(ctx) {
     wasmAssets: o.wasmAssets ? Object.fromEntries(Object.entries(o.wasmAssets).map(([name, abs]) => [name, path.relative(repoRoot, abs)])) : undefined,
   })
   const handlers = { repoRoot, projectDir: path.relative(repoRoot, projectDir), outputs: [], middleware: null, files }
+  // A build of Next's own tests (`__NEXT_TEST_MODE`, which Next writes into the build's code), whose
+  // pages mark where a partly prerendered page's shell ends: H marks a resume it makes as Next does.
+  handlers.testMode = Boolean(process.env.__NEXT_TEST_MODE)
   // Every static file Next lists (`.next/static`, `public/`, static pages, static metadata routes), [path served at, file from the root].
   handlers.staticFiles = (outputs.staticFiles || []).map((s) => [s.pathname, path.relative(repoRoot, s.filePath)])
   const distDir = path.isAbsolute(ctx.distDir) ? ctx.distDir : path.join(projectDir, ctx.distDir)

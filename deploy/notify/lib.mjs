@@ -340,6 +340,31 @@ ${link ? `<tr><td style="padding:20px 28px 8px"><a href="${escape(link)}" style=
   return { subject: title, text, html }
 }
 
+/**
+ * Failed deployments of one project are emailed to one person at most once this often: at once,
+ * then once more each 30 minutes while it keeps failing (someone retrying a broken build got four
+ * emails in under a minute). The ones in between reach the bell alone, and the next email says how
+ * many there were.
+ */
+export const GROUP_MS = 30 * 60 * 1000
+
+/**
+ * The item that groups `user`'s failure emails about `project` (the notifier may write `notif#*`):
+ * when that person was last emailed one (`at`) and how many failed since without one (`missed`).
+ * Null for no project.
+ */
+export function groupKey(user, project) {
+  const p = String(project ?? '').toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 100)
+  return p ? { pk: 'notif#mail', sk: `fail#${user}#${p}` } : null
+}
+
+/** A failure email's parts, saying how many more of the project failed since the last one (`GROUP_MS`). */
+export function withMissed(what, missed) {
+  const n = Math.floor(Number(missed) || 0)
+  if (!(n > 0)) return what
+  return { ...what, title: `${what.title} (${n} more since)`, body: `${String(what.body).replace(/\.+$/, "")}. ${n} more failed since the last email; each is in the dashboard's notifications.` }
+}
+
 /** The From header: `Name <address>`, or the address alone. */
 export function fromHeader(config) {
   const address = String(config?.from_email ?? '').trim()

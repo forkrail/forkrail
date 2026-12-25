@@ -57,6 +57,9 @@ pub struct Routes {
     /// says so), so a router never pauses what an older table didn't ask it to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend: Option<InstallSpend>,
+    /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
+    #[serde(flatten)]
+    pub unknown: crate::unknown::Unknown,
 }
 
 /// The install's monthly spend budget: usage-based spend in the calendar month (UTC), at list
@@ -72,6 +75,9 @@ pub struct InstallSpend {
     /// The last month (`YYYYMM`) whose end was looked at for the default's step: each is once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stepped: Option<u32>,
+    /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
+    #[serde(flatten)]
+    pub unknown: crate::unknown::Unknown,
 }
 
 /// A project's spend settings (C15): its own monthly budget, and whether it's paused.
@@ -92,6 +98,9 @@ pub struct ProjectSpend {
     /// builds), and every router counts it toward the project's budgets and the install's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builds: Option<BuildSpend>,
+    /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
+    #[serde(flatten)]
+    pub unknown: crate::unknown::Unknown,
 }
 
 /// A month's builds of a project.
@@ -307,6 +316,9 @@ pub struct ProjectRouting {
     /// from before it ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analytics: Option<WebAnalytics>,
+    /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
+    #[serde(flatten)]
+    pub unknown: crate::unknown::Unknown,
 }
 
 /// A project's Web Analytics setting.
@@ -495,6 +507,9 @@ pub struct CustomDomain {
     /// value has the issuing router look again at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<String>,
+    /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
+    #[serde(flatten)]
+    pub unknown: crate::unknown::Unknown,
 }
 
 impl CustomDomain {
@@ -621,6 +636,9 @@ pub struct Deployment {
     /// anything publishes a Next.js deployment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<NextRef>,
+    /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
+    #[serde(flatten)]
+    pub unknown: crate::unknown::Unknown,
 }
 
 /// How a Next.js deployment runs.
@@ -987,6 +1005,7 @@ mod tests {
             created: None,
             skew_id: None,
             next: None,
+            unknown: Default::default(),
         }
     }
 

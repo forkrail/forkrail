@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use forkrail_common::routes::Routes;
 use forkrail_common::rules::Program;
 use forkrail_common::statics::{Manifest, manifest_key, rules_key};
+use futures_util::StreamExt;
 
 use crate::deploy::{Ctx, check_project};
 use crate::project_routing::Versions;
@@ -58,6 +59,8 @@ const KINDS: [&str; 3] = ["packages", "sources", "uploads"];
 const SETTLED_AFTER_S: u64 = 60 * 60;
 /// Records read at once.
 const READS_AT_ONCE: usize = 16;
+/// Files deleted at once: one by one, a first sweep of many thousands would outlast control's run.
+const DELETES_AT_ONCE: usize = 16;
 
 /// The files deployment `rec` uses, by key. Only keys under its own project's folders count: a
 /// record can't name anything else for deletion.
@@ -71,6 +74,9 @@ pub fn files_of(rec: &DeploymentRecord) -> BTreeSet<String> {
     }
     if let Some(upload) = &rec.upload {
         keys.insert(upload_key(&rec.project, &upload.value().sha256));
+        // Its rebuild's source may be the dashboard's copy of the same bytes, the upload gone
+        // (publish.rs `keep_one_source`): that copy is this deployment's too.
+        keys.insert(source::archive_key(&rec.project, &upload.value().sha256));
     }
     keys
 }
@@ -111,6 +117,8 @@ pub async fn records(ctx: &Ctx, ids: &[String]) -> Result<Vec<DeploymentRecord>>
 /// went. Nothing here fails what called it: a file that can't be deleted stays, and `forkrail
 /// sweep` finds it later.
 pub async fn release(ctx: &Ctx, project: &str, removed: &[DeploymentRecord], kept: &[String]) -> usize {
+    // Their own code caches (codecache.rs), in every region they ran in.
+    crate::codecache::remove(ctx, removed).await;
     // A Next.js deployment's cache seed (`nextseed.rs`) is its own: gone with it, in every region.
     let seeds = match ctx.store.settings().await {
         Ok(settings) => {
@@ -201,6 +209,35 @@ async fn list(s3: &aws_sdk_s3::Client, bucket: &str, prefix: &str) -> Result<Vec
     Ok(objects)
 }
 
+/// Delete `left` from `bucket`, a few at once, each only while it's still the object the listing
+/// saw. A deploy since may have sent the same file again: while a sweep runs, every deploy sends
+/// its own static files and package whatever the bucket has (statics.rs, publish.rs), and the file
+/// is then that deploy's, which the sweep's reading of the deployments didn't know. Returns those
+/// kept for that reason; one gone already counts as deleted.
+async fn delete_unchanged<'a>(s3: &aws_sdk_s3::Client, bucket: &str, left: &[&'a Object]) -> Result<Vec<&'a Object>> {
+    let delete = |object: &'a Object| async move {
+        let modified = match s3.head_object().bucket(bucket).key(&object.key).send().await {
+            Ok(head) => head.last_modified().and_then(|t| u64::try_from(t.secs()).ok()),
+            Err(e) if e.as_service_error().is_some_and(|e| e.is_not_found()) => return Ok(None),
+            Err(e) => bail!("checking s3://{bucket}/{}: {}", object.key, s3_error(&e)),
+        };
+        if modified != Some(object.modified) {
+            return Ok(Some(object));
+        }
+        s3.delete_object().bucket(bucket).key(&object.key).send().await.map_err(|e| anyhow::anyhow!("deleting s3://{bucket}/{}: {}", object.key, s3_error(&e)))?;
+        Ok(None)
+    };
+    let mut kept = Vec::new();
+    let mut deletes = futures_util::stream::iter(left.iter().copied().map(delete)).buffer_unordered(DELETES_AT_ONCE);
+    while let Some(done) = deletes.next().await {
+        kept.extend(done?);
+    }
+    if !kept.is_empty() {
+        println!("  {} of them kept: sent again since they were listed", kept.len());
+    }
+    Ok(kept)
+}
+
 /// The project a stored file belongs to, from its key: `packages/<project>/<sha>.zip`.
 fn project_of(key: &str) -> Option<&str> {
     let mut parts = key.split('/');
@@ -238,7 +275,8 @@ pub async fn sweep(ctx: &Ctx, only: Option<&str>, delete: bool) -> Result<()> {
     sweep_env_layers(ctx, only, delete).await
 }
 
-/// Sealed env files' layer versions that a publish failed to delete (lambda.rs), in every region.
+/// Sealed env files' layer versions that a publish failed to delete (lambda.rs), and code caches'
+/// no project keeps (codecache.rs), in every region.
 async fn sweep_env_layers(ctx: &Ctx, only: Option<&str>, delete: bool) -> Result<()> {
     let settings = ctx.store.settings().await?;
     let home = ctx.install.home_region.clone();
@@ -251,9 +289,11 @@ async fn sweep_env_layers(ctx: &Ctx, only: Option<&str>, delete: bool) -> Result
             }
         }
     }
+    // Projects' code caches stay (codecache.rs).
+    let kept = crate::codecache::kept_layers(ctx).await?;
     for region in regions {
         let lambda = ctx.lambda_in(&region);
-        let leftovers = lambda.env_layer_leftovers(only).await.with_context(|| format!("env layers in {region}"))?;
+        let leftovers = lambda.env_layer_leftovers(only, &kept).await.with_context(|| format!("env layers in {region}"))?;
         for (layer, version) in &leftovers {
             if delete {
                 lambda.delete_layer_version(layer, *version).await?;
@@ -350,9 +390,8 @@ async fn sweep_files(ctx: &Ctx, only: Option<&str>, delete: bool) -> Result<()> 
         files += left.len() as u64;
         bytes += left_bytes;
         if delete {
-            for object in &left {
-                s3.delete_object().bucket(&bucket).key(&object.key).send().await.map_err(|e| anyhow::anyhow!("deleting s3://{bucket}/{}: {}", object.key, s3_error(&e)))?;
-            }
+            let kept = delete_unchanged(&s3, &bucket, &left).await?;
+            (files, bytes) = (files - kept.len() as u64, bytes - kept.iter().map(|o| o.bytes).sum::<u64>());
         }
     }
     // Static files, shared by every project: only in a sweep of the whole install, and only when
@@ -388,9 +427,8 @@ async fn sweep_files(ctx: &Ctx, only: Option<&str>, delete: bool) -> Result<()> 
                     files += left.len() as u64;
                     bytes += left_bytes;
                     if delete {
-                        for object in &left {
-                            s3.delete_object().bucket(&bucket).key(&object.key).send().await.map_err(|e| anyhow::anyhow!("deleting s3://{bucket}/{}: {}", object.key, s3_error(&e)))?;
-                        }
+                        let kept = delete_unchanged(&s3, &bucket, &left).await?;
+                        (files, bytes) = (files - kept.len() as u64, bytes - kept.iter().map(|o| o.bytes).sum::<u64>());
                     }
                 }
             }
@@ -567,7 +605,9 @@ mod tests {
         let keys = |set: BTreeSet<String>| set.into_iter().collect::<Vec<_>>();
 
         assert_eq!(keys(unused(&[old.clone(), older.clone()], &[again.clone(), rebuilt.clone()])), ["packages/shop/p0.zip", "sources/shop/s0.zip"]);
-        assert_eq!(keys(unused(&[old.clone()], &[])), ["packages/shop/p1.zip", "sources/shop/s1.zip", "uploads/shop/u1.zip"]);
+        // An upload's dashboard copy of the same bytes counts as the deployment's too (it may be all
+        // that's left of it: `keep_one_source`).
+        assert_eq!(keys(unused(&[old.clone()], &[])), ["packages/shop/p1.zip", "sources/shop/s1.zip", "sources/shop/u1.zip", "uploads/shop/u1.zip"]);
         assert!(unused(&[], &[old.clone()]).is_empty());
 
         // One still being made from a removed deployment has no package of its own yet: the
@@ -576,7 +616,14 @@ mod tests {
         (making.status, making.redeploy_of) = (Status::Building, Some("aaaa1111".into()));
         assert!(unused(&[old.clone()], &[making.clone()]).is_empty());
         making.status = Status::Error;
-        assert_eq!(unused(&[old.clone()], &[making]).len(), 3);
+        assert_eq!(unused(&[old.clone()], &[making]).len(), 4);
+
+        // A source kept once: its upload zipped to the dashboard's copy's bytes, so that copy is
+        // what a rebuild reads. A failed build of the same source, still kept, keeps it.
+        let published = record("gggg7777", "p3", Some("s3"), Some("s3"));
+        let failed = record("hhhh8888", "", None, Some("s3"));
+        assert_eq!(keys(unused(&[published.clone()], &[failed.clone()])), ["packages/shop/p3.zip"]);
+        assert_eq!(keys(unused(&[failed], &[published])), Vec::<String>::new());
 
         // A record can only name its own project's files.
         let mut odd = record("ffff6666", "p9", None, None);
@@ -624,5 +671,41 @@ mod tests {
         assert_eq!(static_kind(&format!("static/redirects/{a}")), Some((StaticKind::Redirects, a.as_str())));
         assert_eq!(static_kind("static/manifests/short.json"), None);
         assert_eq!((size(512 << 10), size(3 << 20), size(5 << 30)), ("512 KB".to_owned(), "3.0 MB".to_owned(), "5.00 GB".to_owned()));
+    }
+
+    /// Against a stand-in AWS (moto):
+    ///
+    ///   moto_server -p 5055
+    ///   AWS_ENDPOINT_URL=http://localhost:5055 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
+    ///   AWS_REGION=us-east-1 cargo test -p forkrail-cli --lib sweep_e2e -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "needs a stand-in AWS: moto_server on localhost:5055 (see its comment)"]
+    async fn sweep_e2e_a_file_sent_again_since_the_listing_is_kept() {
+        const BUCKET: &str = "forkrail-sweep-e2e";
+        let aws = aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await;
+        let s3 = aws_sdk_s3::Client::from_conf(aws_sdk_s3::config::Builder::from(&aws).force_path_style(true).build());
+        let _ = s3.create_bucket().bucket(BUCKET).send().await;
+        for old in list(&s3, BUCKET, "").await.unwrap() {
+            s3.delete_object().bucket(BUCKET).key(&old.key).send().await.unwrap();
+        }
+        let put = async |key: &str| {
+            s3.put_object().bucket(BUCKET).key(key).body(aws_sdk_s3::primitives::ByteStream::from_static(b"x")).send().await.unwrap();
+        };
+        let [unused, again, gone] = ["a", "b", "c"].map(|c| format!("static/{}", c.repeat(64)));
+        let many: Vec<String> = (0..40).map(|i| format!("packages/shop/{i:064}.zip")).collect();
+        for key in [&unused, &again, &gone].into_iter().chain(&many) {
+            put(key).await;
+        }
+        let stored = list(&s3, BUCKET, "").await.unwrap();
+        assert_eq!(stored.len(), 43);
+        // A deploy sends one again a second later, and another is gone already.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        put(&again).await;
+        s3.delete_object().bucket(BUCKET).key(&gone).send().await.unwrap();
+        let left: Vec<&Object> = stored.iter().collect();
+        let kept = delete_unchanged(&s3, BUCKET, &left).await.unwrap();
+        assert_eq!(kept.iter().map(|o| o.key.as_str()).collect::<Vec<_>>(), [again.as_str()], "only the one sent again");
+        let after: Vec<String> = list(&s3, BUCKET, "").await.unwrap().into_iter().map(|o| o.key).collect();
+        assert_eq!(after, [again.clone()], "the rest are deleted, many at once");
     }
 }

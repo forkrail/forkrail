@@ -458,6 +458,13 @@ pub struct Manifest {
     pub static_files: Vec<StaticFile>,
 }
 
+impl Manifest {
+    /// The folder of the compiled pages in the package (`.next/server`).
+    pub fn server_dir(&self) -> String {
+        join(&join(&self.app_dir, &self.dist_dir), "server")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum From {
@@ -1618,17 +1625,17 @@ fn visit(root: &Path, dir: &Path, prefix: &str, chain: &mut Vec<PathBuf>, out: &
 }
 
 /// The middleware's matchers, compiled: whether a path may be one the middleware runs for.
-struct Matchers(Vec<Option<fancy_regex::Regex>>);
+pub(crate) struct Matchers(Vec<Option<fancy_regex::Regex>>);
 
 impl Matchers {
-    fn of(middleware: Option<&Middleware>) -> Self {
+    pub(crate) fn of(middleware: Option<&Middleware>) -> Self {
         // A pattern this engine can't read is taken to match everything.
         Matchers(middleware.map(|m| m.matchers.iter().map(|m| fancy_regex::Regex::new(&m.regexp).ok()).collect()).unwrap_or_default())
     }
 
     /// Whether the middleware may run for `path`. `has` and `missing` conditions depend on the
     /// request, so a matcher with them counts by its path alone.
-    fn may_match(&self, path: &str) -> bool {
+    pub(crate) fn may_match(&self, path: &str) -> bool {
         self.0.iter().any(|m| match m {
             Some(regex) => regex.is_match(path).unwrap_or(true),
             None => true,
@@ -1661,8 +1668,7 @@ fn server_config(server_js: &str) -> Option<String> {
     taken.then(|| format!("{}{}{}", &server_js[..start], config, &server_js[end..]))
 }
 
-/// Whether Next's own optimizer answers `/_next/image` (the default loader, not `unoptimized`):
-/// it reads a local image by asking its own server for it, so the package must hold the images.
+/// Whether Next's optimizer is on in the app's config (the default loader, not `unoptimized`).
 fn optimizes_images(images: Option<&Value>) -> bool {
     let Some(images) = images else { return true };
     images.get("loader").and_then(Value::as_str).unwrap_or("default") == "default" && images.get("unoptimized").and_then(Value::as_bool) != Some(true)
@@ -1696,6 +1702,8 @@ pub struct Built {
     /// The most memory and the longest maxDuration a route asks for.
     pub floor: Option<crate::state::Floor>,
     pub outline: crate::state::Outline,
+    /// Whether the package holds Next's image library: something in it may use it (next_images.rs).
+    pub image_library: bool,
     /// The hash of what the package holds, and how many files.
     pub source_sha256: String,
     pub source_files: usize,
@@ -1706,19 +1714,21 @@ pub struct Built {
 
 /// Take the Next build in `dir`: write its manifest and the shared cache's seed (for deployment
 /// `deployment`) into the build folder `out`, and lay out its package and static files.
-/// `vercel_json` is the project's configuration; `path` the build's `PATH`, where its `node` is.
-pub fn collect(dir: &Path, vercel_json: Option<&Value>, out: &Path, deployment: &str, path: Option<&str>, log: &dyn BuildLog) -> Result<Built> {
+/// `vercel_json` is the project's configuration; `env` the build's variables, whose `PATH` has its
+/// `node`.
+pub fn collect(dir: &Path, vercel_json: Option<&Value>, out: &Path, deployment: &str, env: &BTreeMap<String, String>, log: &dyn BuildLog) -> Result<Built> {
     let package = match std::env::var(PRERENDERS_ENV).as_deref() {
         Ok("package") => true,
         Ok("seed") | Ok("") | Err(_) => false,
         Ok(other) => bail!("{PRERENDERS_ENV} must be `package` or `seed`, not {other:?}"),
     };
-    let node = find_node(path);
+    let node = find_node(env.get("PATH").map(String::as_str));
     let seeder = |app: &Path, dist: &str, into: &Path| {
         let tools = TempDir::new("next-seed")?;
         crate::nextseed::make(&node, tools.path(), app, dist, into, deployment)
     };
-    collect_with(dir, vercel_json, out, package, &fetch_sharp, &seeder, log)
+    let keep = Keep { prerenders: package, image_library: crate::next_images::asked(env) };
+    collect_with(dir, vercel_json, out, keep, &fetch_sharp, &seeder, log)
 }
 
 /// The path pages ask for the hashed files under, from `assetPrefix`: the prefix itself when it's
@@ -1736,7 +1746,7 @@ fn asset_path(prefix: &str) -> Option<String> {
 }
 
 /// `node` in `path` (the build's `PATH`), else whatever `node` the CLI's own finds.
-fn find_node(path: Option<&str>) -> PathBuf {
+pub(crate) fn find_node(path: Option<&str>) -> PathBuf {
     let path = path.map(str::to_owned).or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
     std::env::split_paths(&path).map(|dir| dir.join("node")).find(|node| node.is_file()).unwrap_or_else(|| PathBuf::from("node"))
 }
@@ -1747,9 +1757,16 @@ type FetchSharp<'a> = &'a dyn Fn(&str, &str, &dyn BuildLog) -> Result<PathBuf>;
 /// name, into a folder (`nextseed::make`).
 type Seeder<'a> = &'a dyn Fn(&Path, &str, &Path) -> Result<crate::nextseed::Seeded>;
 
-/// `collect`, told whether the prerendered files stay in the package once seeded, how to fetch
-/// sharp and how to seed.
-fn collect_with(dir: &Path, vercel_json: Option<&Value>, out: &Path, keep_in_package: bool, fetch: FetchSharp, seeder: Seeder, log: &dyn BuildLog) -> Result<Built> {
+/// What stays in the package though it could do without: the prerendered files once the shared
+/// cache is seeded with them, and what Next's own image optimizer needs, whoever uses it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Keep {
+    prerenders: bool,
+    image_library: bool,
+}
+
+/// `collect`, told what stays in the package, how to fetch sharp and how to seed.
+fn collect_with(dir: &Path, vercel_json: Option<&Value>, out: &Path, keep: Keep, fetch: FetchSharp, seeder: Seeder, log: &dyn BuildLog) -> Result<Built> {
     let named = vercel_json.and_then(|v| v.get("outputDirectory")).and_then(Value::as_str).map(crate::framework::clean_output).transpose()?;
     let dist = read_dist(dir, named.as_deref().unwrap_or(DIST))?;
     let version = installed(dir).map(|(text, _)| text).unwrap_or_else(|_| "unknown".to_owned());
@@ -1800,6 +1817,13 @@ fn collect_with(dir: &Path, vercel_json: Option<&Value>, out: &Path, keep_in_pac
     let prefix = asset_path(&manifest.asset_prefix).filter(|p| *p != base);
     let matchers = Matchers::of(manifest.middleware.as_ref());
     let optimizer = optimizes_images(manifest.images.as_ref());
+    // Whether an image request may reach Next's own optimizer rather than the router's, and why:
+    // it reads a local image from its own server, so the package then holds the images too.
+    let asked = match (keep.image_library, optimizer) {
+        (true, _) => Some(format!("{}=1", crate::next_images::SETTING)),
+        (false, true) => crate::next_images::optimizer_asked(&manifest, &dist.dir, &matchers)?,
+        (false, false) => None,
+    };
     let static_dir = scratch.path().join("static");
     std::fs::create_dir_all(&static_dir)?;
     let mut hashed = vec![format!("{base}/_next/static/")];
@@ -1817,7 +1841,7 @@ fn collect_with(dir: &Path, vercel_json: Option<&Value>, out: &Path, keep_in_pac
             let pathname = format!("{base}{served}");
             let meta = std::fs::metadata(&abs)?;
             let middleware = matchers.may_match(&pathname) || (!base.is_empty() && matchers.may_match(&served));
-            let server = middleware || (optimizer && is_image(&rel));
+            let server = middleware || (optimizer && asked.is_some() && is_image(&rel));
             if server {
                 kept_by_server += meta.len();
                 entries.insert(dist.packaged(&packaged), Entry { source: Source::File(abs.clone()), modified: meta.modified().ok() });
@@ -1920,7 +1944,7 @@ fn collect_with(dir: &Path, vercel_json: Option<&Value>, out: &Path, keep_in_pac
             }
         }
     };
-    let leave = seed.is_some() && !keep_in_package;
+    let leave = seed.is_some() && !keep.prerenders;
     if leave {
         // A file a fallback or a shell also names stays.
         for file in leaving.difference(&staying) {
@@ -1930,7 +1954,26 @@ fn collect_with(dir: &Path, vercel_json: Option<&Value>, out: &Path, keep_in_pac
     let prerender_files = prerendered.len();
     manifest.prerender_files = if leave { Kept::Seed } else { Kept::Package };
 
-    fix_sharp(&mut entries, fetch, log);
+    // Next's image library, in the package only when something may use it (next_images.rs).
+    let library = match asked {
+        Some(why) => Some(why),
+        None => crate::next_images::used_by_app(&manifest, &dist.dir)?,
+    };
+    match &library {
+        Some(why) => {
+            fix_sharp(&mut entries, fetch, log);
+            crate::next_images::leave_out_wasm(&mut entries);
+            if entries.keys().any(|name| crate::next_images::is_library(name)) {
+                log.info(&format!("Next's image library (sharp) is in the package: {why}"));
+            }
+        }
+        None => {
+            let bytes = crate::next_images::leave_out(&mut entries);
+            if bytes > 0 {
+                log.info(&format!("Next's image library (sharp, {:.1} MB) is left out of the package, for a faster start: nothing in the app uses it, and forkrail optimizes the app's images itself", bytes as f64 / 1e6));
+            }
+        }
+    }
 
     // The entry, beside Next's own `server.js` (which listens on PORT): forkrail's part of running
     // it (the runtime's next-standalone.cjs), then the server as the build wrote it.
@@ -1992,7 +2035,7 @@ fn collect_with(dir: &Path, vercel_json: Option<&Value>, out: &Path, keep_in_pac
     };
     let (source_sha256, source_files) = hash_entries(&entries)?;
     let outline = outline(&manifest);
-    Ok(Built { manifest, entries, static_dir, hashed, revalidated, floor, outline, source_sha256, source_files, seed, _scratch: scratch })
+    Ok(Built { manifest, entries, static_dir, hashed, revalidated, floor, outline, image_library: library.is_some(), source_sha256, source_files, seed, _scratch: scratch })
 }
 
 /// How many functions and prerenders a deployment's record lists: enough to read, and small
@@ -2888,7 +2931,7 @@ mod tests {
             std::fs::write(into.join("index.json"), r#"{"v":1,"built_ms":1,"entries":["ab"]}"#).unwrap();
             Ok(crate::nextseed::Seeded { entries: 1, bytes: 30, skipped: 0, built_ms: 1 })
         };
-        let b = collect_with(dir.path(), None, out.path(), true, no_fetch, &seeder, &log).unwrap();
+        let b = collect_with(dir.path(), None, out.path(), Keep { prerenders: true, ..Keep::default() }, no_fetch, &seeder, &log).unwrap();
         assert_eq!(asked.lock().unwrap().clone(), [(dir.path().join(".next/standalone/apps/web"), ".next".to_owned(), out.path().join(SEED_DIR))]);
         assert_eq!(b.seed.as_ref().map(|s| s.entries), Some(1));
         // The package: Next's server where Next put it, forkrail's entry beside it, and no env files.
@@ -2950,7 +2993,7 @@ mod tests {
         assert_eq!(b.source_files, b.entries.len());
         // Left to the seed (the default): pages go out of the package, a fallback page stays in it.
         let seeded_out = project("next-collect-seed");
-        let seeded = collect_with(dir.path(), None, seeded_out.path(), false, no_fetch, &seeder, &lines()).unwrap();
+        let seeded = collect_with(dir.path(), None, seeded_out.path(), Keep::default(), no_fetch, &seeder, &lines()).unwrap();
         assert_eq!(seeded.manifest.prerender_files, Kept::Seed);
         assert!(!seeded.entries.contains_key("apps/web/.next/server/pages/isr.html") && !seeded.entries.contains_key("apps/web/.next/server/pages/isr.json"));
         assert!(seeded.entries.contains_key("apps/web/.next/server/pages/posts/[id].html") && seeded.entries.contains_key("apps/web/.next/server/pages/isr.js"));
@@ -2960,7 +3003,7 @@ mod tests {
         // A seed that fails leaves the pages in the package, and the build goes on.
         let failing = |_: &Path, _: &str, _: &Path| -> Result<crate::nextseed::Seeded> { bail!("no node") };
         let failed_log = lines();
-        let failed = collect_with(dir.path(), None, project("next-collect-unseeded").path(), false, no_fetch, &failing, &failed_log).unwrap();
+        let failed = collect_with(dir.path(), None, project("next-collect-unseeded").path(), Keep::default(), no_fetch, &failing, &failed_log).unwrap();
         assert!(failed.seed.is_none() && failed.manifest.prerender_files == Kept::Package && failed.entries.contains_key("apps/web/.next/server/pages/isr.html"));
         assert!(failed_log.0.lock().unwrap().iter().any(|l| l.starts_with("warning: the shared cache couldn't be seeded (no node)")));
         // Next 14 without sharp of the project's own: the router optimizes its images, so nothing
@@ -2969,7 +3012,7 @@ mod tests {
         write(dir.path(), &[("node_modules/next/package.json", r#"{"version": "14.2.35"}"#)]);
         let old = lines();
         let no_seed: Seeder = &|_, _, _| panic!("no seed without the shared cache");
-        let unshared = collect_with(dir.path(), None, project("next-collect-14").path(), false, no_fetch, no_seed, &old).unwrap();
+        let unshared = collect_with(dir.path(), None, project("next-collect-14").path(), Keep::default(), no_fetch, no_seed, &old).unwrap();
         assert!(!unshared.manifest.shared_cache && unshared.manifest.prerender_files == Kept::Package);
         let old = old.0.lock().unwrap();
         assert!(!old.iter().any(|l| l.contains("sharp")), "{old:?}");
@@ -2978,9 +3021,60 @@ mod tests {
         // A middleware that runs on every path: Next's own optimizer answers, and needs sharp.
         write(dir.path(), &[(".next/server/middleware-manifest.json", r#"{"version": 3, "middleware": {"/": {"matchers": [{"regexp": "^/.*$", "originalSource": "/:path*"}]}}, "functions": {}}"#)]);
         let every = lines();
-        collect_with(dir.path(), None, project("next-collect-14-mw").path(), false, no_fetch, no_seed, &every).unwrap();
+        collect_with(dir.path(), None, project("next-collect-14-mw").path(), Keep::default(), no_fetch, no_seed, &every).unwrap();
         assert!(every.0.lock().unwrap().iter().any(|l| l.starts_with("warning: the app's middleware runs on /shop/_next/image, so Next's own optimizer answers it")));
         write(dir.path(), &[("node_modules/next/package.json", r#"{"version": "15.5.29"}"#)]);
+    }
+
+    #[test]
+    fn next_s_image_library_is_packaged_only_when_something_uses_it() {
+        let dir = project("next-image-library");
+        built(dir.path(), "", r#"{"distDir": ".next"}"#, &[(".next/server/app/page.js", "module.exports = 1"), (".next/server/app/page.js.nft.json", r#"{"version": 1, "files": ["../../../node_modules/next/package.json"]}"#)]);
+        // As Next copies it for its own optimizer, on a Mac.
+        write(
+            &dir.path().join(".next/standalone"),
+            &[
+                ("node_modules/sharp/lib/index.js", "module.exports = 1"),
+                ("node_modules/@img/colour/index.cjs", "module.exports = 1"),
+                ("node_modules/@img/sharp-darwin-arm64/package.json", r#"{"version": "0.34.5"}"#),
+                ("node_modules/@img/sharp-darwin-arm64/lib/sharp.node", "mac"),
+                ("node_modules/@img/sharp-wasm32/lib/sharp.wasm", "wasm"),
+            ],
+        );
+        let linux = project("next-image-library-linux");
+        write(linux.path(), &[("package.json", "{}"), ("lib/sharp.node", "linux")]);
+        let fetched = std::cell::Cell::new(0);
+        let fetch: FetchSharp = &|_, _, _| {
+            fetched.set(fetched.get() + 1);
+            Ok(linux.path().to_path_buf())
+        };
+        let no_seed: Seeder = &|_, _, _| bail!("no node");
+        let collected = |keep: Keep| {
+            let log = lines();
+            let b = collect_with(dir.path(), None, project("next-image-library-out").path(), keep, fetch, no_seed, &log).unwrap();
+            let library: Vec<String> = b.entries.keys().filter(|n| crate::next_images::is_library(n)).cloned().collect();
+            let logged = log.0.lock().unwrap().join("\n");
+            // The images Next's own optimizer reads: with it, in the package; without, the router's.
+            let pictures = b.entries.contains_key("public/logo.svg") && b.entries.contains_key(".next/static/media/hero.123.png");
+            let Source::File(listed) = &b.entries[ROUTER_FILES].source else { panic!("the list is a file") };
+            let listed = std::fs::read_to_string(listed).unwrap();
+            assert_eq!(listed.lines().any(|l| l == "/logo.svg"), !pictures);
+            assert!(b.static_dir.join("logo.svg").is_file());
+            (b.image_library, library, pictures, logged)
+        };
+        // Nothing uses it: gone, with nothing fetched for it.
+        let (kept, library, pictures, logged) = collected(Keep::default());
+        assert!(!kept && library.is_empty() && !pictures && fetched.get() == 0, "{library:?}");
+        assert!(logged.contains("Next's image library (sharp") && logged.contains("is left out of the package"), "{logged}");
+        // Asked for, or a route's: there, with Linux's binary in place of the Mac's and no fallback.
+        let with = ["node_modules/@img/colour/index.cjs", "node_modules/@img/sharp-linux-arm64/lib/sharp.node", "node_modules/@img/sharp-linux-arm64/package.json", "node_modules/sharp/lib/index.js"];
+        let (kept, library, pictures, logged) = collected(Keep { image_library: true, ..Keep::default() });
+        assert!(kept && library == with && pictures && fetched.get() == 1, "{library:?}");
+        assert!(logged.contains("is in the package: FORKRAIL_NEXT_IMAGE_LIBRARY=1"), "{logged}");
+        write(dir.path(), &[(".next/server/app/page.js.nft.json", r#"{"version": 1, "files": ["../../../node_modules/sharp/lib/index.js"]}"#)]);
+        let (kept, library, pictures, logged) = collected(Keep::default());
+        assert!(kept && library == with && !pictures, "{library:?}");
+        assert!(logged.contains("is in the package: app/page.js uses it"), "{logged}");
     }
 
     #[test]
@@ -3020,7 +3114,7 @@ mod tests {
             std::fs::write(into.join("index.json"), r#"{"v":1,"built_ms":1,"entries":["ab"]}"#).unwrap();
             Ok(crate::nextseed::Seeded { entries: 2, bytes: 30, skipped: 0, built_ms: 1 })
         };
-        let b = collect_with(dir.path(), None, project("next-static-404-out").path(), false, no_fetch, &seeder, &lines()).unwrap();
+        let b = collect_with(dir.path(), None, project("next-static-404-out").path(), Keep::default(), no_fetch, &seeder, &lines()).unwrap();
         assert_eq!((b.manifest.source, b.manifest.prerender_files), (From::Adapter, Kept::Seed));
         let gone = b.manifest.prerenders.iter().find(|p| p.pathname == "/gone/first").unwrap();
         assert_eq!(gone.files[0].file, ".next/server/pages/404.html");
@@ -3061,7 +3155,7 @@ mod tests {
         let log = lines();
         let no_fetch: FetchSharp = &|_, _, _| panic!("there's no sharp to swap");
         let no_seed: Seeder = &|_, _, _| bail!("no seed here");
-        let b = collect_with(dir.path(), None, project("next-rsc-out").path(), false, no_fetch, no_seed, &log).unwrap();
+        let b = collect_with(dir.path(), None, project("next-rsc-out").path(), Keep::default(), no_fetch, no_seed, &log).unwrap();
         let name = "apps/web/.next/server/app/docs/page_client-reference-manifest.js";
         let Source::File(packaged) = &b.entries[name].source else { panic!("a file") };
         let standalone = dir.path().join(".next/standalone").join(name);

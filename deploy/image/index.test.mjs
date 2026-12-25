@@ -61,14 +61,24 @@ test('never enlarged; a PNG stays PNG without a format, and becomes a palette', 
   assert.deepEqual([a.contentType, m.width, m.height, m.paletteBitDepth > 0 || m.isPalette === true], ['image/png', 64, 48, true])
 })
 
-test('WebP and AVIF become JPEG for a client that takes neither; AVIF when asked', async () => {
+test('WebP becomes JPEG for a client that takes neither; AVIF when asked', async () => {
   const webp = await put(await photo(800, 600, 'webp'))
   const a = await handler(event({ key: webp }))
   assert.equal(a.contentType, 'image/jpeg')
   assert.equal((await size(a)).width, 640)
   const avif = await handler(event({ key: webp }, { format: 'image/avif' }))
-  assert.equal(avif.contentType, 'image/avif')
-  assert.equal((await size(avif)).format, 'heif')
+  assert.deepEqual([avif.contentType, avif.optimized], ['image/avif', true])
+  assert.equal(sniff(Buffer.from(avif.body, 'base64')), 'image/avif')
+})
+
+test('an AVIF source goes out as it is, as on Vercel: no AVIF is decoded here', async () => {
+  const { width, height } = { width: 800, height: 600 }
+  const made = await sharp({ create: { width, height, channels: 3, background: '#c85028' } }).avif().toBuffer()
+  const a = await handler(event({ key: await put(made) }, { format: 'image/webp' }))
+  assert.equal(a.ok, true, a.message)
+  assert.deepEqual([a.contentType, a.optimized], ['image/avif', false])
+  assert.deepEqual(Buffer.from(a.body, 'base64'), made)
+  await assert.rejects(sharp(made).metadata(), /unsupported image format/)
 })
 
 test("a function's answer, sent in the request, kept for its own max-age or minimumCacheTTL", async () => {
@@ -151,4 +161,44 @@ test('the fetch elsewhere refuses this machine and private networks before conne
     await assert.rejects(fetchRemote(url), (e) => e.code === 'OPTIMIZED_EXTERNAL_IMAGE_REQUEST_FAILED', url)
   }
   await assert.rejects(fetchRemote('ftp://example.com/a.png'), (e) => e.code === 'OPTIMIZED_EXTERNAL_IMAGE_REQUEST_FAILED')
+})
+
+// Each fixture's EXIF loops (fixtures/README.md): read raw, libexif stalls inside sharp past any
+// timeout, holding the function until Lambda stops it.
+const fixture = (name) => readFile(new URL(`./fixtures/${name}`, import.meta.url))
+
+test('an image whose EXIF loops is optimized at once, still turned by its orientation', { timeout: 10_000 }, async () => {
+  for (const name of ['exif-cycle-jpeg.jpg', 'exif-cycle-png.png']) {
+    const source = await fixture(name)
+    const key = await put(source)
+    const started = Date.now()
+    const a = await handler(event({ key }, { width: 64, format: 'image/webp' }))
+    assert.equal(a.ok, true, a.message)
+    assert.ok(Date.now() - started < 3000, `${name} took ${Date.now() - started} ms`)
+    assert.deepEqual([a.contentType, a.optimized], ['image/webp', true], name)
+    const m = await size(a)
+    // 16x32 with Orientation 6: turned to 32x16, never enlarged.
+    assert.deepEqual([m.width, m.height], [32, 16], name)
+    assert.deepEqual(await fixture(name), source, 'the source itself is left as it was')
+  }
+})
+
+test("an AVIF whose looping EXIF can't be taken out (a mini box) goes out as it is", { timeout: 10_000 }, async () => {
+  const source = await fixture('exif-cycle-avif-mini.avif')
+  const a = await handler(event({ key: await put(source) }, { width: 64, format: 'image/webp' }))
+  assert.equal(a.ok, true, a.message)
+  assert.deepEqual([a.contentType, a.optimized], ['image/avif', false])
+  assert.deepEqual(Buffer.from(a.body, 'base64'), source)
+})
+
+test('the EXIF sanitizer keeps only the orientation, and leaves what it can\'t read alone', async () => {
+  const { sanitizeExif } = await import('./sanitize-exif.mjs')
+  const jpeg = Buffer.from(await fixture('exif-cycle-jpeg.jpg'))
+  await sanitizeExif(jpeg)
+  assert.equal((await sharp(jpeg).metadata()).orientation, 6)
+  for (const junk of [Buffer.alloc(0), Buffer.from([0xff, 0xd8]), Buffer.from('RIFF\0\0\0\0WEBPEXIF', 'latin1'), Buffer.from('not an image at all')]) {
+    const copy = Buffer.from(junk)
+    await sanitizeExif(copy)
+    assert.deepEqual(copy, junk)
+  }
 })

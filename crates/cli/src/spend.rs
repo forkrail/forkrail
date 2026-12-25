@@ -24,6 +24,11 @@ pub const DEFAULT_INSTALL_DOLLARS: f64 = 20.0;
 /// The largest budget anyone may type: past it, it's a typo.
 const MAX_DOLLARS: f64 = 10_000_000.0;
 
+/// Whether `project` is paused: nothing of it runs, is served or builds.
+pub(crate) fn is_paused(routes: &Routes, project: &str) -> bool {
+    routes.projects.get(project).and_then(|p| p.spend.as_ref()).is_some_and(|s| s.paused.is_some())
+}
+
 /// What the dashboard, the CLI and the API ask of spend protection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -175,7 +180,10 @@ pub fn apply(routes: &mut Routes, op: &SpendOp, now: &str, reserved: &BTreeMap<S
     };
     match op {
         SpendOp::Get => {}
-        SpendOp::SetInstall { dollars } => routes.spend = Some(InstallSpend { budget_n: nanos(*dollars)?, auto: false, stepped: None }),
+        SpendOp::SetInstall { dollars } => {
+            let unknown = routes.spend.take().map(|s| s.unknown).unwrap_or_default();
+            routes.spend = Some(InstallSpend { budget_n: nanos(*dollars)?, auto: false, stepped: None, unknown });
+        }
         SpendOp::Start => {
             if routes.spend.is_none() {
                 routes.spend = Some(default_install());
@@ -270,7 +278,7 @@ pub fn step_up(budget_n: i64) -> i64 {
 
 /// A new install's table: the default budget, growing until someone sets one.
 pub fn default_install() -> InstallSpend {
-    InstallSpend { budget_n: (DEFAULT_INSTALL_DOLLARS * NANO) as i64, auto: true, stepped: None }
+    InstallSpend { budget_n: (DEFAULT_INSTALL_DOLLARS * NANO) as i64, auto: true, stepped: None, unknown: Default::default() }
 }
 
 /// Do `op`: change the table, then what AWS holds (functions' reserved concurrency, and what
@@ -456,12 +464,13 @@ mod tests {
     fn budgets_and_pauses_in_the_table() {
         let mut routes = Routes::default();
         apply(&mut routes, &SpendOp::SetInstall { dollars: 20.0 }, "t", &none()).unwrap();
-        assert_eq!(routes.spend, Some(InstallSpend { budget_n: 20_000_000_000, auto: false, stepped: None }));
+        assert_eq!(routes.spend, Some(InstallSpend { budget_n: 20_000_000_000, auto: false, stepped: None, unknown: Default::default() }));
         apply(&mut routes, &SpendOp::SetProject { project: "a".into(), dollars: Some(5.5) }, "t", &none()).unwrap();
         apply(&mut routes, &SpendOp::Exempt { project: "web".into(), exempt: true }, "t", &none()).unwrap();
         let reserve: BTreeMap<String, u32> = [("b".to_owned(), 3)].into();
         let (paused, _) = apply(&mut routes, &SpendOp::Pause { projects: vec!["a".into(), "b".into()] }, "t1", &reserve).unwrap();
         assert_eq!(paused, ["a", "b"]);
+        assert!(is_paused(&routes, "a") && is_paused(&routes, "b") && !is_paused(&routes, "web") && !is_paused(&routes, "gone"));
         let v = view(&routes);
         assert_eq!(v.install_dollars, Some(20.0));
         assert_eq!(v.projects.len(), 3);
@@ -473,6 +482,7 @@ mod tests {
         // Resume all but b.
         let (_, resumed) = apply(&mut routes, &SpendOp::Resume { projects: None, keep: vec!["b".into()] }, "t3", &none()).unwrap();
         assert_eq!(resumed, [("a".to_owned(), None)]);
+        assert!(!is_paused(&routes, "a"));
         assert!(view(&routes).projects.iter().find(|p| p.project == "b").unwrap().paused.is_some());
         // An entry that says nothing more leaves the table.
         apply(&mut routes, &SpendOp::SetProject { project: "a".into(), dollars: None }, "t", &none()).unwrap();

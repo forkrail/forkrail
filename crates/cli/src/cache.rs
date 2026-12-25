@@ -10,8 +10,15 @@
 //! uses the previews', or production's while there's none, and writes the previews': code that only
 //! ever ran in a preview build never reaches a production build through it.
 //!
-//! It's written after a build that succeeded, when what it would hold has changed (`Plan::key`),
-//! and not used once it's `MAX_AGE` old, so nothing in it outlives a month.
+//! It's written after a build that succeeded, when what it would hold has changed (`Plan::key`).
+//! A cache kept again from a restored one carries on when that one was started (`Manifest::since`),
+//! and none is used once it was started `MAX_AGE` ago: the next build starts a new one.
+//!
+//! The bucket deletes a cache 7 days after it was last written (the install's lifecycle rule,
+//! install/steps.rs `bucket_rules`). A build that used one and had nothing new to write has control
+//! copy it onto itself (`Store::touch`), so a cache in use stays and one nobody builds with goes a
+//! week after its last build. Used for `MAX_AGE` at most and deleted a week after its last use, no cache
+//! is kept past 31 days.
 //!
 //! A Next.js build also keeps its dist folder's `cache` (`.next/cache`) in an archive of its own,
 //! `cache/<project>/<target>.next.tar.zst`, written after every build that succeeded, as Vercel
@@ -44,8 +51,9 @@ use crate::vercel::{self, Language, Spec};
 pub const FORMAT: u32 = 1;
 /// The archive's first entry.
 const MANIFEST_NAME: &str = "forkrail-cache.json";
-/// A cache older than this isn't used: Vercel keeps a build cache a month.
-pub const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// A cache started longer ago than this isn't used. With the bucket's rule that deletes a cache 7
+/// days after it was last written or touched, none is kept past 31 days (24 + 7).
+pub const MAX_AGE: Duration = Duration::from_secs(24 * 24 * 60 * 60);
 /// A bigger archive isn't kept: Vercel's limit on its standard build machines.
 pub const MAX_BYTES: u64 = 1 << 30;
 const ZSTD_LEVEL: i32 = 3;
@@ -103,6 +111,18 @@ pub struct Manifest {
     pub saved_ms: u64,
     /// The folders in it, relative to where they're restored.
     pub dirs: Vec<String>,
+    /// When the cache it was kept from was started, Unix milliseconds: set when a build kept it
+    /// again from a restored one, so what's in it is used `MAX_AGE` from there however often it's
+    /// kept again. None for a cache started by this archive (and from a forkrail before this).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
+}
+
+impl Manifest {
+    /// When what's in it was started, Unix milliseconds.
+    pub fn since(&self) -> u64 {
+        self.since_ms.unwrap_or(self.saved_ms).min(self.saved_ms)
+    }
 }
 
 /// What a build of one project would keep, known before it builds.
@@ -276,9 +296,9 @@ impl Plan {
         if manifest.platform != platform && self.kind != Kind::Next {
             return Err(format!("it's from another builder ({})", manifest.platform));
         }
-        let age = Duration::from_millis(now_ms().saturating_sub(manifest.saved_ms));
+        let age = Duration::from_millis(now_ms().saturating_sub(manifest.since()));
         if age > MAX_AGE {
-            return Err(format!("it's {} days old", age.as_secs() / 86_400));
+            return Err(format!("it was started {} days ago (a new one is started after {} days)", age.as_secs() / 86_400, MAX_AGE.as_secs() / 86_400));
         }
         // A `node_modules` of other versions is still most of the way there, and the install
         // command makes it right. Requirements are used whole or not at all.
@@ -301,7 +321,7 @@ impl Plan {
     }
 
     pub fn manifest(&self, platform: &str, dirs: Vec<String>) -> Manifest {
-        Manifest { format: FORMAT, kind: self.kind, key: self.key.clone(), platform: platform.to_owned(), saved_ms: now_ms(), dirs }
+        Manifest { format: FORMAT, kind: self.kind, key: self.key.clone(), platform: platform.to_owned(), saved_ms: now_ms(), dirs, since_ms: None }
     }
 }
 
@@ -713,10 +733,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(fresh.join(".next/cache/.rscinfo")).unwrap(), r#"{"encryption.key":"k1"}"#);
         assert!(!fresh.join("node_modules").exists() && !fresh.join(".next/server").exists());
 
-        // A month-old one isn't used, nor an archive of the dependencies' kind.
+        // One started over MAX_AGE ago isn't used, however recently it was kept again, nor an
+        // archive of the dependencies' kind.
         let mut old = again.manifest("test", vec![".next/cache".into()]);
         old.saved_ms -= MAX_AGE.as_millis() as u64 + 86_400_000;
-        assert!(again.accepts(&old, "test").unwrap_err().contains("31 days"));
+        assert!(again.accepts(&old, "test").unwrap_err().contains("started 25 days ago"));
+        let mut kept_again = again.manifest("test", vec![".next/cache".into()]);
+        kept_again.since_ms = Some(kept_again.saved_ms - MAX_AGE.as_millis() as u64 - 86_400_000);
+        assert!(again.accepts(&kept_again, "test").unwrap_err().contains("started 25 days ago"));
+        kept_again.since_ms = Some(kept_again.saved_ms - 20 * 86_400_000);
+        assert!(again.accepts(&kept_again, "test").is_ok(), "20 days in, still used");
         assert!(again.accepts(&deps.manifest("test", vec![]), "test").is_err());
     }
 
@@ -847,7 +873,7 @@ mod tests {
         assert!(!other.join("node_modules").exists());
         let mut old = plan.manifest("test", vec![]);
         old.saved_ms -= MAX_AGE.as_millis() as u64 + 86_400_000;
-        assert!(plan.accepts(&old, "test").unwrap_err().contains("31 days"));
+        assert!(plan.accepts(&old, "test").unwrap_err().contains("started 25 days ago"));
     }
 
     #[cfg(unix)]
@@ -856,7 +882,7 @@ mod tests {
         let tmp = TempDir::new("cache-escape").unwrap();
         let (base, staging) = (tmp.path().join("base"), tmp.path().join("staging"));
         std::fs::create_dir_all(&base).unwrap();
-        let manifest = Manifest { format: FORMAT, kind: Kind::Node, key: "k".into(), platform: "test".into(), saved_ms: now_ms(), dirs: vec!["node_modules".into()] };
+        let manifest = Manifest { format: FORMAT, kind: Kind::Node, key: "k".into(), platform: "test".into(), saved_ms: now_ms(), dirs: vec!["node_modules".into()], since_ms: None };
         // One archive per trick: a file outside the listed folders, and a file through a link.
         let archive = |entries: &[(&str, Option<&str>)]| {
             let path = tmp.path().join("bad.tar.zst");

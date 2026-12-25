@@ -1488,7 +1488,7 @@ mod tests {
             }
         };
         // The live APIs: `functions` names api/main.py, routes send everything to it; JavaScript
-        // files beside it (bayut's) don't make it several functions.
+        // files beside it don't make it several functions.
         let live = r#"{"version": 2, "functions": {"api/main.py": {"memory": 768}}, "routes": [{"src": "/(.*)", "dest": "api/main.py"}]}"#;
         assert_eq!(kind(&[("vercel.json", live), ("requirements.txt", "fastapi\n"), ("api/main.py", FASTAPI_APP), ("api/auth.js", NODE_FN), ("api/index.js", NODE_FN)]), "one: api/main.py");
         // forkrail's own api/main.py, and a helper module beside it (not a function).
@@ -1665,7 +1665,7 @@ mod tests {
     #[test]
     fn other_rules_are_refused() {
         let cases = [
-            // bayut: two functions and a specific route
+            // two functions and a specific route
             (r#"{"functions": {"api/main.py": {"memory": 512}, "api/auth.js": {"memory": 1024}},
                  "routes": [{"src": "/api/auth", "dest": "api/auth.js"}, {"src": "/(.*)", "dest": "api/main.py"}]}"#, "2 entries"),
             (r#"{"builds": [{"src": "api/main.py"}], "routes": [{"src": "/(", "dest": "api/main.py"}]}"#, "isn't one forkrail can run"),

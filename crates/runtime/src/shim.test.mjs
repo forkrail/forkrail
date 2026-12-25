@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { zstdDecompressSync } from 'node:zlib';
 
 // FORKRAIL_TEST_SHIM: another shim to run under (to see these tests fail on a broken one).
 const SHIM = process.env.FORKRAIL_TEST_SHIM ?? fileURLToPath(new URL('./shim.mjs', import.meta.url));
@@ -592,5 +593,233 @@ test("the loop guard's mark goes on calls to the install's own hosts, and only t
     app.stop();
     target.close();
     rmSync(hostsDir, { recursive: true, force: true });
+  }
+});
+
+// The answer to a request, as bytes.
+function askBytes(port, { path, headers }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path, method: 'POST', headers }, (res) => {
+      const chunks = [];
+      res.on('data', (d) => chunks.push(d));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('the code cache: made after the app ran, then read by the deployment it ships with', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'forkrail-code-cache-'));
+  const secret = 'a'.repeat(32);
+  const files = {
+    'server.cjs': `#!/usr/bin/env node
+      const http = require('node:http');
+      const lib = require('./lib.cjs');
+      http.createServer(async (req, res) => {
+        if (req.url === '/throw') return res.end(lib.fails().stack);
+        res.end(lib.render(3) + ' ' + (await lib.later()) + ' ' + require.resolve('./lib.cjs').endsWith('lib.cjs') + ' ' + (require.main === module));
+      }).listen(Number(process.env.PORT), '127.0.0.1');
+    `,
+    'lib.cjs': `'use strict';
+exports.render = (n) => Array.from({ length: n }, (_, i) => i * 2).join(',');
+exports.fails = () => new Error('here');
+exports.later = () => import('./esm.mjs').then((m) => m.value);
+`,
+    'esm.mjs': `export const value = 'esm';`,
+  };
+  try {
+    const made = await start(files, 'server.cjs', { FORKRAIL_CODE_CACHE_SECRET: secret });
+    let pack;
+    try {
+      assert.equal(made.out.control.find((m) => m.type === 'listening').code_cache, '0 of 2 modules read compiled');
+      assert.equal((await ask(made.port, { path: '/', headers: { 'x-forkrail-request-id': rid(1) } })).text, '0,2,4 esm true true');
+      // Each module keeps its own lines: Node's wrapper is on a line of its own.
+      assert.match((await ask(made.port, { path: '/throw', headers: { 'x-forkrail-request-id': rid(2) } })).text, /lib\.cjs:3:/);
+      // Another secret is a request like any other, the app's.
+      const other = await askBytes(made.port, { path: '/', headers: { 'x-forkrail-code-cache': 'b'.repeat(32), 'x-forkrail-request-id': rid(3) } });
+      assert.equal(other.body.toString(), '0,2,4 esm true true');
+      const asked = await askBytes(made.port, { path: '/', headers: { 'x-forkrail-code-cache': secret } });
+      assert.equal(asked.status, 200);
+      assert.equal(asked.headers['x-forkrail-code-cache-node'], process.version);
+      assert.equal(asked.headers['x-forkrail-code-cache-left'], '0');
+      assert.equal(asked.headers['x-forkrail-code-cache-files'], '2');
+      // The three with an id came through the router; the runtime's own request doesn't count.
+      assert.equal(asked.headers['x-forkrail-code-cache-requests'], '3');
+      // The magic, the index's length, the index, the caches.
+      pack = zstdDecompressSync(asked.body);
+      assert.equal(pack.toString('latin1', 0, 6), 'FRCC1\n');
+      const start = 10 + pack.readUInt32LE(6);
+      const index = JSON.parse(pack.toString('utf8', 10, start));
+      assert.equal(Object.keys(index).length, 2);
+      for (const name of Object.keys(index)) assert.match(name, /^[0-9a-f]{40}$/);
+      // Every cache on 8 bytes, so that V8 reads it in place.
+      for (const [offset, length] of Object.values(index)) assert.ok((start + offset) % 8 === 0 && length > 0 && start + offset + length <= pack.length);
+      // What Node says of the way `import()` is reached isn't the app's to read.
+      assert.doesNotMatch(made.out.stderr, /ExperimentalWarning/);
+    } finally {
+      made.stop();
+    }
+
+    // The next deployment, which a layer brings it.
+    writeFileSync(join(work, 'cjs.pack'), pack);
+    const shipped = { FORKRAIL_CODE_CACHE_SECRET: secret, FORKRAIL_CJS_CACHE: join(work, 'cjs.pack') };
+    const used = await start(files, 'server.cjs', shipped);
+    try {
+      assert.equal(used.out.control.find((m) => m.type === 'listening').code_cache, '2 of 2 modules read compiled');
+      assert.equal((await ask(used.port, { path: '/', headers: { 'x-forkrail-request-id': rid(4) } })).text, '0,2,4 esm true true');
+      assert.match((await ask(used.port, { path: '/throw', headers: { 'x-forkrail-request-id': rid(5) } })).text, /lib\.cjs:3:/);
+    } finally {
+      used.stop();
+    }
+
+    // A module the deployment changed is compiled again; the others are read.
+    const changed = await start({ ...files, 'lib.cjs': files['lib.cjs'].replace('i * 2', 'i * 3') }, 'server.cjs', shipped);
+    try {
+      assert.equal(changed.out.control.find((m) => m.type === 'listening').code_cache, '1 of 2 modules read compiled');
+      assert.equal((await ask(changed.port, { path: '/', headers: { 'x-forkrail-request-id': rid(6) } })).text, '0,3,6 esm true true');
+    } finally {
+      changed.stop();
+    }
+
+    // Off: Node compiles everything itself, and nothing is said.
+    const none = await start(files, 'server.cjs');
+    try {
+      assert.equal(none.out.control.find((m) => m.type === 'listening').code_cache, undefined);
+      const asked = await askBytes(none.port, { path: '/', headers: { 'x-forkrail-code-cache': secret, 'x-forkrail-request-id': rid(7) } });
+      assert.equal(asked.body.toString(), '0,2,4 esm true true');
+    } finally {
+      none.stop();
+    }
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('the code cache a deployment has of its own: read once it has been downloaded, never waited for', async () => {
+  const { renameSync } = await import('node:fs');
+  const work = mkdtempSync(join(tmpdir(), 'forkrail-live-cache-'));
+  const secret = 'c'.repeat(32);
+  const live = join(work, 'live.pack');
+  const files = {
+    'server.cjs': `
+      const http = require('node:http');
+      require('./first.cjs');
+      http.createServer((req, res) => {
+        res.end(require('./route.cjs').say(req.url));
+      }).listen(Number(process.env.PORT), '127.0.0.1');
+    `,
+    'first.cjs': `exports.first = () => 1;`,
+    'route.cjs': `${Array.from({ length: 200 }, (_, i) => `function f${i}(x) { return x + ${i}; }`).join('\n')}\nexports.say = (url) => 'route ' + url + f7(1);`,
+  };
+  const pull = async (port) => {
+    const asked = await askBytes(port, { path: '/', headers: { 'x-forkrail-code-cache': secret } });
+    assert.equal(asked.status, 200);
+    return { ...asked, pack: zstdDecompressSync(asked.body) };
+  };
+  const route = async (app) => (await ask(app.port, { path: '/x', headers: { 'x-forkrail-request-id': rid(1) } })).text;
+  const started = (app) => app.out.control.find((m) => m.type === 'listening').code_cache;
+  try {
+    // No download yet: the app starts all the same, and what it is asked for later finds none either.
+    const made = await start(files, 'server.cjs', { FORKRAIL_CODE_CACHE_SECRET: secret, FORKRAIL_CJS_LIVE: live });
+    let before;
+    let after;
+    try {
+      assert.equal(started(made), '0 of 2 modules read compiled');
+      before = await pull(made.port);
+      assert.equal(before.headers['x-forkrail-code-cache-requests'], '0');
+      assert.equal(before.headers['x-forkrail-code-cache-files'], '2');
+      assert.equal(await route(made), 'route /x8');
+      after = await pull(made.port);
+      // The route's module came with its first request.
+      assert.equal(after.headers['x-forkrail-code-cache-files'], '3');
+      assert.equal(after.headers['x-forkrail-code-cache-requests'], '1');
+    } finally {
+      made.stop();
+    }
+
+    // There from the start: every module from it, before the one shipped with the deployment.
+    const shipped = join(work, 'cjs.pack');
+    writeFileSync(shipped, before.pack);
+    writeFileSync(live, after.pack);
+    const both = await start(files, 'server.cjs', { FORKRAIL_CODE_CACHE_SECRET: secret, FORKRAIL_CJS_CACHE: shipped, FORKRAIL_CJS_LIVE: live });
+    try {
+      assert.equal(started(both), "2 of 2 modules read compiled (2 from the deployment's own cache)");
+      assert.equal(await route(both), 'route /x8');
+    } finally {
+      both.stop();
+    }
+
+    // Arriving after the app started: the shipped one until then, and its own for what's loaded later.
+    rmSync(live);
+    const late = await start(files, 'server.cjs', { FORKRAIL_CODE_CACHE_SECRET: secret, FORKRAIL_CJS_CACHE: shipped, FORKRAIL_CJS_LIVE: live });
+    try {
+      assert.equal(started(late), '2 of 2 modules read compiled');
+      writeFileSync(`${live}.part`, after.pack);
+      renameSync(`${live}.part`, live);
+      assert.equal(await route(late), 'route /x8');
+      const pulled = await pull(late.port);
+      assert.equal(pulled.headers['x-forkrail-code-cache-files'], '3');
+    } finally {
+      late.stop();
+    }
+
+    // None, or not one: the shipped one alone, and the app is none the wiser.
+    for (const nothing of ['', 'not a pack at all']) {
+      writeFileSync(live, nothing);
+      const none = await start(files, 'server.cjs', { FORKRAIL_CODE_CACHE_SECRET: secret, FORKRAIL_CJS_CACHE: shipped, FORKRAIL_CJS_LIVE: live });
+      try {
+        assert.equal(started(none), '2 of 2 modules read compiled');
+        assert.equal(await route(none), 'route /x8');
+      } finally {
+        none.stop();
+      }
+    }
+
+    // More than an answer holds: the biggest that fit, and how many didn't.
+    const small = await start(files, 'server.cjs', { FORKRAIL_CODE_CACHE_SECRET: secret, FORKRAIL_CODE_CACHE_MAX_BYTES: '700' });
+    try {
+      assert.equal(await route(small), 'route /x8');
+      const pulled = await pull(small.port);
+      assert.ok(pulled.body.length <= 700);
+      const kept = Number(pulled.headers['x-forkrail-code-cache-files']);
+      assert.ok(kept < 3);
+      assert.equal(Number(pulled.headers['x-forkrail-code-cache-left']), 3 - kept);
+    } finally {
+      small.stop();
+    }
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+// An entry that exports its app and never listens (`module.exports = app`, as an Express app is
+// written for Vercel's `@vercel/node`), started through the launcher the build writes for it
+// (crates/cli/src/nodeapp.rs launcher_source, here beside the entry instead of in .forkrail/).
+test('an app its entry only exports is served through the launcher', async () => {
+  const launcher = (target) =>
+    `const module = await import(new URL(${JSON.stringify(target)}, import.meta.url).href);\n` +
+    `const serve = globalThis[Symbol.for('forkrail.serve')];\n` +
+    `if (typeof serve === 'function') serve(module, ${JSON.stringify(target)});\n`;
+  // Express-like: a (req, res) function with its own `listen`.
+  const express = `
+    const http = require('node:http');
+    const app = (req, res) => res.end('exported ' + req.url);
+    app.listen = (...args) => http.createServer(app).listen(...args);
+    module.exports = app;
+  `;
+  for (const [name, source] of [
+    ['express-like', express],
+    ['a plain handler', `module.exports = (req, res) => res.end('exported ' + req.url);`],
+  ]) {
+    const app = await start({ 'index.js': source, 'launch.mjs': launcher('./index.js') }, 'launch.mjs');
+    try {
+      const answer = await ask(app.port, { path: '/hello', headers: { 'x-forkrail-request-id': 'r1' } });
+      assert.equal(answer.status, 200, name);
+      assert.equal(answer.text, 'exported /hello', name);
+    } finally {
+      app.stop();
+    }
   }
 });

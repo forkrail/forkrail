@@ -9,8 +9,13 @@
 #   REGION              its region
 #   PUBLIC_IP           the box's Elastic IP, and
 #   PRIVATE_IP          its private address, both in its certificate
-#   FILES               the folder with config.xml, users.xml and schema.sql
+#   FILES               the folder with config.xml, users.xml, schema.sql and the migrations
 #   CLICKHOUSE_VERSION  the server's version
+#
+# schema.sql is safe to run again (IF NOT EXISTS, ADD COLUMN IF NOT EXISTS). A change that isn't,
+# such as a materialized view made again or rows filled in, is a migration: migration-NNNN-*.sql,
+# run once each, in order, and noted in forkrail.migrations. `forkrail upgrade` runs this again
+# when any of these files changed.
 set -euo pipefail
 : "${BUCKET:?}" "${REGION:?}" "${PUBLIC_IP:?}" "${PRIVATE_IP:?}" "${FILES:?}" "${CLICKHOUSE_VERSION:?}"
 export AWS_REGION="$REGION"
@@ -35,7 +40,10 @@ chown -R clickhouse:clickhouse /etc/clickhouse-server/tls
 chmod 600 /etc/clickhouse-server/tls/key.pem
 
 step "settings and users"
+# The server starts again only for settings it doesn't have yet: users it reads by itself.
+settings_before=$( (cat /etc/clickhouse-server/config.d/forkrail.xml 2>/dev/null || true) | sha256sum)
 install -o clickhouse -g clickhouse -m 644 "$FILES/config.xml" /etc/clickhouse-server/config.d/forkrail.xml
+settings_after=$(sha256sum < /etc/clickhouse-server/config.d/forkrail.xml)
 hash() { aws ssm get-parameter --name "$1" --with-decryption --query Parameter.Value --output text | tr -d '\n' | sha256sum | cut -d' ' -f1; }
 ingest=$(hash /forkrail/clickhouse/ingest)
 reader=$(hash /forkrail/clickhouse/reader)
@@ -51,7 +59,11 @@ mv /etc/clickhouse-server/forkrail-users.xml.tmp /etc/clickhouse-server/users.d/
 
 step "starting ClickHouse"
 systemctl enable --quiet clickhouse-server
-systemctl restart clickhouse-server
+if [ "$settings_before" != "$settings_after" ] || ! systemctl is-active --quiet clickhouse-server; then
+  systemctl restart clickhouse-server
+else
+  echo "its settings haven't changed: it keeps running"
+fi
 for _ in $(seq 90); do curl -sf http://127.0.0.1:8123/ping >/dev/null && break; sleep 1; done
 if ! curl -sf http://127.0.0.1:8123/ping >/dev/null; then
   echo "ClickHouse didn't start:" >&2
@@ -67,6 +79,21 @@ for _ in $(seq 30); do
   sleep 1
 done
 clickhouse-client --query "SELECT count() FROM system.users WHERE name IN ('ingest', 'reader', 'buildlog')" | grep -qx 3 || { echo "ClickHouse didn't load the users file" >&2; exit 1; }
+
+step "migrations"
+clickhouse-client --query "CREATE TABLE IF NOT EXISTS forkrail.migrations (name String, at DateTime DEFAULT now()) ENGINE = MergeTree ORDER BY name"
+ran=0
+for file in $(find "$FILES" -maxdepth 1 -name 'migration-[0-9][0-9][0-9][0-9]-*.sql' -printf '%f\n' | sort); do
+  name=${file%.sql}
+  if [ "$(clickhouse-client --param_name="$name" --query "SELECT count() FROM forkrail.migrations WHERE name = {name:String}")" != 0 ]; then
+    continue
+  fi
+  echo "running $name"
+  clickhouse-client --multiquery < "$FILES/$file"
+  clickhouse-client --param_name="$name" --query "INSERT INTO forkrail.migrations (name) VALUES ({name:String})"
+  ran=$((ran + 1))
+done
+echo "$ran ran"
 
 step "the certificate for the routers and the dashboard"
 aws s3 cp --quiet /etc/clickhouse-server/tls/cert.pem "s3://$BUCKET/state/analytics/ca.pem"

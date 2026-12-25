@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 
 use crate::buildlog::BuildLog;
 use crate::next::{Built, Handlers};
+use crate::next_images::{leave_out, leave_out_wasm};
 use crate::package::{self, Entry, Source, TempDir};
 
 /// The build's environment variable that keeps a build on Next's own server (`next`).
@@ -146,7 +147,7 @@ fn choose_with(out: &Path, built: &mut Built, wanted: &str, trace: Trace, fetch:
     let scratch = keep_dir(out_of(built))?;
     // The files of `public/`, which Next's adapter leaves out of its list (they are the platform's).
     let public: Vec<String> = built.manifest.static_files.iter().filter(|f| !f.immutable).map(|f| f.pathname.clone()).collect();
-    let made = match package_with(&handlers, &built.entries, &public, built.manifest.images.as_ref(), &scratch, trace, fetch, log) {
+    let made = match package_with(&handlers, &built.entries, &public, built.image_library, built.manifest.images.as_ref(), &scratch, trace, fetch, log) {
         Ok(Some(made)) => made,
         Ok(None) => return refuse(format!("@next/routing {version} couldn't be had")),
         Err(e) => return refuse(format!("its package couldn't be made: {e:#}")),
@@ -191,10 +192,11 @@ pub fn verdict(version: &str, verified: &[&str]) -> std::result::Result<(), Stri
 }
 
 /// H's entries, by their path in `app/`, from the handlers file, S's entries `s`, the paths the
-/// files of `public/` are served at (with the base path) and the build's image settings; the
-/// files it writes go in `scratch`. None when `@next/routing` couldn't be had.
+/// files of `public/` are served at (with the base path), whether S's package has Next's image
+/// library (next_images.rs) and the build's image settings; the files it writes go in `scratch`.
+/// None when `@next/routing` couldn't be had.
 #[allow(clippy::too_many_arguments)]
-fn package_with(handlers: &Handlers, s: &BTreeMap<String, Entry>, public: &[String], images: Option<&Value>, scratch: &Path, trace: Trace, fetch: FetchRouting, log: &dyn BuildLog) -> Result<Option<BTreeMap<String, Entry>>> {
+fn package_with(handlers: &Handlers, s: &BTreeMap<String, Entry>, public: &[String], library: bool, images: Option<&Value>, scratch: &Path, trace: Trace, fetch: FetchRouting, log: &dyn BuildLog) -> Result<Option<BTreeMap<String, Entry>>> {
     let h = &handlers.0;
     let text = |key: &str| h.get(key).and_then(Value::as_str).unwrap_or_default();
     let repo_root = PathBuf::from(text("repoRoot"));
@@ -283,13 +285,13 @@ fn package_with(handlers: &Handlers, s: &BTreeMap<String, Entry>, public: &[Stri
     }
 
     // What this server loads of Next beyond the entrypoints.
-    let images = optimizes_images(images);
+    let images = library && optimizes_images(images);
     let project_dir = repo_root.join(&project);
     let traced = trace(&Wanted { project_dir: &project_dir, repo_root: &repo_root, edge, instrumentation: dist_dir.join("server/instrumentation.js").is_file(), images })?;
     for name in traced.files.iter().chain(&traced.links) {
         take(name, &repo_root.join(name), &mut entries)?;
     }
-    if images {
+    if library {
         // sharp as S's package has it: Linux's binaries in place of this machine's (next.rs).
         for (name, entry) in s {
             if name.contains("node_modules/sharp/") || name.contains("node_modules/@img/") {
@@ -297,12 +299,10 @@ fn package_with(handlers: &Handlers, s: &BTreeMap<String, Entry>, public: &[Stri
             }
         }
         entries.retain(|name, _| !(name.contains("node_modules/@img/") && !s.contains_key(name)));
-        // sharp's WebAssembly build (9 MB) is the fallback it tries only after its Linux arm64
-        // binary fails to load (sharp's `lib/sharp`): with that binary here, the fallback is left
-        // out. A smaller package is a shorter start (Lambda fetches the whole zip first).
-        if entries.keys().any(|name| name.contains("@img/sharp-linux-arm64/")) {
-            entries.retain(|name, _| !name.contains("@img/sharp-wasm32") && !name.contains("@img+sharp-wasm32@"));
-        }
+        leave_out_wasm(&mut entries);
+    } else {
+        // An entrypoint's trace may still name it (`next/og`'s does), though nothing loads it.
+        leave_out(&mut entries);
     }
 
     // `@next/routing` of exactly the app's version: the project's own, or npm's.
@@ -446,6 +446,7 @@ fn manifest(h: &Value, config: &Value, statics: Map<String, Value>) -> Value {
         "env": config.get("env").filter(|v| v.is_object()).cloned().unwrap_or(json!({})),
         "poweredByHeader": flag(config.get("poweredByHeader"), true),
         "immutableAssets": flag(config.get("supportsImmutableAssets"), false),
+        "testMode": flag(h.get("testMode"), false),
         "routing": h.get("routing"),
         "functions": functions,
         "middleware": middleware,
@@ -658,10 +659,13 @@ mod tests {
         assert!(verdict("16.4.0-canary.48", &["16.4"]).unwrap_err().contains("prerelease"));
         assert!(verdict("16.3.2", &["16.4"]).unwrap_err().contains("verified on Next 16.4, not 16.3"));
         assert!(verdict("16.5.0", &["16.4"]).is_err());
+        assert_eq!(verdict("16.5.1", &["16.4", "16.5"]), Ok(()));
+        assert!(verdict("16.6.0", &["16.4", "16.5"]).unwrap_err().contains("verified on Next 16.4, 16.5, not 16.6"));
         assert!(verdict("16", &["16.4"]).unwrap_err().contains("isn't a version"));
         // The list the server itself checks at its start.
         let verified: Value = serde_json::from_str(VERIFIED).unwrap();
         assert!(verified["next"].as_array().is_some_and(|lines| !lines.is_empty()));
+        assert!(verified["next"].as_array().unwrap().iter().any(|line| line == "16.5"));
     }
 
     #[test]
@@ -742,7 +746,7 @@ mod tests {
         .collect();
         let handlers = Handlers(json!({
             "repoRoot": root, "projectDir": "web", "distDir": ".next", "nextVersion": "16.4.6", "buildId": "b1",
-            "basePath": "", "trailingSlash": false, "i18n": null, "routing": { "beforeMiddleware": [] },
+            "basePath": "", "trailingSlash": false, "i18n": null, "routing": { "beforeMiddleware": [] }, "testMode": true,
             "outputs": [
                 { "kind": "appPages", "id": "/page", "pathname": "/", "file": "web/.next/server/app/page.js", "runtime": "nodejs", "config": { "maxDuration": 30 }, "assets": [0] },
                 { "kind": "appRoutes", "id": "/api/edge/route", "pathname": "/api/edge", "file": "web/.next/server/app/api/edge/route.js", "runtime": "edge",
@@ -774,7 +778,7 @@ mod tests {
             Ok(routing_dir.clone())
         };
         let public = ["/a.txt".to_owned(), "/kept.txt".to_owned()];
-        let entries = package_with(&handlers, &s, &public, None, &scratch, &trace, &fetched, &Quiet).unwrap().unwrap();
+        let entries = package_with(&handlers, &s, &public, true, None, &scratch, &trace, &fetched, &Quiet).unwrap().unwrap();
         assert_eq!(*asked.borrow(), Some((true, false, true)));
 
         let has = |name: &str| entries.contains_key(name);
@@ -806,6 +810,7 @@ mod tests {
         let m: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!((m["projectDir"].as_str(), m["distDir"].as_str(), m["buildId"].as_str(), m["deploymentId"].as_str()), (Some("web"), Some(".next"), Some("b1"), Some("dpl")));
         assert_eq!((m["compress"].as_bool(), m["poweredByHeader"].as_bool(), m["validateRsc"].as_bool()), (Some(false), Some(false), Some(true)));
+        assert_eq!(m["testMode"], true, "a build of Next's own tests");
         assert_eq!(m["env"]["A"], "1");
         assert_eq!(m["functions"]["/"]["type"], "APP_PAGE");
         assert_eq!(m["functions"]["/"]["ssg"], true);
@@ -823,8 +828,18 @@ mod tests {
         assert_eq!(m["statics"]["/kept.txt"], "web/public/kept.txt");
         assert!(has("web/.next/static/chunks/kept.js") && has("web/public/kept.txt"));
 
+        // Nothing uses Next's image library: its optimizer isn't traced, S's sharp isn't taken, and
+        // one a trace names is left out.
+        let without = |wanted: &Wanted| {
+            assert!(!wanted.images);
+            Ok(Traced { files: vec!["node_modules/@next/env/dist/index.js".to_owned(), "node_modules/@img/sharp-darwin-arm64/lib/sharp.node".to_owned()], links: vec![], routing: None })
+        };
+        let lean = package_with(&handlers, &s, &public, false, None, &scratch, &without, &fetched, &Quiet).unwrap().unwrap();
+        assert!(!lean.keys().any(|name| crate::next_images::is_library(name)));
+        assert!(entries.keys().filter(|name| !crate::next_images::is_library(name)).all(|name| lean.contains_key(name)));
+
         // No @next/routing of the version: no package (the build stays on Next's own server).
         let missing = |_: &str, _: &dyn BuildLog| -> Result<PathBuf> { bail!("offline") };
-        assert!(package_with(&handlers, &s, &public, None, &scratch, &trace, &missing, &Quiet).unwrap().is_none());
+        assert!(package_with(&handlers, &s, &public, true, None, &scratch, &trace, &missing, &Quiet).unwrap().is_none());
     }
 }

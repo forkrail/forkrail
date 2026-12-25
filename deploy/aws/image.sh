@@ -45,7 +45,7 @@ usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 # zip (fixed times, sorted names).
 build() {
   rm -rf "$OUT/pkg" "$OUT/image.zip" && mkdir -p "$OUT/pkg"
-  cp "$SRC/index.mjs" "$SRC/package.json" "$OUT/pkg/"
+  cp "$SRC/index.mjs" "$SRC/sanitize-exif.mjs" "$SRC/package.json" "$OUT/pkg/"
   (cd "$OUT/pkg" && npm install --omit=dev --os=linux --cpu=arm64 --libc=glibc --no-audit --no-fund --silent >&2)
   [ -d "$OUT/pkg/node_modules/@img/sharp-linux-arm64" ] || die "sharp's Linux arm64 build didn't install"
   # sharp's WebAssembly build is its fallback where there's no native one; Lambda has the native
@@ -109,7 +109,8 @@ ensure_images_expiry() {
 # A local copy with every package, for tests and local runs, outside the source folder.
 dev() {
   mkdir -p "$OUT/dev"
-  cp "$SRC/index.mjs" "$SRC/index.test.mjs" "$SRC/package.json" "$OUT/dev/"
+  cp "$SRC/index.mjs" "$SRC/sanitize-exif.mjs" "$SRC/index.test.mjs" "$SRC/package.json" "$OUT/dev/"
+  cp -R "$SRC/fixtures" "$OUT/dev/"
   if [ ! -d "$OUT/dev/node_modules/sharp" ] || [ "$SRC/package.json" -nt "$OUT/dev/node_modules" ]; then
     (cd "$OUT/dev" && npm install --no-audit --no-fund --silent >&2)
   fi

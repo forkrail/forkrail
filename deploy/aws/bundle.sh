@@ -12,9 +12,13 @@
 # build` (so an install publishes the dashboard without building it: a new AWS
 # account's functions may get only 512 MB, and the build needs about 1.5 GB), and copies the
 # builder image BUILDER_IMAGE (a registry reference, `repo@sha256:...`; crane must be signed in to
-# its registry) into DIR/builder with crane. Without BUILDER_IMAGE, the image of the forkrail-builder
-# function that AWS_PROFILE reaches is used: read only, nothing in that account changes. `keep`
-# keeps the image DIR has from an earlier run and reads no AWS account at all.
+# its registry) into DIR/builder with crane. Without BUILDER_IMAGE, the image is built from this
+# checkout (deploy/aws/builder.sh image, with the binaries compiled here) and pushed to the
+# forkrail-builder repository of the account AWS_PROFILE reaches, which nothing runs from until a
+# stack is applied with it. `keep` keeps the image DIR has from an earlier run and reads no AWS
+# account at all. Whichever it is, its builder and runtime must be the ones compiled here (the
+# image's dev.forkrail.builder-sha256 and runtime-sha256 labels), or there's no release: 0.1.6
+# shipped the image a running builder had, made from 0.1.4's code.
 #
 # FORKRAIL_WEB_DIR is the dashboard checkout to build (default web/ beside this repo's root).
 #
@@ -51,7 +55,7 @@ export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=~"
 # which other tars warn about.
 export COPYFILE_DISABLE=1
 log "building the arm64 binaries"
-(cd "$ROOT" && cargo zigbuild --release --target "$TARGET.2.34" -p forkrail-router -p forkrail-runtime -p forkrail-control -p forkrail-guard >&2)
+(cd "$ROOT" && cargo zigbuild --release --target "$TARGET.2.34" -p forkrail-router -p forkrail-runtime -p forkrail-control -p forkrail-guard -p forkrail-builder >&2)
 cp "$RELEASE/forkrail-router" "$DIR/forkrail-router"
 
 for fn in control guard notify image screenshot; do
@@ -92,10 +96,9 @@ if [ "$IMAGE" = keep ]; then
   [ -f "$DIR/builder/index.json" ] || die "keep: $DIR has no builder image from an earlier run"
   log "keeping the builder image in $DIR/builder"
 elif [ -z "$IMAGE" ]; then
-  IMAGE="$(aws lambda get-function --function-name forkrail-builder --query 'Code.ImageUri' --output text)"
-  # Lambda reports the tag it was given; crane wants the digest it resolved to.
-  resolved="$(aws lambda get-function --function-name forkrail-builder --query 'Code.ResolvedImageUri' --output text)"
-  [ -n "$resolved" ] && [ "$resolved" != None ] && IMAGE="$resolved"
+  log "building the builder image from this checkout"
+  IMAGE="$(FORKRAIL_PREBUILT=1 "$ROOT/deploy/aws/builder.sh" image)"
+  [[ "$IMAGE" == *"@sha256:"* ]] || die "builder.sh printed no image"
   registry="${IMAGE%%/*}"
   aws ecr get-login-password | crane auth login "$registry" -u AWS --password-stdin >&2
 fi
@@ -104,13 +107,25 @@ if [ "$IMAGE" != keep ]; then
   rm -rf "$DIR/builder"
   crane pull --format=oci --platform linux/arm64 "$IMAGE" "$DIR/builder"
 fi
+log "checking the builder image holds this release's builder and runtime"
+python3 -I "$ROOT/deploy/release/image_labels.py" "$DIR/builder" \
+  "dev.forkrail.builder-sha256=$(shasum -a 256 "$RELEASE/forkrail-builder" | cut -d' ' -f1)" \
+  "dev.forkrail.runtime-sha256=$(shasum -a 256 "$RELEASE/forkrail-runtime" | cut -d' ' -f1)" ||
+  die "the builder image isn't this release's: run without BUILDER_IMAGE to build it from this checkout"
 
 commit="$(git -C "$ROOT" rev-parse HEAD)"
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/crates/cli/Cargo.toml" | head -1)"
+# The public key the control function (and so the upgrader) was built to trust: a test key from
+# FORKRAIL_RELEASE_KEY, or forkrail's own (deploy/release/release-key.pub). publish.sh publishes
+# only a release built with forkrail's own.
+release_key="${FORKRAIL_RELEASE_KEY:-}"
+[ -n "$release_key" ] || release_key="$(grep -v '^#' "$ROOT/deploy/release/release-key.pub" | grep -m1 .)"
+release_key="$(printf '%s' "$release_key" | tr -d '[:space:]')"
 cat > "$DIR/manifest.json" <<JSON
 {
   "version": "$version",
   "commit": "$commit",
+  "release_key": "$release_key",
   "router": "forkrail-router",
   "control": "control.zip",
   "notify": "notify.zip",

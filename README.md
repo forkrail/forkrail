@@ -54,7 +54,8 @@ It's built for production from the start: routers in every region you choose wit
 |---|---|
 | **Git deploys** | Every push builds in your own account. Every branch gets its own preview URL, posted as a comment on the pull request. |
 | **Instant rollbacks** | Every deployment is kept. Promote any of them, or roll production back, in about five seconds. |
-| **The frameworks you use** | SvelteKit, Astro, Nuxt, TanStack Start, React Router, Remix, Vite and static sites. FastAPI, Django, Flask, Express, Hono, Go and Rust APIs. Next.js in beta. |
+| **The frameworks you use** | Next.js, SvelteKit, Astro, Nuxt, TanStack Start, React Router, Remix, Vite and static sites. FastAPI, Django, Flask, Express, Hono, Go and Rust APIs. |
+| **Fast cold starts** | Node APIs ship only the npm files they read, and production deployments get a code cache made at deploy, so a cold start loads and compiles less. |
 | **Concurrent compute** | One function instance serves many requests at once, so ten requests in flight are billed as one function, not ten. |
 | **Domains** | Add a domain and its certificate is issued and renewed for you. Redirects, wildcards and per-branch domains. |
 | **Logs** | Every request with everything your app printed for it. Search, filter and follow it live. |
@@ -62,6 +63,7 @@ It's built for production from the start: routers in every region you choose wit
 | **Web Analytics** | Cookieless page views and custom events. Apps that already use `@vercel/analytics` need no change. |
 | **Firewall** | Custom rules, rate limits, bot challenges, IP blocks and an attack mode. Vercel firewall rules import as they are. |
 | **Spend limits** | One monthly budget for the team and one per project. Owners hear at 50%, 75% and 100%, and a project at its limit pauses until you resume it. |
+| **Upgrades** | Upgrade from the dashboard or with `forkrail upgrade` while your apps keep serving, and go back with one click. Only releases signed with forkrail's key are taken. |
 | **Everything else** | Cron jobs from `vercel.json`, encrypted environment variables per environment and branch, password-protected previews, and GitHub sign-in for your team. |
 
 ## Quickstart
@@ -93,6 +95,8 @@ You need:
 - a GitHub account.
 
 The installer asks everything up front, checks the account before it changes anything, then sets everything up in about 15 minutes. If a step fails it says why, and running it again carries on from that step. [docs/install.md](docs/install.md) has every detail.
+
+To upgrade later, press **Upgrade** in the dashboard (Settings > Updates), or update the CLI and run `forkrail upgrade` ([docs/install.md](docs/install.md#upgrading)).
 
 ### 3. Deploy
 

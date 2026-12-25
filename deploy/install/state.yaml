@@ -43,6 +43,11 @@ Parameters:
     Type: String
     Default: forkrail-dashboard
     AllowedPattern: "[A-Za-z0-9+=,.@_-]{1,64}"
+  UpgradeRole:
+    Type: String
+    Default: forkrail-upgrade
+    AllowedPattern: "[A-Za-z0-9+=,.@_-]{1,64}"
+    Description: The install's upgrader (upgrade.yaml), which publishes the new dashboard as an administrator would.
   AlertsTopic:
     Type: String
     Default: forkrail-alerts
@@ -150,8 +155,8 @@ Resources:
         PolicyDocument:
           Version: "2012-10-17"
           Statement:
-            # Nobody but the control function, the dashboard and the administrators reads, writes,
-            # exports, backs up or restores the items.
+            # Nobody but the control function, the dashboard, the upgrader and the administrators
+            # reads, writes, exports, backs up or restores the items.
             - Sid: OnlyForkrailAndAdministrators
               Effect: Deny
               Principal: "*"
@@ -183,6 +188,7 @@ Resources:
                       - ","
                       - - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ControlRole}
                         - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${DashboardRole}
+                        - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${UpgradeRole}
                         - !Join [",", !Ref AdminPrincipals]
             # The dashboard only reads.
             - Sid: DashboardOnlyReads
@@ -207,7 +213,8 @@ Resources:
               Condition:
                 ArnLike:
                   aws:PrincipalArn: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${DashboardRole}
-            # The control function reads and writes items one at a time, and does nothing else.
+            # The control function and the upgrader read and write items one at a time, and do
+            # nothing else.
             - Sid: ControlOnlyItems
               Effect: Deny
               Principal: "*"
@@ -225,7 +232,9 @@ Resources:
                 - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/forkrail-state/index/*
               Condition:
                 ArnLike:
-                  aws:PrincipalArn: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ControlRole}
+                  aws:PrincipalArn:
+                    - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ControlRole}
+                    - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${UpgradeRole}
       Tags:
         - Key: project
           Value: forkrail

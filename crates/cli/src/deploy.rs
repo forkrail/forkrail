@@ -134,7 +134,7 @@ pub async fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
     };
     check_project(&project)?;
     let target = if args.prod { Target::Production } else { Target::Preview };
-    let opts = publish::Options { memory: args.memory, concurrent: args.concurrent, skip_domain: args.skip_domain, same_source: args.same_source, redeploy_of: None };
+    let opts = publish::Options { memory: args.memory, concurrent: args.concurrent, skip_domain: args.skip_domain, same_source: args.same_source, redeploy_of: None, no_cache: args.no_cache };
     // The commit first: a preview of a branch gets the branch's own preview values.
     let git = git::commit(&dir);
     let dest = Destination::read(ctx, &project, target, git.as_ref()).await?;
@@ -373,7 +373,7 @@ pub async fn redeploy(ctx: &Ctx, args: Redeploy) -> Result<Published> {
         // The router's Next rules, as the record has them (their config is in the store still).
         next_router: rec.next_router.clone(),
     };
-    let opts = publish::Options { skip_domain: args.skip_domain, redeploy_of: Some(rec.id.clone()), ..Default::default() };
+    let opts = publish::Options { skip_domain: args.skip_domain, redeploy_of: Some(rec.id.clone()), no_cache: args.no_cache, ..Default::default() };
     let how = Begin {
         via: args.via,
         deployer: build.deployer.clone(),
@@ -638,40 +638,53 @@ pub async fn rollback(ctx: &Ctx, project: &str, to: Option<&str>) -> Result<Stri
 async fn set_production(ctx: &Ctx, project: &str, id: &str, rollback: bool) -> Result<()> {
     let settings = ctx.store.settings().await?;
     let host = format!("{project}.{}", settings.base_domain);
-    crate::edge::update_routes(ctx, |routes| {
-            let mut routes = routes.unwrap_or_default();
-            match routes.deployments.get(id) {
-                Some(d) if d.project == project => {}
-                Some(_) => bail!("deployment {id} belongs to another project"),
-                None => bail!("deployment {id} isn't in the routing table"),
-            }
-            routes.hosts.insert(host.clone(), id.to_owned());
-            point_domains(&mut routes, project, id);
-            routes.validate().map_err(anyhow::Error::msg)?;
-            Ok(routes)
-        })
-        .await?;
-    ctx.store
-        .update::<Project, _>(&state::project_key(project), |current| {
-            let mut p = current.context("no such project")?;
-            if rollback && p.production_history.first().is_some_and(|d| Some(d) == p.production.as_ref()) {
-                p.production_history.remove(0);
-            }
-            p.production = Some(id.to_owned());
-            p.production_history.retain(|d| d != id);
-            p.production_history.insert(0, id.to_owned());
-            Ok(p)
-        })
-        .await?;
+    let rec = record(ctx, id).await?;
+    // One built without the build cache puts the project's code caches behind a floor
+    // (codecache.rs `on_production`), under the publish lock from before production moves: no
+    // deployment publishing meanwhile starts with one of them, or takes production back after.
+    // Such a promote or rollback waits for a publish under way.
+    let lock = match crate::codecache::sets_floor(&rec) {
+        true => Some(publish::Lock::acquire(ctx, project, id).await?),
+        false => None,
+    };
+    let moved = async {
+        crate::edge::update_routes(ctx, |routes| {
+                let mut routes = routes.unwrap_or_default();
+                match routes.deployments.get(id) {
+                    Some(d) if d.project == project => {}
+                    Some(_) => bail!("deployment {id} belongs to another project"),
+                    None => bail!("deployment {id} isn't in the routing table"),
+                }
+                routes.hosts.insert(host.clone(), id.to_owned());
+                point_domains(&mut routes, project, id);
+                routes.validate().map_err(anyhow::Error::msg)?;
+                Ok(routes)
+            })
+            .await?;
+        ctx.store
+            .update::<Project, _>(&state::project_key(project), |current| {
+                let mut p = current.context("no such project")?;
+                if rollback && p.production_history.first().is_some_and(|d| Some(d) == p.production.as_ref()) {
+                    p.production_history.remove(0);
+                }
+                p.production = Some(id.to_owned());
+                p.production_history.retain(|d| d != id);
+                p.production_history.insert(0, id.to_owned());
+                crate::codecache::on_production(&mut p, &rec);
+                Ok(p)
+            })
+            .await
+    }
+    .await;
+    if let Some(lock) = lock {
+        lock.release(ctx).await;
+    }
+    moved?;
     // Production's schedules now: a rollback brings back the old deployment's own.
     crate::schedules::after_production_change(ctx, project).await;
-    match record(ctx, id).await {
-        Ok(rec) => {
-            let kind = if rollback { crate::events::DEPLOYMENT_ROLLBACK } else { crate::events::DEPLOYMENT_PROMOTED };
-            crate::events::deployment(ctx, kind, &rec).await;
-        }
-        Err(e) => eprintln!("warning: no event for {id}: {e:#}"),
-    }
+    let kind = if rollback { crate::events::DEPLOYMENT_ROLLBACK } else { crate::events::DEPLOYMENT_PROMOTED };
+    crate::events::deployment(ctx, kind, &rec).await;
+    crate::codecache::begin(ctx, &rec).await;
     Ok(())
 }
 
@@ -880,6 +893,13 @@ pub(crate) fn function_env(entry: &str, language: Language, user: &BTreeMap<Stri
         runtime.insert("PYTHONPATH".to_owned(), "/var/task/python".to_owned());
     }
     let mut app = system.clone();
+    // The runtime's own, in Lambda's environment even when the rest is sealed, and kept out of the
+    // app's (runtime app.rs).
+    for key in RUNTIME_ONLY_ENV {
+        if let Some(value) = app.remove(key) {
+            runtime.insert(key.to_owned(), value);
+        }
+    }
     app.extend(user.clone());
     let mut all = app.clone();
     all.extend(runtime.clone());
@@ -896,11 +916,26 @@ pub(crate) fn function_env(entry: &str, language: Language, user: &BTreeMap<Stri
     Ok(FunctionEnv { lambda: runtime, sealed: Some(app) })
 }
 
+/// System variables the runtime keeps to itself (`function_env`): the token control asks a function
+/// version for its code cache with, which the control function reads from the version's
+/// configuration (codecache.rs).
+const RUNTIME_ONLY_ENV: [&str; 1] = [forkrail_common::codecache::TOKEN_ENV];
+
 /// The env var a project's chosen bypass secret reaches its deployments as (protection.rs).
 pub const BYPASS_SECRET_ENV: &str = "FORKRAIL_AUTOMATION_BYPASS_SECRET";
 /// `FORKRAIL_*` names forkrail sets for a project through its own settings, never typed in: they
 /// pass at publish, and `check_user_env_key` refuses them.
 pub const SYSTEM_ENV: [&str; 1] = [BYPASS_SECRET_ENV];
+/// The `FORKRAIL_*` names a project does set itself: the switches docs/deploying.md names, which
+/// the build or the runtime reads from the project's env vars.
+pub const SWITCH_ENV: [&str; 6] = [
+    crate::codecache::SETTING,
+    crate::modulepack::SETTING,
+    crate::next_images::SETTING,
+    "FORKRAIL_PRIME",
+    "FORKRAIL_PRIME_PATHS",
+    crate::nodeapp::WHOLE_PACKAGES,
+];
 
 /// A name someone types in: what `check_env_key` refuses, and the system ones.
 pub fn check_user_env_key(key: &str) -> Result<()> {
@@ -942,9 +977,9 @@ pub(crate) fn lambda_takes(key: &str) -> bool {
 }
 
 /// What may be set: letters, digits and `_`, not starting with a digit, and none of the reserved
-/// names; the system ones (`SYSTEM_ENV`) pass.
+/// names; the system ones (`SYSTEM_ENV`) and the switches (`SWITCH_ENV`) pass.
 pub fn check_env_key(key: &str) -> Result<()> {
-    if SYSTEM_ENV.contains(&key) {
+    if SYSTEM_ENV.contains(&key) || SWITCH_ENV.contains(&key) {
         return Ok(());
     }
     let valid = key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
@@ -1212,6 +1247,8 @@ mod tests {
             reads_sealed_env: false,
             app_aws_keys: false,
             system_env: false,
+            no_cache: false,
+            seq: 0,
             env_keys: env_keys.iter().map(|k| k.to_string()).collect(),
             hosts: Vec::new(),
             config: None,
@@ -1242,6 +1279,7 @@ mod tests {
             outline: None,
             next: None,
             next_router: None,
+            unknown: Default::default(),
         }
     }
 
@@ -1291,6 +1329,15 @@ mod tests {
         for good in ["AWS_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_S3_BUCKET", "LAMBDA_FOO", "_PRIVATE", "A"] {
             assert!(check_env_key(good).is_ok(), "{good}");
         }
+        // The switches the docs name can be typed in, and reach the function; nothing near them.
+        for switch in SWITCH_ENV {
+            assert!(check_user_env_key(switch).is_ok(), "{switch}");
+            let set: BTreeMap<String, String> = [(switch.to_owned(), "0".to_owned())].into();
+            assert_eq!(function_env("server.mjs", Language::Node, &set, &BTreeMap::new(), &[]).unwrap().lambda[switch], "0");
+        }
+        for bad in ["FORKRAIL_PRIME_MAX_MS", "FORKRAIL_NEXT_CACHE", "FORKRAIL_ENV_KEY", "FORKRAIL_code_cache"] {
+            assert!(check_user_env_key(bad).is_err(), "{bad}");
+        }
         // Names Lambda won't take go in the sealed file; the rest stay where they were.
         let keys: BTreeMap<String, String> = [("AWS_ACCESS_KEY_ID".to_owned(), "AKIA".to_owned())].into();
         assert!(function_env("server.mjs", Language::Node, &keys, &BTreeMap::new(), &[]).unwrap().sealed.is_some());
@@ -1316,6 +1363,14 @@ mod tests {
         assert_eq!(sealed.sealed.as_ref(), Some(&big));
         assert!(!sealed.lambda.contains_key("BIG") && !sealed.lambda.contains_key("SMALL"));
         assert_eq!(sealed.lambda["FORKRAIL_APP_ENTRY"], "api/main.py");
+        // The code cache's token stays in Lambda's environment, sealed file or not, and out of the file.
+        let token = forkrail_common::codecache::TOKEN_ENV;
+        let system: BTreeMap<String, String> = [(token.to_owned(), "t".repeat(64)), ("VERCEL".to_owned(), "1".to_owned())].into();
+        let sealed = function_env("server.js", Language::Node, &big, &system, &[]).unwrap();
+        assert_eq!(sealed.lambda[token], "t".repeat(64));
+        assert!(sealed.sealed.as_ref().is_some_and(|file| !file.contains_key(token) && file["VERCEL"] == "1"));
+        assert_eq!(function_env("server.js", Language::Node, &BTreeMap::new(), &system, &[]).unwrap().lambda[token], "t".repeat(64));
+        assert!(check_user_env_key(token).is_err());
         // 64 KB in all, names and values together, as on Vercel.
         let most: BTreeMap<String, String> = [("A".to_owned(), "x".repeat(65_535))].into();
         assert!(function_env("api/main.py", Language::Python, &most, &BTreeMap::new(), &[]).is_ok());
