@@ -234,12 +234,19 @@ def limits(live, checks):
     try:
         live.cli("firewall", "limits", "--project", live.one, "--connections", "16")
         time.sleep(3)
-        seen = []
-        for _ in range(24):
-            conn = http.client.HTTPSConnection(f"{live.one}.{live.domain}", timeout=30, context=TLS)
-            held.append(conn)
-            seen.append(live.get(live.one, "/", conn)[0])
-        checks.ok("limits: 16 connections at once, the ones past them refused", seen.count(200) in range(14, 17) and seen.count(429) == 24 - seen.count(200), f"{seen.count(200)} answered, {seen.count(429)} refused")
+        def at_once(count):
+            # All at once: one after the other they take longer from far away than an idle one is kept.
+            conns = [http.client.HTTPSConnection(f"{live.one}.{live.domain}", timeout=30, context=TLS) for _ in range(count)]
+            held.extend(conns)
+            with cf.ThreadPoolExecutor(count) as pool:
+                return list(pool.map(lambda conn: live.get(live.one, "/", conn)[0], conns))
+
+        # An address with more open than the limit gets no answer on any of them until it's back under it.
+        seen = at_once(24)
+        checks.ok("limits: 24 connections at once with a limit of 16 are refused", seen.count(200) <= 16 and seen.count(429) == 24 - seen.count(200), f"{seen.count(200)} answered, {seen.count(429)} refused")
+        for conn in held:
+            conn.close()
+        checks.ok("limits: back under it, the address is answered again", eventually(lambda: at_once(4).count(200) == 4))
     finally:
         for conn in held:
             conn.close()

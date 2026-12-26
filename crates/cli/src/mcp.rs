@@ -222,7 +222,11 @@ impl Server {
             }
             "redeploy" => {
                 let a: RedeployArgs = parse(args)?;
-                agent::redeploy(&self.client()?, &a.id, a.production, false, a.no_cache, wait(a.wait_seconds, DEPLOY_WAIT_S), &step).await
+                let client = self.client()?;
+                if !a.production {
+                    replaces_production(&a.id, &agent::deployment(&client, &a.id).await?)?;
+                }
+                agent::redeploy(&client, &a.id, a.production, false, a.no_cache, wait(a.wait_seconds, DEPLOY_WAIT_S), &step).await
             }
             "promote" => agent::promote(&self.client()?, &parse::<IdArgs>(args)?.id, false).await,
             "rollback" => {
@@ -446,7 +450,9 @@ impl Server {
             {
                 return Ok(json!({ "status": "signed_in", "who": me }));
             }
-            let api = login::dashboard_for(asked)?;
+            let Some(api) = login::dashboard_for(asked)? else {
+                bail!("nothing here says which dashboard to sign in to. Ask the person: the address of their own install's dashboard, or \"cloud\" if they use Forkrail Cloud. Then call login again with it as `dashboard`");
+            };
             let begun = login::begin(&api).await?;
             let opened = a.open_browser.unwrap_or(true) && crate::github::open_browser(&begun.verify_url);
             let out = json!({
@@ -501,6 +507,15 @@ fn tool_result(value: &Value, is_error: bool) -> Value {
 
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T> {
     serde_json::from_value(args).context("the tool's arguments")
+}
+
+/// Refuse to redeploy a production deployment unless production was asked for: its redeploy
+/// is production again, and replaces what is live.
+fn replaces_production(id: &str, deployment: &Value) -> Result<()> {
+    if deployment["target"] == "production" {
+        bail!("{id} is a production deployment, so redeploying it replaces what is live. Only if the person asks for that, set production to true");
+    }
+    Ok(())
 }
 
 fn wait(asked: Option<u64>, default: u64) -> Duration {
@@ -830,9 +845,9 @@ fn tools() -> Vec<Value> {
         tool(
             "login",
             "Sign in",
-            "Sign this machine in to Forkrail (Forkrail Cloud unless `dashboard` names another install). The first call answers an address and a code at once: show both to the person, who approves in their browser. Call again to wait for the approval. Signed in already, it says who.",
+            "Sign this machine in to Forkrail, at the dashboard named, else the one signed in to last. The first call answers an address and a code at once: show both to the person, who approves in their browser. Call again to wait for the approval. Signed in already, it says who.",
             json!({
-                "dashboard": { "type": "string", "description": "The install's dashboard address, for a self-hosted install. Left out: the one signed in to last, else Forkrail Cloud." },
+                "dashboard": { "type": "string", "description": "The address of the install's dashboard, https://dashboard.example.com, or \"cloud\" for Forkrail Cloud. Left out: the one signed in to last. Ask the person if there's none; don't guess." },
                 "wait_seconds": { "type": "integer", "minimum": 0, "maximum": agent::MAX_WAIT_S, "description": "How long a second call waits for the approval. Default 50." },
                 "open_browser": { "type": "boolean", "description": "Open the address in this machine's browser. Default true." },
             }),
@@ -886,10 +901,10 @@ fn tools() -> Vec<Value> {
         tool(
             "redeploy",
             "Redeploy",
-            "Build a deployment's source again with the project's env vars and settings as they are now: after changing env vars, say.",
+            "Build a deployment's source again with the project's env vars and settings as they are now: after changing env vars, say. A preview's is a preview again. A production deployment's replaces what is live, so it needs `production`.",
             json!({
                 "id": id,
-                "production": { "type": "boolean", "description": "As production. Default false: a preview." },
+                "production": { "type": "boolean", "description": "As production, replacing what is live. Only when the person asks." },
                 "wait_seconds": wait_s(DEPLOY_WAIT_S),
                 "no_cache": { "type": "boolean", "description": "Build without the build cache." },
             }),
@@ -1175,6 +1190,13 @@ fn tools() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_production_deployment_is_redeployed_only_when_asked() {
+        assert!(replaces_production("0a1b2c3d", &json!({ "target": "preview" })).is_ok());
+        let refused = replaces_production("0a1b2c3d", &json!({ "target": "production" })).unwrap_err().to_string();
+        assert!(refused.contains("replaces what is live"), "{refused}");
+    }
 
     #[test]
     fn every_tool_is_described() {

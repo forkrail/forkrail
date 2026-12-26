@@ -228,7 +228,7 @@ pub async fn remove(ctx: &Ctx, deployments: &[String], regions: &[String]) -> us
 }
 
 /// A deployment's id as it may appear in a key: never a path of its own making.
-fn safe(deployment: &str) -> bool {
+pub(crate) fn safe(deployment: &str) -> bool {
     !deployment.is_empty() && deployment.len() <= 128 && deployment.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 

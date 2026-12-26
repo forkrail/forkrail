@@ -91,11 +91,15 @@ pub struct Config {
     /// Groups of the custom rules, like folders (`crate::rule_groups`); the routers ignore them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<crate::rule_groups::RuleGroup>,
+    /// What a newer release wrote and this one doesn't know: kept as written, so that a change made
+    /// here (after going back, say) doesn't drop it.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { firewall_enabled: true, rules: Vec::new(), ips: Vec::new(), lists: BTreeMap::new(), managed_rules: BTreeMap::new(), groups: Vec::new() }
+        Self { firewall_enabled: true, rules: Vec::new(), ips: Vec::new(), lists: BTreeMap::new(), managed_rules: BTreeMap::new(), groups: Vec::new(), unknown: BTreeMap::new() }
     }
 }
 
@@ -122,6 +126,9 @@ pub struct Rule {
     /// The id of the group it's in, if any (`crate::rule_groups`); the routers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// As `Config::unknown`.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

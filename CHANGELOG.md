@@ -3,6 +3,57 @@
 What changed in each forkrail release, in plain words. Every release is on
 [GitHub](https://github.com/forkrail/forkrail/releases).
 
+## 0.4.0
+
+**Before you upgrade.** This release needs CLI 0.4.0 wherever forkrail is used with AWS credentials:
+an older one says so and stops, since it would build a project without its build settings. Coming
+from 0.3.0, your apps don't need a new deployment. Coming from an older release, deploy each app once
+more, as 0.3.0 asks.
+
+**Usage and costs.** The Usage page is new, and shows everything your AWS account pays for forkrail.
+- The month's total is split into what grows with use and what's fixed, with the fixed price of a
+  month. The Projects page shows the same split.
+- Costs that weren't shown before are: what functions send, traffic between regions, the CDN, queues
+  and workflows, stored files and their requests, and the platform's own background work.
+- Hover over function duration or invocations to see what Concurrent compute saved. It counts only
+  requests that a function answered.
+- The breakdown goes by item, project or day, each item has a page of its own, and the account's own
+  AWS bill is there to compare with.
+- Prices are right in every region forkrail installs in. Paris, Stockholm, Seoul and Osaka were
+  partly counted as free.
+
+**New project.**
+- Drop a folder or a zip in the browser to deploy it. A site without an `index.html` asks which page
+  opens first.
+- Start from a template.
+- Importing a repository finds the app's folder and its framework, and lets you pick another folder.
+  In a terminal: `forkrail git folders`.
+
+**Build settings.** A project can have its own build command, install command and output directory,
+under Settings > Build or with `forkrail project NAME --build-command ...`. `vercel.json` still wins.
+Builds of a whole workspace keep their cache from one build to the next.
+
+**AI agents.**
+- A failed deployment has **Fix with AI**: a prompt with the error and the log's last lines, to copy
+  or to open in Claude Code, Cursor, Claude or ChatGPT. Secrets are hidden.
+- Settings > Agents & CLI shows how to add `forkrail mcp` to each coding agent.
+- Claude and ChatGPT can connect to your own install's address. You sign in and approve each app, it
+  acts with a member's rights at most, and you can disconnect it at any time. What an app changes is
+  in the audit log.
+- `forkrail mcp` redeploys a production deployment only when production was asked for.
+- `forkrail login` and an agent's `login` ask for your dashboard's address the first time. Before, they
+  went to Forkrail Cloud when no address was given. Nothing here needs an account with us.
+
+**Fixes.**
+- Pages no longer log an error in the browser when they load slowly.
+- Deleting a Next.js deployment from the dashboard, or by the retention policy, now also deletes its
+  stored prerendered pages. `forkrail sweep` clears the ones that earlier releases left behind.
+- Going back to 0.4.0 from a later release, a change to a firewall keeps what the later one added.
+- Spend limits count traffic at the prices of the router's own region. Before, they counted what goes
+  out to visitors at US and Europe prices everywhere, and traffic between two regions at half its
+  price or less. If your install is in Asia, Australia, South America, the Middle East or Africa, its
+  counted spend goes up. What AWS charges you doesn't change.
+
 ## 0.3.0
 
 **Before you upgrade.** This release needs CLI 0.3.0 wherever forkrail is used with AWS credentials:
@@ -58,7 +109,7 @@ seconds, in Vercel's drain format and signed the same way. In Project Settings >
 - A project with no framework and a build command must leave a `public` folder or name its output
   folder. Before, such a build published the project's own source folder.
 - A finished build whose report to the install got lost is found within about two minutes.
-- `forkrail sweep` also clears the files left by deleted Next.js deployments.
+- `forkrail sweep` also clears the router and image settings left by deleted Next.js deployments.
 - The terminal says when a production deployment is ready but not live, as with `--skip-domain`.
 
 **Reliability.**

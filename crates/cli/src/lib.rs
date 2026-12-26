@@ -10,6 +10,7 @@ pub mod backends;
 pub mod api;
 pub mod build;
 pub mod build_output;
+pub mod build_settings;
 pub mod buildcheck;
 pub mod builder;
 pub mod buildlog;

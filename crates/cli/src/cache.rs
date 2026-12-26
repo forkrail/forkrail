@@ -116,6 +116,11 @@ pub struct Manifest {
     /// kept again. None for a cache started by this archive (and from a forkrail before this).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_ms: Option<u64>,
+    /// For a project built with the rest of its repository (a monorepo's workspace,
+    /// `plan_in`): its folder in the repository, `dirs` then being relative to the repository's
+    /// top. None for one built from its own folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
 }
 
 impl Manifest {
@@ -145,21 +150,56 @@ pub struct Plan {
     /// For a Next.js project, the dist folder `vercel.json`'s `outputDirectory` names (`.next`
     /// without one): where its `cache` is looked for first.
     next: Option<String>,
+    /// The project's own folder: `base`, unless it's built with the rest of its repository,
+    /// where `.next/cache` is still the project's.
+    project: PathBuf,
+    /// The project's folder in its repository, for one built with the rest of it (`plan_in`):
+    /// `base` is then the repository's top, and `output` and `extra` are under this folder.
+    root: Option<String>,
 }
 
 /// The plan for the project in `dir`, or `None` when it has nothing worth keeping (a Node server
 /// without a build) or can't be read (the build will say why).
 pub fn plan(dir: &Path) -> Option<Plan> {
-    plan_as(dir, None)
+    plan_as(dir, None, &Default::default())
 }
 
-/// `plan`, for a project whose settings choose its framework preset (vercel::read_as).
-pub fn plan_as(dir: &Path, preset: Option<&str>) -> Option<Plan> {
-    let spec = vercel::read_as(dir, preset).ok()?;
-    plan_for(dir, &spec).ok().flatten()
+/// `plan`, for a project whose settings choose its framework preset and its Build and Output
+/// Settings (vercel::read_with).
+pub fn plan_as(dir: &Path, preset: Option<&str>, settings: &crate::build_settings::BuildSettings) -> Option<Plan> {
+    plan_in(dir, None, preset, settings)
 }
 
-fn plan_for(dir: &Path, spec: &Spec) -> Result<Option<Plan>> {
+/// `plan_as` for the project in the folder `root` of the repository at `top`, built with the
+/// rest of the repository (a monorepo's workspace, `GitLink::workspace`); `root` None is
+/// `plan_as` of `top`. A Node project's install is then the workspace's: the packages it shares
+/// are linked from the repository's top, hoisted there, and its lockfile is there. So every
+/// `node_modules` in the repository is kept, restored where it was, under a key of every file
+/// across the repository that decides the install. A framework's own caches and Next's
+/// `.next/cache` stay the project's.
+pub fn plan_in(top: &Path, root: Option<&str>, preset: Option<&str>, settings: &crate::build_settings::BuildSettings) -> Option<Plan> {
+    let dir = match root {
+        Some(root) => top.join(root),
+        None => top.to_path_buf(),
+    };
+    let spec = vercel::read_with(&dir, preset, settings).ok()?;
+    let workspace = root.map(|root| (top, root));
+    plan_for(&dir, workspace, &spec).ok().flatten()
+}
+
+/// A Node project's plan: in its own folder, or, built with the rest of its repository, at the
+/// repository's top with its folders under its own.
+fn plan_node(dir: &Path, workspace: Option<(&Path, &str)>, install: &str, output: Vec<String>, extra: Vec<String>, next: Option<String>) -> Result<Plan> {
+    let Some((top, root)) = workspace else {
+        let key = node_key(dir, install)?;
+        return Ok(Plan { kind: Kind::Node, key, base: dir.to_path_buf(), output, extra, next, project: dir.to_path_buf(), root: None });
+    };
+    let under = |names: Vec<String>| names.into_iter().map(|n| format!("{root}/{n}")).collect();
+    let key = node_key(top, install)?;
+    Ok(Plan { kind: Kind::Node, key, base: top.to_path_buf(), output: under(output), extra: under(extra), next, project: dir.to_path_buf(), root: Some(root.to_owned()) })
+}
+
+fn plan_for(dir: &Path, workspace: Option<(&Path, &str)>, spec: &Spec) -> Result<Option<Plan>> {
     // Go and Rust keep their tools' caches, whatever the site beside them keeps: compiling is most
     // of their build.
     if matches!(spec.language, Language::Go | Language::Rust) && !spec.static_only() {
@@ -172,7 +212,7 @@ fn plan_for(dir: &Path, spec: &Spec) -> Result<Option<Plan>> {
             }
         }
         let key = forkrail_common::hex(&h.finalize())[..16].to_owned();
-        return Ok(Some(Plan { kind, key, base: package::native_cache()?, output: Vec::new(), extra: Vec::new(), next: None }));
+        return Ok(Some(Plan { kind, key, base: package::native_cache()?, output: Vec::new(), extra: Vec::new(), next: None, project: dir.to_path_buf(), root: None }));
     }
     if let Some(framework) = &spec.framework {
         // A site with nothing to build installs nothing, so there's nothing to keep, unless its
@@ -180,23 +220,21 @@ fn plan_for(dir: &Path, spec: &Spec) -> Result<Option<Plan>> {
         if framework.build.is_none() || (!dir.join("package.json").is_file() && framework.cache.is_empty()) {
             return Ok(None);
         }
-        let key = node_key(dir, &framework.install)?;
         let mut output: Vec<String> = framework.output.split('/').next().filter(|o| !o.is_empty() && *o != ".").map(str::to_owned).into_iter().collect();
         if framework.nitro() && !output.iter().any(|o| o == ".output") {
             output.push(".output".to_owned());
         }
         let extra = framework.cache.iter().map(|d| (*d).to_owned()).collect();
         let next = framework.next().then(|| framework.output.clone());
-        return Ok(Some(Plan { kind: Kind::Node, key, base: dir.to_path_buf(), output, extra, next }));
+        return plan_node(dir, workspace, &framework.install, output, extra, next).map(Some);
     }
     if spec.language == Language::Python {
         let (base, key) = package::python_deps_cache(dir, spec)?;
-        return Ok(Some(Plan { kind: Kind::Python, key, base, output: Vec::new(), extra: Vec::new(), next: None }));
+        return Ok(Some(Plan { kind: Kind::Python, key, base, output: Vec::new(), extra: Vec::new(), next: None, project: dir.to_path_buf(), root: None }));
     }
     // A Node backend preset installs its dependencies too (nodeapp.rs).
     if spec.language == Language::Node && spec.backend.is_some() && dir.join("package.json").is_file() {
-        let key = node_key(dir, &crate::framework::flat_install_command(dir))?;
-        return Ok(Some(Plan { kind: Kind::Node, key, base: dir.to_path_buf(), output: Vec::new(), extra: Vec::new(), next: None }));
+        return plan_node(dir, workspace, &crate::framework::flat_install_command(dir), Vec::new(), Vec::new(), None).map(Some);
     }
     Ok(None)
 }
@@ -234,8 +272,13 @@ impl Plan {
     /// one (its dependencies'). None for any other project, whose plan stays as it was.
     pub fn split_next(&mut self) -> Option<Plan> {
         let named = self.next.clone()?;
-        self.extra.retain(|e| e != crate::next::CACHE_DIR);
-        Some(Plan { kind: Kind::Next, key: self.key.clone(), base: self.base.clone(), output: Vec::new(), extra: Vec::new(), next: Some(named) })
+        let cache = match &self.root {
+            Some(root) => format!("{root}/{}", crate::next::CACHE_DIR),
+            None => crate::next::CACHE_DIR.to_owned(),
+        };
+        self.extra.retain(|e| *e != cache);
+        // The project's own, wherever its dependencies are kept.
+        Some(Plan { kind: Kind::Next, key: self.key.clone(), base: self.project.clone(), output: Vec::new(), extra: Vec::new(), next: Some(named), project: self.project.clone(), root: None })
     }
 
     /// The folders to keep, as they are after a build, relative to `base`.
@@ -271,7 +314,7 @@ impl Plan {
                         let whole = self.extra.iter().any(|e| rel == *e || e.starts_with(&format!("{rel}/")));
                         if name == "node_modules" {
                             found.push(rel);
-                        } else if depth < MAX_DEPTH && name != ".git" && !whole && !(depth == 0 && self.output.iter().any(|o| name == o.as_str())) {
+                        } else if depth < MAX_DEPTH && name != ".git" && !whole && !self.output.iter().any(|o| rel == *o) {
                             stack.push((path, depth + 1));
                         }
                     }
@@ -290,6 +333,14 @@ impl Plan {
         }
         if manifest.kind != self.kind {
             return Err("it's another kind of project's".to_owned());
+        }
+        // Its folders are where they were for a build of the project's folder alone, or of the
+        // whole repository: restored in the other, they'd land in the wrong place.
+        if manifest.root != self.root {
+            return Err(match self.root {
+                Some(_) => "it was kept by a build of the project's folder alone, before the whole repository was built".to_owned(),
+                None => "it was kept by a build with the whole repository".to_owned(),
+            });
         }
         // Next checks its own cache against its version and config, and nothing in it is native
         // code: another builder's is still a start, and keeps the Server Actions key.
@@ -321,7 +372,7 @@ impl Plan {
     }
 
     pub fn manifest(&self, platform: &str, dirs: Vec<String>) -> Manifest {
-        Manifest { format: FORMAT, kind: self.kind, key: self.key.clone(), platform: platform.to_owned(), saved_ms: now_ms(), dirs, since_ms: None }
+        Manifest { format: FORMAT, kind: self.kind, key: self.key.clone(), platform: platform.to_owned(), saved_ms: now_ms(), dirs, since_ms: None, root: self.root.clone() }
     }
 }
 
@@ -623,6 +674,61 @@ mod tests {
     }
 
     #[test]
+    fn a_workspace_keeps_every_node_modules_of_the_repository() {
+        let tmp = TempDir::new("cache-workspace").unwrap();
+        let top = tmp.path();
+        write(top, &[("package.json", r#"{"workspaces": ["apps/*", "packages/*"]}"#), ("package-lock.json", "{}"), ("packages/ui/package.json", "{}")]);
+        write(&top.join("apps/web"), SITE);
+        let settings = Default::default();
+        let plan = plan_in(top, Some("apps/web"), None, &settings).expect("a workspace's framework project has a plan");
+        assert_eq!((plan.kind, plan.base.as_path(), plan.root.as_deref()), (Kind::Node, top, Some("apps/web")));
+        // The app's own plan, as before, when it's built from its folder alone.
+        let alone = plan_as(&top.join("apps/web"), None, &settings).unwrap();
+        assert_eq!((alone.base.clone(), alone.root.clone()), (top.join("apps/web"), None));
+
+        // Every node_modules is found from the top; the app's build output isn't searched.
+        write(top, &[
+            ("node_modules/react/index.js", ""),
+            ("packages/ui/node_modules/clsx/index.js", ""),
+            ("apps/web/node_modules/vite/index.js", ""),
+            ("apps/web/.output/server/node_modules/h3/index.js", ""),
+            ("apps/web/.vercel/output/functions/node_modules/x.js", ""),
+        ]);
+        assert_eq!(plan.dirs().unwrap(), ["apps/web/node_modules", "node_modules", "packages/ui/node_modules"]);
+        assert_eq!(plan.manifest("p", Vec::new()).root.as_deref(), Some("apps/web"));
+
+        // The key follows the workspace's lockfile and its other packages, not just the app's.
+        let key = plan.key.clone();
+        write(top, &[("package-lock.json", r#"{"lockfileVersion": 3}"#)]);
+        let locked = plan_in(top, Some("apps/web"), None, &settings).unwrap().key;
+        assert_ne!(locked, key);
+        write(top, &[("packages/ui/package.json", r#"{"dependencies": {"clsx": "2"}}"#)]);
+        assert_ne!(plan_in(top, Some("apps/web"), None, &settings).unwrap().key, locked);
+
+        // An archive from the other kind of build isn't used.
+        let other = alone.manifest("p", vec!["node_modules".into()]);
+        assert!(plan.accepts(&other, "p").unwrap_err().contains("folder alone"));
+        assert!(alone.accepts(&plan.manifest("p", Vec::new()), "p").unwrap_err().contains("whole repository"));
+        assert!(plan.accepts(&plan.manifest("p", Vec::new()), "p").is_ok());
+    }
+
+    #[test]
+    fn a_workspaces_next_cache_is_the_apps() {
+        let tmp = TempDir::new("cache-workspace-next").unwrap();
+        let top = tmp.path();
+        write(top, &[("package.json", r#"{"workspaces": ["apps/*"]}"#), ("package-lock.json", "{}")]);
+        write(&top.join("apps/web"), &[("package.json", r#"{"scripts": {"build": "next build"}, "dependencies": {"next": "16.4.6"}}"#)]);
+        let mut plan = plan_in(top, Some("apps/web"), None, &Default::default()).unwrap();
+        assert!(plan.extra.contains(&format!("apps/web/{}", crate::next::CACHE_DIR)));
+        let next = plan.split_next().expect("a Next project");
+        assert!(plan.extra.is_empty(), "{:?}", plan.extra);
+        assert_eq!((next.base.clone(), next.root.clone()), (top.join("apps/web"), None));
+        write(top, &[("apps/web/.next/cache/webpack/a.pack", "a"), ("apps/web/node_modules/next/package.json", "{}")]);
+        assert_eq!(next.dirs().unwrap(), [".next/cache"]);
+        assert_eq!(plan.dirs().unwrap(), ["apps/web/node_modules"]);
+    }
+
+    #[test]
     fn a_server_without_a_build_keeps_nothing() {
         let tmp = TempDir::new("cache-none").unwrap();
         write(tmp.path(), &[("server.mjs", "export default 1\n")]);
@@ -663,7 +769,7 @@ mod tests {
         // A plain site with nothing to build keeps nothing.
         let plain = tmp.path().join("plain");
         write(&plain, &[("index.html", "<p>")]);
-        assert!(plan_as(&plain, None).is_none());
+        assert!(plan_as(&plain, None, &Default::default()).is_none());
     }
 
     #[test]
@@ -882,7 +988,7 @@ mod tests {
         let tmp = TempDir::new("cache-escape").unwrap();
         let (base, staging) = (tmp.path().join("base"), tmp.path().join("staging"));
         std::fs::create_dir_all(&base).unwrap();
-        let manifest = Manifest { format: FORMAT, kind: Kind::Node, key: "k".into(), platform: "test".into(), saved_ms: now_ms(), dirs: vec!["node_modules".into()], since_ms: None };
+        let manifest = Manifest { format: FORMAT, kind: Kind::Node, key: "k".into(), platform: "test".into(), saved_ms: now_ms(), dirs: vec!["node_modules".into()], since_ms: None, root: None };
         // One archive per trick: a file outside the listed folders, and a file through a link.
         let archive = |entries: &[(&str, Option<&str>)]| {
             let path = tmp.path().join("bad.tar.zst");

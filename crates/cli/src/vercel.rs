@@ -27,6 +27,7 @@ use serde_json::{Map, Value};
 use forkrail_common::schedules::{self as sched, Cron, Schedule};
 
 use crate::backends::{self, Backend};
+use crate::build_settings::{self, BuildSettings};
 use crate::framework::{self, Framework};
 use crate::runtimes::{self, Version};
 
@@ -247,6 +248,11 @@ fn check_keys(top: &Map<String, Value>, kind: Kind, what: &str) -> Result<()> {
     };
     for key in top.keys() {
         if COMMON_KEYS.contains(&key.as_str()) || rules::ROUTING_KEYS.contains(&key.as_str()) || own.contains(&key.as_str()) {
+            continue;
+        }
+        // The project's settings, not the file's: one this kind of project doesn't use is left
+        // unused (build_settings.rs `notes` says so in the build's log).
+        if key == build_settings::FROM_SETTINGS || build_settings::from_settings(top, key) {
             continue;
         }
         // Schedules call a function, which a static site hasn't got, unless its build makes one
@@ -487,7 +493,13 @@ pub fn read(dir: &Path) -> Result<Spec> {
 /// `read`, for a project whose settings choose its framework preset (`preset`, a Vercel slug such
 /// as `flask`): `vercel.json`'s `framework` still wins, as on Vercel.
 pub fn read_as(dir: &Path, preset: Option<&str>) -> Result<Spec> {
-    let mut spec = read_spec(dir, preset)?;
+    read_with(dir, preset, &BuildSettings::default())
+}
+
+/// `read_as`, with the project's Build and Output Settings (build_settings.rs) standing in for
+/// `vercel.json`'s `buildCommand`, `installCommand` and `outputDirectory` where it has none.
+pub fn read_with(dir: &Path, preset: Option<&str>, settings: &BuildSettings) -> Result<Spec> {
+    let mut spec = read_spec(dir, preset, settings)?;
     if let Some(top) = spec.config.as_ref().and_then(Value::as_object) {
         spec.bulk_redirects = bulk_path(top)?;
         spec.schedules = schedules(top)?;
@@ -644,8 +656,8 @@ fn bulk_path(top: &Map<String, Value>) -> Result<Option<String>> {
     }
 }
 
-fn read_spec(dir: &Path, preset: Option<&str>) -> Result<Spec> {
-    let mut spec = find_spec(dir, preset)?;
+fn read_spec(dir: &Path, preset: Option<&str>, settings: &BuildSettings) -> Result<Spec> {
+    let mut spec = find_spec(dir, preset, settings)?;
     // The version of its language the function runs: a static site has no function, and Go and
     // Rust programs run on Amazon Linux whatever their version.
     if !spec.static_only() {
@@ -661,12 +673,15 @@ fn read_spec(dir: &Path, preset: Option<&str>) -> Result<Spec> {
     Ok(spec)
 }
 
-fn find_spec(dir: &Path, preset: Option<&str>) -> Result<Spec> {
+fn find_spec(dir: &Path, preset: Option<&str>, settings: &BuildSettings) -> Result<Spec> {
     let exists = |rel: &str| dir.join(rel).is_file();
     let (name, config, order) = match load_config_ordered(dir, true)? {
         Some((name, config, order)) => (name, Some(config), order),
         None => ("vercel.json", None, None),
     };
+    // The project's Build and Output Settings, read as the file's keys where it has none. `made`:
+    // there was no file, and an API without one is still found as before.
+    let (config, made) = build_settings::merge(config, settings);
     let path = std::path::PathBuf::from(name);
     let top = config.as_ref().and_then(Value::as_object);
     // The preset: `vercel.json`'s `framework` (null is "Other"), else the project's setting.
@@ -757,7 +772,7 @@ fn find_spec(dir: &Path, preset: Option<&str>) -> Result<Spec> {
         return static_spec(framework, config).with_context(|| format!("{}", path.display()));
     }
     if explicit || api_entry {
-        let mut spec = match config {
+        let mut spec = match config.filter(|_| !made) {
             Some(config) => parse_config(config, exists).with_context(|| format!("{}", path.display()))?,
             None => detect(exists)?,
         };
@@ -1023,7 +1038,7 @@ fn backend_spec(dir: &Path, backend: Backend, config: Option<Value>) -> Result<S
         };
         if backend.language() != Language::Node {
             for key in ["installCommand", "buildCommand"] {
-                if top.contains_key(key) {
+                if build_settings::own(config.as_ref(), key).is_some() {
                     bail!("`{key}` isn't supported for {} yet", backend.preset.name);
                 }
             }
@@ -1480,6 +1495,61 @@ mod tests {
         // `outputDirectory` is accepted, as on Vercel: the build reads Next's own folder anyway.
         let named_dir = project(&[("package.json", r#"{"dependencies": {"next": "16"}}"#), ("vercel.json", r#"{"outputDirectory": "apps/.next"}"#)]);
         assert_eq!(read(&named_dir).unwrap().framework.map(|f| f.name), Some("Next.js"));
+    }
+
+    #[test]
+    fn build_settings_stand_in_for_vercel_json() {
+        use crate::build_settings::{BuildSettings, notes};
+        let set = |build: Option<&str>, install: Option<&str>, output: Option<&str>| BuildSettings {
+            build_command: build.map(str::to_owned),
+            install_command: install.map(str::to_owned),
+            output_directory: output.map(str::to_owned),
+        };
+        // TanStack Start whose `build` script deploys its database first: the setting builds it with
+        // Vite alone. Nitro writes its own output, so the folder setting is left unused, not refused.
+        let start = project(&[(
+            "package.json",
+            r#"{"scripts": {"build": "node scripts/convex-deploy.mjs && vite build"}, "dependencies": {"@tanstack/react-start": "1", "nitro": "3"}}"#,
+        )]);
+        let s = set(Some("vite build"), None, Some("dist"));
+        let spec = read_with(&start, None, &s).unwrap();
+        let framework = spec.framework.as_ref().unwrap();
+        assert_eq!((framework.name, framework.build.as_deref()), ("TanStack Start", Some("vite build")));
+        let said = notes(&s, &spec);
+        assert_eq!(said[0], (false, "Build Command from the project's settings: `vite build`".to_owned()));
+        assert!(said[1].0 && said[1].1.starts_with("the project's Output Directory setting (`dist`) isn't used for "), "{said:?}");
+        // Nothing of the settings goes into what the deployment records as its vercel.json.
+        assert_eq!(crate::build_settings::file_only(spec.config.as_ref()), None);
+        // Without them, the package's own build, as before.
+        assert_eq!(read(&start).unwrap().framework.unwrap().build.as_deref(), Some("npm run build"));
+        // The same folder in vercel.json itself is still refused.
+        std::fs::write(start.join("vercel.json"), r#"{"outputDirectory": "dist"}"#).unwrap();
+        assert!(format!("{:#}", read_with(&start, None, &s).unwrap_err()).contains("isn't used for TanStack Start"));
+
+        // A Vite site takes all three; an empty build command runs nothing.
+        let vite = project(&[("package.json", r#"{"scripts": {"build": "vite build"}, "devDependencies": {"vite": "7"}}"#)]);
+        let spec = read_with(&vite, None, &set(Some("npm run build:prod"), Some("npm ci"), Some("./out/"))).unwrap();
+        let f = spec.framework.as_ref().unwrap();
+        assert_eq!((f.name, f.build.as_deref(), f.install.as_str(), f.output.as_str()), ("Vite", Some("npm run build:prod"), "npm ci", "out"));
+        assert_eq!(read_with(&vite, None, &set(Some(""), None, None)).unwrap().framework.unwrap().build.as_deref(), Some(""));
+
+        // vercel.json's key wins over the setting, and the log says so.
+        std::fs::write(vite.join("vercel.json"), r#"{"buildCommand": "vite build --mode staging"}"#).unwrap();
+        let s = set(Some("vite build"), None, None);
+        let spec = read_with(&vite, None, &s).unwrap();
+        assert_eq!(spec.framework.as_ref().unwrap().build.as_deref(), Some("vite build --mode staging"));
+        assert!(notes(&s, &spec)[0].1.starts_with("the configuration file's `buildCommand` wins over the project's Build Command setting"));
+        assert_eq!(crate::build_settings::file_only(spec.config.as_ref()), Some(serde_json::json!({"buildCommand": "vite build --mode staging"})));
+
+        // A Python API has no build: the setting is left unused rather than refused.
+        let flask = project(&[("requirements.txt", "flask\n"), ("app.py", "app = Flask(__name__)\n")]);
+        let s = set(Some("make"), Some("pip install -r requirements.txt"), None);
+        let spec = read_with(&flask, None, &s).unwrap();
+        assert_eq!(spec.backend.as_ref().map(|b| b.preset.slug), Some("flask"));
+        assert!(notes(&s, &spec).iter().all(|(warning, note)| *warning && note.contains("isn't used for")));
+        // Nor does forkrail's own api/main.py without a vercel.json change.
+        let api = project(&[("api/main.py", "app = 1\n")]);
+        assert_eq!(read_with(&api, None, &s).unwrap().entry, read(&api).unwrap().entry);
     }
 
     #[test]

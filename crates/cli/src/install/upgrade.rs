@@ -1020,6 +1020,8 @@ async fn access(cx: &Cx, job: &Job) -> Result<Ended, Problem> {
     cx.stack("roles", "queues", &queues).await?;
     // The bucket's lifecycle rules (optimized images, unused build caches and drains' tests expire).
     steps::bucket_rules(cx, &cx.bucket()).await?;
+    // The dashboard's uploads from the browser (0.4.0).
+    steps::upload_rule(cx, &cx.bucket()).await?;
     // The Files token key (files.rs), which an install from before Files lacks: made once, never
     // replaced (every store's tokens are made with it).
     let ssm = aws_sdk_ssm::Client::new(&cx.config);

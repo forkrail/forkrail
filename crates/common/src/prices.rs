@@ -184,8 +184,33 @@ pub fn egress_gb(region: &str) -> f64 {
 }
 /// Data transfer between a public or Elastic IP and AWS in the same region, per GB each way.
 pub const SAME_REGION_PUBLIC_GB: f64 = 0.01;
-/// Out of us-east-1 or us-west-1 to another region, per GB.
+/// Out of a region in the US, central Canada or Europe to another region, per GB. Elsewhere it's
+/// dearer: `inter_region_gb`.
 pub const INTER_REGION_GB: f64 = 0.02;
+
+/// Data transfer out of `region` to another region, per GB, as AWS's price list has it for most
+/// destinations (AWSDataTransfer, "InterRegion Outbound", read 2026-12-26). What comes in is free.
+pub fn inter_region_gb(region: &str) -> f64 {
+    match region {
+        "af-south-1" => 0.147,
+        "sa-east-1" | "sa-west-1" => 0.138,
+        "me-south-1" => 0.1105,
+        "ap-southeast-3" | "ap-southeast-4" => 0.10,
+        "ap-southeast-2" | "ap-southeast-6" => 0.098,
+        "ap-east-1" | "ap-northeast-1" | "ap-northeast-3" | "ap-southeast-1" => 0.09,
+        "ap-south-1" | "ap-south-2" => 0.086,
+        "me-central-1" => 0.085,
+        "ap-east-2" | "ap-northeast-2" | "ap-southeast-5" | "ap-southeast-7" | "ca-west-1" | "il-central-1" | "mx-central-1" => 0.08,
+        r => match Zone::of_region(r) {
+            Zone::NA | Zone::EU => INTER_REGION_GB,
+            Zone::AP | Zone::AU | Zone::KR => 0.10,
+            Zone::IN => 0.086,
+            Zone::ME => 0.1105,
+            Zone::SA => 0.138,
+            Zone::ZA => 0.147,
+        },
+    }
+}
 /// SQS standard queues, per request (64 KB of payload), past the free million a month.
 pub const SQS_REQUEST: f64 = 0.40 / 1e6;
 /// EventBridge Scheduler, per run, past the free 14 million a month.
@@ -207,9 +232,9 @@ pub const DYNAMODB_PITR_GB_MONTH: f64 = 0.20;
 pub fn s3_gb_month(region: &str) -> f64 {
     match region {
         "us-west-1" => 0.026,
-        "ca-central-1" | "ap-south-1" | "ap-southeast-1" | "ap-southeast-2" | "ap-northeast-1" => 0.025,
+        "ca-central-1" | "ap-south-1" | "ap-southeast-1" | "ap-southeast-2" | "ap-northeast-1" | "ap-northeast-2" | "ap-northeast-3" => 0.025,
         "eu-central-1" => 0.0245,
-        "eu-west-2" => 0.024,
+        "eu-west-2" | "eu-west-3" => 0.024,
         "sa-east-1" => 0.0405,
         _ => 0.023,
     }
@@ -221,7 +246,12 @@ pub const GB_BYTES: f64 = GB;
 /// S3 standard requests by region: (GET, PUT) per request.
 fn s3(region: &str) -> (f64, f64) {
     match region {
-        "us-west-1" => (0.000_44 / 1000.0, 0.0055 / 1000.0),
+        "us-west-1" | "ca-central-1" | "ap-southeast-2" => (0.000_44 / 1000.0, 0.0055 / 1000.0),
+        "eu-central-1" => (0.000_43 / 1000.0, 0.0054 / 1000.0),
+        "eu-west-2" | "eu-west-3" => (0.000_42 / 1000.0, 0.0053 / 1000.0),
+        "ap-northeast-1" | "ap-northeast-3" => (0.000_37 / 1000.0, 0.0047 / 1000.0),
+        "ap-northeast-2" => (0.000_35 / 1000.0, 0.0045 / 1000.0),
+        "sa-east-1" => (0.000_56 / 1000.0, 0.007 / 1000.0),
         _ => (0.0004 / 1000.0, 0.005 / 1000.0),
     }
 }
@@ -376,7 +406,7 @@ pub fn unit_price(meter: Meter, region: &str, zone: Option<Zone>) -> f64 {
         // Only what's charged over the egress side (see `ingress_extra`).
         Meter::IngressBytes => accelerator_gb(from, to) / GB,
         Meter::TunnelBytes => SAME_REGION_PUBLIC_GB / GB,
-        Meter::InterRegionBytes => INTER_REGION_GB / GB,
+        Meter::InterRegionBytes => inter_region_gb(region) / GB,
         Meter::FnEgressBytes => egress_gb(region) / GB,
         Meter::S3Get => s3(region).0,
         Meter::S3Put => s3(region).1,
@@ -483,11 +513,17 @@ mod tests {
         assert!((dollars(cost(Meter::FnEgressBytes, "eu-west-1", None, gb)) - 0.09).abs() < 1e-9);
         assert_eq!(egress_gb("ap-southeast-9"), 0.132);
         assert_eq!(egress_gb("us-west-3"), EGRESS_GB);
+        // Between regions: what the sending region charges, and no region at all as the US.
+        assert!((dollars(cost(Meter::InterRegionBytes, "us-east-1", None, gb)) - 0.02).abs() < 1e-9);
+        assert!((dollars(cost(Meter::InterRegionBytes, "ap-south-1", None, gb)) - 0.086).abs() < 1e-9);
+        assert_eq!((inter_region_gb("eu-central-1"), inter_region_gb("sa-east-1"), inter_region_gb("ap-southeast-9"), inter_region_gb("")), (0.02, 0.138, 0.10, 0.02));
         assert!((dollars(cost(Meter::EgressBytes, "us-east-1", Some(Zone::AU), gb)) - 0.195).abs() < 1e-9);
         // Unknown visitors are taken as the dearest.
         assert_eq!(cost(Meter::EgressBytes, "us-west-1", None, gb), cost(Meter::EgressBytes, "us-west-1", Some(Zone::AU), gb));
         // S3 in N. California is dearer.
         assert!(cost(Meter::S3Put, "us-west-1", None, 1000) > cost(Meter::S3Put, "us-east-1", None, 1000));
+        assert_eq!(cost(Meter::S3Put, "ap-northeast-2", None, 1000), 4_500_000);
+        assert_eq!((s3_gb_month("ap-northeast-2"), s3_gb_month("eu-west-3"), s3_gb_month("eu-north-1")), (0.025, 0.024, 0.023));
         // Through CloudFront: a million HTTPS requests from the US $1.00, from Brazil $2.20; a GB
         // to India $0.109, and India's uploads $0.16 a GB; unknown viewers at each part's dearest.
         assert!((dollars(cost(Meter::EdgeRequests, "us-east-1", Some(Zone::NA), 1_000_000)) - 1.0).abs() < 1e-9);

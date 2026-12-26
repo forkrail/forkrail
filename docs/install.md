@@ -265,12 +265,13 @@ so an older one doesn't get what the new release added to it.
 
 Going back runs the release before again: its router, control, builds and dashboard. The settings,
 tables and access rules the newer release added stay, so nothing it wrote is lost, and upgrading
-again picks them up. Until then, what only the newer release has doesn't run: back on 0.2.0, that's
-WebSockets, queues and workflows, Files, Edge Config and drains. Apps that use queues are best left
-to finish their messages first (`forkrail queues ls PROJECT`): a message waits at most 7 days.
+again picks them up. Until then, what only the newer release has doesn't run. Back on 0.3.0, that's
+a project's build settings and the connections of chat apps. Back on 0.2.0, that's also WebSockets,
+queues and workflows, Files, Edge Config and drains. Apps that use queues are best left to finish
+their messages first (`forkrail queues ls PROJECT`): a message waits at most 7 days.
 
-Each release says the oldest CLI that may change an install running it (`min_cli`): 0.3.0 needs
-CLI 0.3.0. An older one refuses to change the install and says to update. A CLI from before 0.2.0
+Each release says the oldest CLI that may change an install running it (`min_cli`): 0.4.0 needs
+CLI 0.4.0. An older one refuses to change the install and says to update. A CLI from before 0.2.0
 can't be stopped, so update the CLI on every computer that deploys to an install once it's upgraded.
 
 The dashboard's button upgrades only to a release published on GitHub whose `.sha256` is signed

@@ -142,10 +142,12 @@ impl Builder {
                 },
             }
             .context("the source is gone")?;
-            let src = work.join("src");
-            let (from, to) = (source.clone(), src.clone());
+            // The source's top, and the project's folder in it: the same, unless the project is
+            // built with the rest of its repository (a monorepo's workspace).
+            let top = work.join("src");
+            let (from, to) = (source.clone(), top.clone());
             tokio::task::spawn_blocking(move || crate::remote::unzip(&from, &to)).await.context("unzipping the source")??;
-            let src = crate::connect::project_dir(&src, order.request.root())?;
+            let src = crate::connect::project_dir(&top, order.request.root())?;
             timings.fetch_ms = fetching.elapsed().as_millis() as u64;
             report.info(&format!("source: {:.1} MB, read in {:.1} s", size as f64 / 1e6, fetching.elapsed().as_secs_f64()));
             // A push's build asks the project's ignoreCommand before anything more is fetched.
@@ -160,7 +162,7 @@ impl Builder {
                 }
             }
             let restoring = Instant::now();
-            let keeps = self.restore(&job, &order, &src, &report).await;
+            let keeps = self.restore(&job, &order, &top, &report).await;
             timings.restore_ms = restoring.elapsed().as_millis() as u64;
 
             let building = Instant::now();
@@ -303,14 +305,18 @@ impl Builder {
     /// Bring back what the project's earlier builds kept, if this build may use it. Returns what to
     /// do about the caches once the build is done: nothing for a project that keeps nothing or a
     /// job without a cache. Nothing here fails a build: it says why and builds without.
-    async fn restore(&self, job: &Job, order: &Order, src: &Path, report: &Report) -> Keeps {
-        // App-only caches cannot represent hoisted dependencies or a workspace lockfile.
-        if order.request.root().is_some() {
-            report.info("build cache: skipped for a workspace build");
-            return Keeps::default();
-        }
+    /// `top` is the source's top: the project's folder, or the repository holding it for one built
+    /// with the rest of it, whose dependencies are then kept for the whole workspace (`cache::plan_in`).
+    async fn restore(&self, job: &Job, order: &Order, top: &Path, report: &Report) -> Keeps {
         let Some(urls) = job.cache.as_ref() else { return Keeps::default() };
-        let Some(mut plan) = cache::plan_as(src, order.request.value().framework.as_deref()) else { return Keeps::default() };
+        let (dir, root, request) = (top.to_path_buf(), order.request.root().map(str::to_owned), order.request.value().clone());
+        // Under the same lockfile boundary as the build's install (`guarded`), and off the runtime:
+        // a workspace's key reads the whole repository's dependency files.
+        let planned = tokio::task::spawn_blocking(move || {
+            crate::framework::SOURCE_ROOT.sync_scope(dir.clone(), || cache::plan_in(&dir, root.as_deref(), request.framework.as_deref(), &request.build_settings))
+        })
+        .await;
+        let Ok(Some(mut plan)) = planned else { return Keeps::default() };
         // A Next build's `.next/cache` goes in an archive of its own when the job names one; a job
         // from an older forkrail doesn't, and it stays with the dependencies, as it was.
         let next = job.next_cache.as_ref().and_then(|urls| plan.split_next().map(|plan| (urls, plan)));
@@ -857,6 +863,72 @@ mod tests {
         assert!(has("build cache: .next/cache kept for the next build (3 files, ", 1), "{lines:#?}");
         assert!(has("build cache: .next/cache restored (", 2) && has("build cache: node_modules restored (", 2), "{lines:#?}");
         assert!(has("build cache: node_modules kept for the next build (1 files, ", 1), "{lines:#?}");
+    }
+
+    /// A workspace order for the Next project in `apps/web`, and its repository checked out: the
+    /// lockfile and a shared package at the top.
+    fn workspace(builder: &Builder) -> (Order, PathBuf, PathBuf) {
+        let top = checkout(builder);
+        std::fs::write(top.join("package.json"), r#"{"workspaces": ["apps/*", "packages/*"]}"#).unwrap();
+        for (name, text) in [("package-lock.json", "{}"), ("apps/web/package.json", NEXT_PACKAGE), ("packages/ui/package.json", r#"{"name": "ui"}"#)] {
+            let path = top.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let mut order = order();
+        order.request = crate::source::BuildSource::Workspace { root: "apps/web".to_owned(), workspace: order.request.value().clone() };
+        let web = top.join("apps/web");
+        (order, top, web)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_workspace_build_keeps_the_whole_workspaces_dependencies() {
+        let tmp = package::TempDir::new("builder-workspace-cache").unwrap();
+        let builder = Builder::new(tmp.path().join("root"), "bootstrap".into(), "python3".into()).unwrap();
+        let bucket = Bucket::default();
+        let url = bucket.serve().await;
+        let deadline = now_ms() + 15 * 60 * 1000;
+        let (deps_path, next_path) = ("/cache/shop/preview.tar.zst", "/cache/shop/preview.next.tar.zst");
+        let report = Report::start(None, Mask::default(), Echo::Masked);
+
+        // The first build: the install hoists most packages to the repository's top, links the
+        // shared one, and leaves a few in the app's and the shared package's own folders.
+        let (order, top, web) = workspace(&builder);
+        let keeps = builder.restore(&job(&url, true), &order, &top, &report).await;
+        next_build(&web, &[(".next/cache/.rscinfo", r#"{"encryption.key":"k1"}"#)]);
+        for (name, text) in [("node_modules/react/package.json", "{}"), ("node_modules/ui/package.json", "{}"), ("packages/ui/node_modules/clsx/package.json", "{}")] {
+            let path = top.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        builder.keep(keeps.next.expect("a Next build keeps its cache"), deadline, &report).await;
+        builder.keep(keeps.deps.unwrap(), deadline, &report).await;
+        assert_eq!((bucket.puts(deps_path), bucket.puts(next_path)), (1, 1));
+
+        // The next, in a fresh checkout, gets each back where it was, and `.next/cache` in the app.
+        let (order, top, web) = workspace(&builder);
+        let keeps = builder.restore(&job(&url, true), &order, &top, &report).await;
+        for name in ["node_modules/react/package.json", "node_modules/ui/package.json", "packages/ui/node_modules/clsx/package.json", "apps/web/node_modules/next/package.json"] {
+            assert!(top.join(name).is_file(), "{name}");
+        }
+        assert!(web.join(".next/cache/.rscinfo").is_file() && !top.join(".next").exists());
+        assert!(keeps.deps.as_ref().unwrap().current, "nothing that decides the install changed");
+
+        // A shared package's dependencies changing changes what's kept.
+        std::fs::write(top.join("packages/ui/package.json"), r#"{"name": "ui", "dependencies": {"clsx": "2"}}"#).unwrap();
+        let keeps = builder.restore(&job(&url, true), &order, &top, &report).await;
+        assert!(!keeps.deps.as_ref().unwrap().current);
+
+        // Built from the app's folder alone again, the workspace's archive isn't used: its folders
+        // would land in the wrong places. `.next/cache` is the app's either way.
+        let src = checkout(&builder);
+        let keeps = builder.restore(&job(&url, true), &self::order(), &src, &report).await;
+        assert!(!src.join("node_modules").exists() && !keeps.deps.as_ref().unwrap().current);
+        assert!(src.join(".next/cache/.rscinfo").is_file());
+
+        let lines: Vec<String> = report.close().await.lines.into_iter().map(|l| l.text).collect();
+        assert!(lines.iter().any(|l| l.starts_with("build cache: node_modules kept for the next build (4 files, ")), "{lines:#?}");
+        assert!(lines.iter().any(|l| l == "build cache: node_modules not used: it was kept by a build with the whole repository"), "{lines:#?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

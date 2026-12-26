@@ -511,9 +511,10 @@ Resources:
               StringEquals:
                 kms:EncryptionContext:forkrail: drain-secret
 
-  # Production deployments' own code caches (crates/cli/src/codecache.rs): taken from them in rounds,
-  # which the queue below times, and stored where the workers' role reads its own. A policy of its
-  # own, as the inline one is full.
+  # What deployments keep of their own. Production's code caches (crates/cli/src/codecache.rs), taken
+  # from them in rounds, which the queue below times, and stored where the workers' role reads its
+  # own; and Next.js cache seeds, deleted with their deployment. A policy of its own, as the inline
+  # one is full.
   CodeCaches:
     Type: AWS::IAM::ManagedPolicy
     Properties:
@@ -549,6 +550,13 @@ Resources:
             Condition:
               StringLike:
                 s3:prefix: code-cache/*
+          # A removed Next.js deployment's cache seed (nextseed.rs), in every region's bucket.
+          - Sid: RemovedNextSeeds
+            Effect: Allow
+            Action: s3:DeleteObject
+            Resource:
+              - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/static/next-seed/*
+              - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}-*/static/next-seed/*
           # The layer each project's next deployment starts with (codecache.rs `keep_layer`), a
           # layer of its own beside the sealed env one: Lambda takes one version of a layer per
           # function. Publishing a function version with it needs GetLayerVersion.

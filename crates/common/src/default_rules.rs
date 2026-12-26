@@ -313,6 +313,7 @@ pub fn as_rule(rule: &DefaultRule) -> crate::firewall::Rule {
         condition_group: vec![Group { conditions: vec![Condition { kind: "path".to_owned(), op: "re".to_owned(), neg: false, key: None, value: Some(Value::Text(rule.pattern.to_owned())) }] }],
         action: RuleAction { mitigate: Mitigate { action: Action::Deny, redirect: None, action_duration: None, bypass_system: None, rate_limit: None } },
         group: None,
+        unknown: Default::default(),
     }
 }
 

@@ -458,7 +458,8 @@ pub fn detect(dir: &Path, overrides: Option<&Value>) -> Result<Option<Framework>
         if name == "TanStack Start" && !has("nitro") && !has("nitropack") {
             bail!("TanStack Start without Nitro isn't supported yet: add the `nitro` package and `nitro()` to vite.config's plugins");
         }
-        if overrides.and_then(|o| o.get("outputDirectory")).is_some() {
+        // The project's Output Directory setting is left unused (build_settings.rs); the file's is refused.
+        if crate::build_settings::own(overrides, "outputDirectory").is_some() {
             bail!("`outputDirectory` isn't used for {name}: Nitro writes its Build Output (.vercel/output) itself, as on Vercel");
         }
         let manager = PackageManager::of(dir);
@@ -496,7 +497,7 @@ pub fn detect(dir: &Path, overrides: Option<&Value>) -> Result<Option<Framework>
     // F6: its edge middleware).
     if (slug.is_none() || slug == Some("astro")) && has("astro") && has("@astrojs/vercel") {
         let script = |key: &str| overrides.and_then(|o| o.get(key)).and_then(Value::as_str).map(str::to_owned);
-        if script("outputDirectory").is_some() {
+        if crate::build_settings::own(overrides, "outputDirectory").is_some() {
             bail!("`outputDirectory` isn't used for Astro with a server: its Vercel adapter writes .vercel/output");
         }
         let manager = PackageManager::of(dir);
@@ -554,7 +555,7 @@ pub fn detect(dir: &Path, overrides: Option<&Value>) -> Result<Option<Framework>
         if !has("@sveltejs/adapter-vercel") && !has("@sveltejs/adapter-auto") {
             bail!("SvelteKit deploys through its Vercel adapter (@sveltejs/adapter-vercel, or adapter-auto) as on Vercel, or as a static site with @sveltejs/adapter-static");
         }
-        if overrides.and_then(|o| o.get("outputDirectory")).is_some() {
+        if crate::build_settings::own(overrides, "outputDirectory").is_some() {
             bail!("`outputDirectory` isn't used for SvelteKit with a server: its Vercel adapter writes .vercel/output");
         }
         let script = |key: &str| overrides.and_then(|o| o.get(key)).and_then(Value::as_str).map(str::to_owned);
@@ -617,6 +618,27 @@ pub fn detect(dir: &Path, overrides: Option<&Value>) -> Result<Option<Framework>
         routes: preset.routes,
         unset: &[],
     }))
+}
+
+/// The framework `dir`'s files say it's made with, by Vercel's slug and its name: what `detect`
+/// finds, without what forkrail makes of it (a framework it refuses is still that one, and nothing
+/// but the files detection looks for is read). For naming a repository's folders before any of
+/// them is built (connect/folders.rs).
+pub(crate) fn recognize(dir: &Path) -> Option<(&'static str, &'static str)> {
+    let package: Option<Value> = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let has = |name: &str| {
+        package.as_ref().is_some_and(|p| ["dependencies", "devDependencies"].iter().any(|k| p.get(k).and_then(|d| d.get(name)).is_some()))
+    };
+    if has("next") {
+        return Some(NEXT_SLUG);
+    }
+    if let Some((_, name)) = NITRO_FRAMEWORKS.iter().find(|(dep, _)| has(dep)) {
+        return NITRO_SLUGS.iter().find(|(_, n)| n == name).copied();
+    }
+    if let Some(kind) = crate::react_router::detect(dir, None, &has) {
+        return Some((kind.slug(), kind.name()));
+    }
+    find_preset(package.as_ref(), dir).map(|p| (p.slugs[0], p.name))
 }
 
 /// Vercel's "Other": a project no preset knows, with a `package.json` whose `build` script (or
@@ -1614,6 +1636,28 @@ mod tests {
         let fw = other(&with_public, None).unwrap();
         assert_eq!((fw.build.as_deref(), fw.public_dir(&with_public)), (Some("npm run build"), with_public.join("public")));
         assert!(fw.check(&with_public).is_ok() && other(&plain, None).unwrap().check(&plain).is_ok());
+    }
+
+    /// What names a folder before it's built says what the build will: `recognize` beside `detect`.
+    #[test]
+    fn a_folder_is_named_as_its_build_names_it() {
+        let deps = |names: &[&str]| serde_json::json!({"scripts": {"build": "x"}, "dependencies": names.iter().map(|n| (n.to_string(), Value::from("1"))).collect::<serde_json::Map<_, _>>()}).to_string();
+        let packages = PRESETS.iter().map(|p| p.dependency).chain(NITRO_FRAMEWORKS.iter().map(|(d, _)| *d)).filter(|d| !d.is_empty());
+        for dependency in packages.chain(["next", "@remix-run/dev"]) {
+            // The other packages and files some presets ask for.
+            let nitro = if NITRO_FRAMEWORKS.iter().any(|(d, _)| *d == dependency) { "nitro" } else { "vite" };
+            let package = deps(&[dependency, nitro, "vite", "@sveltejs/adapter-auto"]).replace(r#""@sanity/cli":"1""#, r#""@sanity/cli":"2.1""#);
+            let dir = project(&[("package.json", &package), ("vite.config.ts", ""), ("sanity.json", "{}"), ("sanity.config.ts", "")]);
+            let built = detect(&dir, None).unwrap_or_else(|e| panic!("{dependency}: {e:#}")).unwrap();
+            let (slug, name) = recognize(&dir).unwrap();
+            assert_eq!(name, built.name, "{dependency}");
+            assert!(known_slug(slug) && slugs().iter().any(|(s, n, _)| *s == slug && *n == name), "{slug}");
+        }
+        // One a build refuses is still that one; no framework is none.
+        assert!(detect(&project(&[("_config.yml", "")]), None).is_err());
+        assert_eq!(recognize(&project(&[("_config.yml", "")])), Some(("jekyll", "Jekyll")));
+        assert_eq!(recognize(&project(&[("package.json", r#"{"dependencies": {"react": "19"}}"#), ("index.html", "")])), None);
+        assert_eq!(recognize(&project(&[("package.json", "{ not json")])), None);
     }
 
     /// A workspace deployed from its top builds its app and leaves nothing to serve there. Vercel

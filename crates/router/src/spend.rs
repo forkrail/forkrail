@@ -128,7 +128,11 @@ pub fn ledger() -> &'static Arc<Ledger> {
 /// `accelerator`): `forkrail install` puts none in front of its routers.
 pub fn init(region: &str) -> &'static Arc<Ledger> {
     let accelerator = std::env::var("FORKRAIL_ACCELERATOR").is_ok_and(|v| v == "1" || v == "true");
-    LEDGER.get_or_init(|| Arc::new(Ledger::new(region.to_owned()).behind_accelerator(accelerator)))
+    let ledger = LEDGER.get_or_init(|| Arc::new(Ledger::new(region.to_owned()).behind_accelerator(accelerator)));
+    if ledger.region() != region {
+        tracing::error!(region, "something was counted before the spend ledger was made: what this router sends is priced as if from no region");
+    }
+    ledger
 }
 
 impl Ledger {
@@ -180,6 +184,12 @@ impl Ledger {
         let meter = if x86 { Meter::FnX86MbMs } else { Meter::FnMbMs };
         self.open.lock().unwrap().insert(id, Open { owner, memory_mb: u64::from(memory_mb.max(1)), meter, last: Instant::now() });
         Invocation { ledger: Arc::downgrade(self), id }
+    }
+
+    /// A new environment of `owner`'s function: Lambda opened its env vars, one request to the
+    /// install's key.
+    pub fn opened_env(&self, owner: &Owner) {
+        self.add(owner, Meter::KmsDecrypts, None, 1);
     }
 
     /// `bytes` this router sent out to the internet itself for `owner` (a drain's deliveries), with

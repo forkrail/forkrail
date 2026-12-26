@@ -443,7 +443,7 @@ async fn sweep_files(ctx: &Ctx, only: Option<&str>, delete: bool) -> Result<()> 
     Ok(())
 }
 
-/// What under `static/` is a kind of: its id (a hex SHA-256).
+/// What under `static/` is a kind of: its id, a hex SHA-256 for all but `Seed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum StaticKind {
     /// `static/<sha>`, and its `.br` and `.gz` copies.
@@ -454,9 +454,11 @@ enum StaticKind {
     Firewall,
     /// Image Optimization settings (`static/images/<id>.json`).
     Images,
-    /// A Next.js build's config for the router (`static/next/<id>.json`). A deployment's cache seed
-    /// (`static/next-seed/<deployment>/`) isn't one: it's that deployment's own, gone with it.
+    /// A Next.js build's config for the router (`static/next/<id>.json`).
     Next,
+    /// A Next.js deployment's cache seed (`static/next-seed/<deployment>/`), by that deployment's
+    /// id. It goes with its deployment (nextseed.rs): here are those that stayed.
+    Seed,
 }
 
 impl StaticKind {
@@ -469,6 +471,7 @@ impl StaticKind {
             StaticKind::Firewall => "firewall configurations",
             StaticKind::Images => "image settings",
             StaticKind::Next => "Next.js router configs",
+            StaticKind::Seed => "Next.js prerendered pages",
         }
     }
 }
@@ -480,6 +483,10 @@ fn is_sha(s: &str) -> bool {
 /// The kind and id of a key under `static/`; None for anything else, which a sweep never touches.
 fn static_kind(key: &str) -> Option<(StaticKind, &str)> {
     let rest = key.strip_prefix("static/")?;
+    if let Some(seed) = key.strip_prefix(forkrail_common::nextcache::SEED_PREFIX) {
+        let (deployment, _) = seed.split_once('/')?;
+        return crate::nextseed::safe(deployment).then_some((StaticKind::Seed, deployment));
+    }
     let (kind, id) = if let Some(id) = rest.strip_prefix("manifests/").and_then(|r| r.strip_suffix(".json")) {
         (StaticKind::Manifest, id)
     } else if let Some(id) = rest.strip_prefix("rules/").and_then(|r| r.strip_suffix(".json")) {
@@ -514,9 +521,11 @@ async fn static_in_use(ctx: &Ctx, records: &[DeploymentRecord]) -> Result<Static
         programs.extend(r.rules.clone());
         used.extend(r.images.iter().map(|id| (StaticKind::Images, id.clone())));
         used.extend(r.next_router.iter().map(|n| (StaticKind::Next, n.config.clone())));
+        used.insert((StaticKind::Seed, r.id.clone()));
     }
     let routes: Routes = ctx.store.get_value(ROUTES_KEY).await?.unwrap_or_default();
-    for d in routes.deployments.values() {
+    for (id, d) in &routes.deployments {
+        used.insert((StaticKind::Seed, id.clone()));
         manifests.extend(d.static_files.clone());
         programs.extend(d.rules.clone());
         used.extend(d.images.iter().map(|id| (StaticKind::Images, id.clone())));
@@ -685,13 +694,16 @@ mod tests {
             object(&forkrail_common::next::config_key(&m), 30),
             object(&forkrail_common::statics::images_key(&a), 9_000),
             object(&forkrail_common::statics::images_key(&b), 9_000),
-            // A deployment's cache seed is its own, and goes with it (nextseed.rs).
+            // Cache seeds: a kept deployment's, and one whose deployment is gone.
             object("static/next-seed/shop-1a2b3c4d/index.json", 9_000),
+            object("static/next-seed/shop-9f8e7d6c/index.json", 9_000),
+            object("static/next-seed/shop-9f8e7d6c/0a1b", 30),
+            object("static/next-seed/stray", 9_000),
         ];
         let used: StaticUse =
-            [(StaticKind::File, a.clone()), (StaticKind::Manifest, m.clone()), (StaticKind::Rules, a.clone()), (StaticKind::Next, a.clone()), (StaticKind::Images, a.clone())].into();
+            [(StaticKind::File, a.clone()), (StaticKind::Manifest, m.clone()), (StaticKind::Rules, a.clone()), (StaticKind::Next, a.clone()), (StaticKind::Images, a.clone()), (StaticKind::Seed, "shop-1a2b3c4d".to_owned())].into();
         let left: Vec<String> = static_leftovers(&stored, &used, now).iter().map(|o| o.key.clone()).collect();
-        let unused = [format!("static/{b}"), format!("static/{b}.gz"), format!("static/firewall/{m}.json"), format!("static/next/{b}.json"), format!("static/images/{b}.json")];
+        let unused = [format!("static/{b}"), format!("static/{b}.gz"), format!("static/firewall/{m}.json"), format!("static/next/{b}.json"), format!("static/images/{b}.json"), "static/next-seed/shop-9f8e7d6c/index.json".to_owned()];
         assert_eq!(left, unused);
         assert_eq!(static_kind(&format!("static/redirects/{a}")), Some((StaticKind::Redirects, a.as_str())));
         assert_eq!(static_kind("static/manifests/short.json"), None);

@@ -546,6 +546,24 @@ fn server_file(dir: &Path) -> Option<String> {
     ["server", "src/server"].iter().flat_map(|stem| NODE_EXTENSIONS.iter().map(move |ext| format!("{stem}.{ext}"))).find(|f| dir.join(f).is_file())
 }
 
+/// The files of the project in `dir` that `detect` opens to find its entry, given its manifests
+/// alone (whether or not they're there): what else is worth fetching of a folder before it can be
+/// said to hold an app (connect/folders.rs).
+pub(crate) fn entry_files(dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    if python_packages(dir).is_some() {
+        files.extend(PYTHON_DIRS.iter().flat_map(|folder| PYTHON_FILES.iter().map(move |name| if folder.is_empty() { format!("{name}.py") } else { format!("{folder}/{name}.py") })));
+    }
+    let package: Value = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let has = |name: &str| ["dependencies", "devDependencies"].iter().any(|k| package.get(k).and_then(|d| d.get(name)).is_some());
+    if PRESETS.iter().any(|p| p.language == Language::Node && !p.package.is_empty() && has(p.package)) {
+        // NestJS's names are the others' and `main`.
+        files.extend(NEST_FILES.iter().flat_map(|stem| NODE_EXTENSIONS.iter().map(move |ext| format!("{stem}.{ext}"))));
+        files.extend(package.get("main").and_then(Value::as_str).map(|m| m.trim_start_matches("./").to_owned()));
+    }
+    files
+}
+
 /// Whether the code imports or requires `package` (Vercel's import regex).
 fn imports(code: &str, package: &str) -> bool {
     for quote in ['"', '\''] {

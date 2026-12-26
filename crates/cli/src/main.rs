@@ -69,8 +69,8 @@ enum Command {
     /// approve it, signed in with GitHub. From then on deploy, ls, inspect, logs, promote, rollback,
     /// redeploy and cancel go through the dashboard as you, and need no AWS credentials.
     Login {
-        /// The dashboard, `https://dashboard.example.com`; the one last signed in to if not given,
-        /// else Forkrail Cloud's.
+        /// The install's dashboard, `https://dashboard.example.com`, or `cloud` for Forkrail Cloud;
+        /// the one last signed in to if not given.
         url: Option<String>,
         /// Only print the address to open (on another machine, say).
         #[arg(long)]
@@ -311,6 +311,19 @@ enum Command {
         /// `framework` wins over it.
         #[arg(long, value_name = "PRESET|auto")]
         framework: Option<String>,
+        /// What builds it, in place of its framework's build (`vite build`), "" to run nothing, or
+        /// `default` for the framework's own. vercel.json's `buildCommand` wins over it.
+        #[arg(long, value_name = "COMMAND|default")]
+        build_command: Option<String>,
+        /// What installs its dependencies, "" to install nothing, or `default` for its lockfile's
+        /// package manager. vercel.json's `installCommand` wins over it.
+        #[arg(long, value_name = "COMMAND|default")]
+        install_command: Option<String>,
+        /// The folder inside the project its build leaves the site in (`dist`), "" for the
+        /// project's folder itself, or `default` for the framework's own. vercel.json's
+        /// `outputDirectory` wins over it.
+        #[arg(long, value_name = "DIR|default")]
+        output_directory: Option<String>,
         /// "Auto-assign custom domains": false makes every production deployment wait for
         /// `forkrail promote` instead of going live; true or `default` puts them live as they're
         /// published.
@@ -702,6 +715,12 @@ fn parse_setting<T: std::str::FromStr>(value: &str) -> Result<Setting<T>, String
     value.parse::<T>().map(|v| Setting(Some(v))).map_err(|_| format!("{value:?}: a value, or `default`"))
 }
 
+/// `--build-command` and the others: the value given ("" runs nothing), or `default` (None) for the
+/// framework's own.
+fn build_setting(value: String) -> Option<String> {
+    Some(value).filter(|v| v.trim() != "default")
+}
+
 /// `--regions`: the names given, or `default` (None) for no setting: where production runs.
 fn regions_setting(names: Vec<String>) -> Option<Vec<String>> {
     let names: Vec<String> = names.into_iter().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).collect();
@@ -796,6 +815,14 @@ enum GitCommand {
         /// Only repositories whose name has these words.
         query: Option<String>,
     },
+    /// List the folders with an app in a repository, and the one a new project deploys.
+    Folders {
+        /// OWNER/NAME, one of `forkrail git repos`.
+        repo: String,
+        /// The branch to look at; the repository's default branch if not given.
+        #[arg(long)]
+        branch: Option<String>,
+    },
     /// Connect PROJECT to a GitHub repository: from then on every push deploys, the production
     /// branch to production and any other branch to a preview.
     Connect {
@@ -805,7 +832,8 @@ enum GitCommand {
         /// The branch whose pushes go to production; the repository's default branch if not given.
         #[arg(long)]
         branch: Option<String>,
-        /// The project's folder in the repository, if not its top (a monorepo).
+        /// The project's folder in the repository, if not its top (a monorepo). With --create the
+        /// folder with the app is found if you give none; `.` is the top.
         #[arg(long, value_name = "DIR")]
         root: Option<String>,
         /// Include the filtered repository in the build, running commands in --root.
@@ -1537,7 +1565,7 @@ async fn run(cli: Cli) -> Result<()> {
             let opts = publish::Options { memory, concurrent, skip_domain, same_source, redeploy_of: None, no_cache: false };
             publish::publish(&ctx, &dest, Files::Folder(&out), &built, &opts, started).await.map(|_| ())
         }
-        Command::Project { project, rename, memory, max_duration, concurrent, max_inflight, regions, role, egress, framework, auto_assign_domains, skew_protection, skew_max_age, skew_threshold, skew_allowed_domains, keep_warm, analytics } => {
+        Command::Project { project, rename, memory, max_duration, concurrent, max_inflight, regions, role, egress, framework, build_command, install_command, output_directory, auto_assign_domains, skew_protection, skew_max_age, skew_threshold, skew_allowed_domains, keep_warm, analytics } => {
             let egress = egress.map(|names| {
                 names.into_iter().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty() && n != "none").collect::<Vec<_>>()
             });
@@ -1549,6 +1577,9 @@ async fn run(cli: Cli) -> Result<()> {
                 role: role.map(|r| Some(r).filter(|r| r != "default")),
                 egress,
                 framework: framework.map(|f| Some(f.trim().to_owned()).filter(|f| f != "auto" && !f.is_empty())),
+                build_command: build_command.map(build_setting),
+                install_command: install_command.map(build_setting),
+                output_directory: output_directory.map(build_setting),
                 auto_assign_domains: auto_assign_domains.map(|s| s.0),
                 skew: skew_change(skew_protection, skew_max_age, skew_threshold, skew_allowed_domains),
                 keep_warm: keep_warm.map(|s| s.0),
@@ -1615,10 +1646,26 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Git { command: GitCommand::Status } => github::status(&ctx).await,
         Command::Git { command: GitCommand::Repos { query } } => connect::print_repos(&ctx, query.as_deref()).await,
+        Command::Git { command: GitCommand::Folders { repo, branch } } => connect::folders::print(&ctx, &repo, branch.as_deref()).await,
         Command::Git { command: GitCommand::Connect { project, repo, branch, root, workspace, create: true } } => {
             let api = connect::Api::connect(&ctx).await?;
+            // The folder its app is in, as the dashboard's import form fills it in.
+            let (root, workspace) = match root {
+                Some(root) => (Some(root), workspace),
+                None => match api.folders(&repo, branch.as_deref()).await {
+                    Ok(found) if !found.root.is_empty() => {
+                        log(&format!("The app is in {} (another folder: --root DIR; the repository's top: --root .)", found.root));
+                        (Some(found.root), true)
+                    }
+                    Ok(_) => (None, false),
+                    Err(e) => {
+                        eprintln!("warning: the app's folder wasn't looked for, so the repository's top is deployed: {e:#}");
+                        (None, false)
+                    }
+                },
+            };
             let actor = git::deployer(&std::env::current_dir()?);
-            let made = connect::create(&ctx, &api, connect::Create { project: project.clone(), repo, branch, root, workspace, env: Default::default(), actor, framework: None }).await?;
+            let made = connect::create(&ctx, &api, connect::Create { project: project.clone(), repo, branch, root, workspace, env: Default::default(), actor, framework: None, build: Default::default() }).await?;
             let root = made.git.root.as_deref().map(|r| if workspace { format!(" (the folder {r}, with the whole workspace)") } else { format!(" (the folder {r})") }).unwrap_or_default();
             log(&format!("{project} is made, and deploys from {}{root}: pushes to {} go to production, other branches to previews", made.git.repo, made.git.production_branch));
             match (made.deployment, made.env_error, made.deploy_error) {
@@ -1815,7 +1862,7 @@ async fn via_api(client: &api::Client, command: Command) -> Result<()> {
         Command::Firewall { command } => forkrail_cli::firewall_cli::run(forkrail_cli::routing_cli::Via::Api(client), command).await,
         Command::Cache { command } => forkrail_cli::purge::run_cli(forkrail_cli::routing_cli::Via::Api(client), command).await,
         Command::Env { command } => env(DomainsVia::Api(client), command).await,
-        Command::Project { project, rename, memory, max_duration, concurrent, max_inflight, regions, role, egress, framework, auto_assign_domains, skew_protection, skew_max_age, skew_threshold, skew_allowed_domains, keep_warm, analytics } => {
+        Command::Project { project, rename, memory, max_duration, concurrent, max_inflight, regions, role, egress, framework, build_command, install_command, output_directory, auto_assign_domains, skew_protection, skew_max_age, skew_threshold, skew_allowed_domains, keep_warm, analytics } => {
             let change = Change {
                 memory_mb: memory.map(|s| s.0),
                 max_duration_s: max_duration.map(|s| s.0),
@@ -1824,6 +1871,9 @@ async fn via_api(client: &api::Client, command: Command) -> Result<()> {
                 role: role.map(|r| Some(r).filter(|r| r != "default")),
                 egress: egress.map(|_| Vec::new()),
                 framework: framework.map(|f| Some(f.trim().to_owned()).filter(|f| f != "auto" && !f.is_empty())),
+                build_command: build_command.map(build_setting),
+                install_command: install_command.map(build_setting),
+                output_directory: output_directory.map(build_setting),
                 auto_assign_domains: auto_assign_domains.map(|s| s.0),
                 skew: skew_change(skew_protection, skew_max_age, skew_threshold, skew_allowed_domains),
                 keep_warm: keep_warm.map(|s| s.0),
@@ -2359,6 +2409,9 @@ async fn project_settings(ctx: &Ctx, name: &str, change: &Change) -> Result<()> 
     println!("role:         {}", ctx.install.role_arn(p.role.as_deref()));
     println!("egress:       {}", if p.egress.is_empty() { "none".to_owned() } else { p.egress.join(", ") });
     println!("framework:    {}", p.framework.as_deref().unwrap_or("auto (found from the project's files)"));
+    for (label, value) in p.build_settings().shown() {
+        println!("{label:<14}{value}");
+    }
     println!("auto-assign:  {}", api::auto_assign_words(p.auto_assigns_domains()));
     println!("skew:         {}", forkrail_cli::skew::describe(&forkrail_cli::skew::get(ctx, name).await?));
     println!("keep warm:    {}", forkrail_cli::warm::keep_words(forkrail_cli::warm::keep_get(ctx, name).await?));
@@ -2380,12 +2433,12 @@ async fn project_settings(ctx: &Ctx, name: &str, change: &Change) -> Result<()> 
     if change.only_max_inflight() {
         return Ok(());
     }
-    if change.auto_assign_domains.is_some() && change.framework.is_none() && change.memory_mb.is_none() && change.max_duration_s.is_none() && change.concurrent.is_none() && change.role.is_none() && change.egress.is_none() && change.regions.is_none() {
+    if change.auto_assign_domains.is_some() && change.framework.is_none() && !change.sets_build() && change.memory_mb.is_none() && change.max_duration_s.is_none() && change.concurrent.is_none() && change.role.is_none() && change.egress.is_none() && change.regions.is_none() {
         log(&api::auto_assign_note(p.auto_assigns_domains()));
         return Ok(());
     }
     if !change.is_empty() {
-        log("takes effect on the next deploy or redeploy; a deployment's vercel.json wins over memory, maxDuration, concurrent compute (its `fluid`) and regions");
+        log("takes effect on the next deploy or redeploy; a deployment's vercel.json wins over memory, maxDuration, concurrent compute (its `fluid`), regions and the build settings");
     }
     Ok(())
 }

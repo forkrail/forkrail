@@ -79,6 +79,11 @@ pub struct Request {
     /// `vercel.json`'s `framework` wins over it. None: found from the project's files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framework: Option<String>,
+    /// The project's Build and Output Settings (build_settings.rs): each stands in for
+    /// `vercel.json`'s key where the file has none. Absent from requests made before them, and
+    /// from a project without any: the framework's own.
+    #[serde(default, skip_serializing_if = "crate::build_settings::BuildSettings::is_empty")]
+    pub build_settings: crate::build_settings::BuildSettings,
     /// The project has skew protection on (skew.rs): the build and the app get
     /// `VERCEL_SKEW_PROTECTION_ENABLED=1` (a new project gets it by the default, `skew::at_build`).
     /// With `skew_if_framework`, only if the project turns out to be one of `skew::FRAMEWORKS`:
@@ -366,9 +371,12 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
 
     log.step(buildlog::PREPARING);
-    let mut spec = vercel::read_as(dir, request.framework.as_deref())?;
+    let mut spec = vercel::read_with(dir, request.framework.as_deref(), &request.build_settings)?;
     for warning in &spec.warnings {
         log.info(&format!("warning: {warning}"));
+    }
+    for (warning, note) in crate::build_settings::notes(&request.build_settings, &spec) {
+        log.info(&if warning { format!("warning: {note}") } else { note });
     }
     // Checked before anything is built: a region forkrail doesn't know fails the build at once.
     let regions = vercel::regions(spec.config.as_ref())?;
@@ -918,7 +926,8 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
         concurrent: spec.concurrent,
         floor: spec.floor,
         regions,
-        config: spec.config.clone(),
+        // The file as it is, without the project's settings read as its keys.
+        config: crate::build_settings::file_only(spec.config.as_ref()),
         importer: Some(
             match (&imported, &next) {
                 (Some(_), _) => BUILD_OUTPUT_IMPORTER,
@@ -1141,7 +1150,7 @@ pub fn ask_first(dir: &Path, request: &Request, log: &dyn BuildLog) -> Result<()
     if !request.pushed {
         return Ok(());
     }
-    let spec = vercel::read_as(dir, request.framework.as_deref())?;
+    let spec = vercel::read_with(dir, request.framework.as_deref(), &request.build_settings)?;
     let Some(command) = &spec.ignore_command else { return Ok(()) };
     let git = request.git.clone().or_else(|| git::commit(dir));
     let skew = request.skew_for(spec.framework.as_ref().map(|f| f.name));
@@ -1216,6 +1225,7 @@ mod tests {
             pushed: false,
             previous_sha: None,
             framework: None,
+            build_settings: Default::default(),
             skew: false,
             skew_if_framework: false,
         }

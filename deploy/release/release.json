@@ -1,15 +1,13 @@
 {
   "monthly_usd": 55,
-  "min_cli": "0.3.0",
+  "min_cli": "0.4.0",
   "notes": [
-    "WebSockets: functions take them as on Vercel, so ws, Socket.IO, Hono, upgradeWebSocket() and FastAPI work unchanged.",
-    "Storage: Files for @vercel/blob, on your own S3, and Edge Config for @vercel/edge-config, both packages unchanged.",
-    "Databases: Postgres, Redis and SQLite made in your own Neon, Supabase, Prisma, Upstash or Turso account, or any you already run, connected to projects in a click.",
-    "Queues and workflows: @vercel/queue and the Workflow SDK run unchanged, with a Workflows page for runs and messages.",
-    "Drains: send a project's logs or Web Analytics events to your own HTTPS endpoint, in Vercel's format.",
-    "Firewall: default rules for new projects, rule groups, and DDoS limits per project. A new CDN page shows what the cache does.",
-    "Fixes: long downloads are more reliable, and a build with nothing to serve fails instead of publishing its source folder.",
-    "After upgrading, update the CLI on every computer that deploys with AWS credentials: this release needs CLI 0.3.0.",
-    "Then deploy each app once more: WebSockets, queues and all of the download fix need a new deployment."
+    "Usage: every cost your account pays, item by item, with fixed costs apart, what Concurrent compute saved, and your AWS bill to compare.",
+    "New project: drop a folder or a zip in the browser, start from a template, or import a repository. forkrail finds the app's folder and its framework.",
+    "Build settings: a project's own build command, install command and output folder, in the dashboard and the CLI.",
+    "Fix with AI: a failed build's error, ready to paste into Claude Code, Cursor, Claude or ChatGPT, with secrets hidden.",
+    "Claude and ChatGPT: connect either to your own install, with a member's rights at most. Settings > Agents & CLI has the address.",
+    "Safer agents: an agent can redeploy production only when it's asked to.",
+    "After upgrading, update the CLI on every computer that deploys with AWS credentials: this release needs CLI 0.4.0. Coming from 0.3.0, your apps need no new deployment."
   ]
 }

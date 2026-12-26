@@ -1094,6 +1094,9 @@ impl Pool {
             }
             (start, early_used)
         };
+        if start == "cold" {
+            crate::spend::ledger().opened_env(&self.spend_owner());
+        }
         let background = Arc::new(logs::Background::new(self.changed.clone()));
         let net_streamed = self.state.lock().unwrap().lives.get(&preface.worker_id).map(|l| l.net_streamed.clone()).unwrap_or_default();
         let follow = preface.logs.then(|| {

@@ -664,6 +664,9 @@ struct ProjectSettings {
     egress: Vec<String>,
     #[serde(default)]
     framework: Option<String>,
+    /// The Build and Output Settings; absent (`None`) from a dashboard older than them.
+    #[serde(default)]
+    build: Option<crate::build_settings::BuildSettings>,
     /// Absent from a dashboard older than the setting: on.
     #[serde(default)]
     auto_assign_domains: Option<bool>,
@@ -730,6 +733,12 @@ pub async fn project_settings(client: &Client, project: &str, change: &Change) -
         if let Some(v) = &change.framework {
             body.insert("framework".into(), json!(v));
         }
+        // The Build and Output Settings, as control's `settings` names them.
+        for (key, v) in [("build_command", &change.build_command), ("install_command", &change.install_command), ("output_directory", &change.output_directory)] {
+            if let Some(v) = v {
+                body.insert(key.into(), json!(v));
+            }
+        }
         if let Some(v) = change.auto_assign_domains {
             body.insert("auto_assign_domains".into(), json!(v));
         }
@@ -763,6 +772,9 @@ pub async fn project_settings(client: &Client, project: &str, change: &Change) -
     if change.regions.is_some() && s.regions.is_none() {
         bail!("this dashboard doesn't know function regions yet, so they didn't change: it needs a newer release, or add --aws");
     }
+    if change.sets_build() && s.build.is_none() {
+        bail!("this dashboard doesn't know build settings yet, so they didn't change: it needs a newer release, or add --aws");
+    }
     if change.max_inflight.is_some() && s.max_inflight.is_none() {
         bail!("this dashboard doesn't know requests per worker yet, so they didn't change: it needs a newer release, or add --aws");
     }
@@ -789,6 +801,9 @@ pub async fn project_settings(client: &Client, project: &str, change: &Change) -
     println!("role:         {}", s.role.unwrap_or_else(|| "default (forkrail-worker)".to_owned()));
     println!("egress:       {}", if s.egress.is_empty() { "none".to_owned() } else { s.egress.join(", ") });
     println!("framework:    {}", s.framework.as_deref().unwrap_or("auto (found from the project's files)"));
+    for (label, value) in s.build.iter().flat_map(|b| b.shown()) {
+        println!("{label:<14}{value}");
+    }
     println!("auto-assign:  {}", auto_assign_words(s.auto_assign_domains.unwrap_or(true)));
     if let Some(skew) = &s.skew {
         println!("skew:         {}", crate::skew::describe(skew));
@@ -819,12 +834,12 @@ pub async fn project_settings(client: &Client, project: &str, change: &Change) -
             return Ok(());
         }
     }
-    if change.auto_assign_domains.is_some() && change.framework.is_none() && change.memory_mb.is_none() && change.max_duration_s.is_none() && change.concurrent.is_none() && change.regions.is_none() {
+    if change.auto_assign_domains.is_some() && change.framework.is_none() && !change.sets_build() && change.memory_mb.is_none() && change.max_duration_s.is_none() && change.concurrent.is_none() && change.regions.is_none() {
         log(&auto_assign_note(s.auto_assign_domains.unwrap_or(true)));
         return Ok(());
     }
     if !change.is_empty() {
-        log("takes effect on the next deploy or redeploy; a deployment's vercel.json wins over memory, maxDuration, concurrent compute (its `fluid`) and regions");
+        log("takes effect on the next deploy or redeploy; a deployment's vercel.json wins over memory, maxDuration, concurrent compute (its `fluid`), regions and the build settings");
     }
     Ok(())
 }

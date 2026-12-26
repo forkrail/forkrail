@@ -43,6 +43,10 @@ pub struct Change {
     pub egress: Option<Vec<String>>,
     /// Its framework preset, a Vercel slug (backends::all); `Some(None)`: found from its files.
     pub framework: Option<Option<String>>,
+    /// Its Build and Output Settings (build_settings.rs); `Some(None)` back to the framework's own.
+    pub build_command: Option<Option<String>>,
+    pub install_command: Option<Option<String>>,
+    pub output_directory: Option<Option<String>>,
     /// "Auto-assign custom domains"; `Some(None)` back to the default (on).
     pub auto_assign_domains: Option<Option<bool>>,
     /// Skew protection, which lives in the routing table and applies at once (skew.rs).
@@ -111,6 +115,9 @@ impl Change {
             && self.role.is_none()
             && self.egress.is_none()
             && self.framework.is_none()
+            && self.build_command.is_none()
+            && self.install_command.is_none()
+            && self.output_directory.is_none()
             && self.auto_assign_domains.is_none()
             && self.regions.is_none()
     }
@@ -170,7 +177,22 @@ impl Change {
             let known: Vec<&str> = crate::backends::all().iter().map(|(s, _, _)| *s).collect();
             bail!("framework {slug:?} isn't a preset forkrail runs ({})", known.join(", "));
         }
+        for (key, value) in self.build_settings() {
+            if let Some(Some(value)) = value {
+                crate::build_settings::clean(key, value)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Whether it changes a Build or Output Setting.
+    pub fn sets_build(&self) -> bool {
+        self.build_settings().iter().any(|(_, v)| v.is_some())
+    }
+
+    /// The Build and Output Settings it changes, by the configuration file's key.
+    fn build_settings(&self) -> [(&'static str, &Option<Option<String>>); 3] {
+        [("buildCommand", &self.build_command), ("installCommand", &self.install_command), ("outputDirectory", &self.output_directory)]
     }
 }
 
@@ -307,6 +329,17 @@ pub async fn update(ctx: &Ctx, project: &str, change: &Change, create: bool) -> 
             }
             if let Some(v) = &change.framework {
                 p.framework = v.clone();
+            }
+            // Kept as the build reads them (`./dist/` as dist), checked above.
+            let clean = |key: &str, v: &Option<String>| v.as_deref().map(|v| crate::build_settings::clean(key, v)).transpose();
+            if let Some(v) = &change.build_command {
+                p.build_command = clean("buildCommand", v)?;
+            }
+            if let Some(v) = &change.install_command {
+                p.install_command = clean("installCommand", v)?;
+            }
+            if let Some(v) = &change.output_directory {
+                p.output_directory = clean("outputDirectory", v)?;
             }
             if let Some(v) = change.auto_assign_domains {
                 // On is the default: kept as unset, so files stay as they were.

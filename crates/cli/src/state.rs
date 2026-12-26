@@ -252,6 +252,16 @@ pub struct Project {
     /// setting: `vercel.json`'s `framework` wins over it; unset, it's found from the project's files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framework: Option<String>,
+    /// Its Build and Output Settings (build_settings.rs), as Vercel's project settings: the
+    /// command that builds it, the one that installs its dependencies, and the folder its build
+    /// leaves the site in. `vercel.json`'s `buildCommand`, `installCommand` and `outputDirectory`
+    /// win over them; unset, the framework preset's own are used. An empty command runs nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_directory: Option<String>,
     /// Schedules turned off, and what was last written to EventBridge Scheduler (`schedules.rs`):
     /// kept across deploys, promotes and rollbacks.
     #[serde(default, skip_serializing_if = "ScheduleStates::is_empty")]
@@ -297,6 +307,15 @@ impl Project {
     /// What it's called: its display name, else its id.
     pub fn shown_name(&self) -> &str {
         self.display_name.as_deref().unwrap_or(&self.name)
+    }
+
+    /// Its Build and Output Settings, as a build reads them.
+    pub fn build_settings(&self) -> crate::build_settings::BuildSettings {
+        crate::build_settings::BuildSettings {
+            build_command: self.build_command.clone(),
+            install_command: self.install_command.clone(),
+            output_directory: self.output_directory.clone(),
+        }
     }
 
     /// Whether its production deployments go live as they're published (else they wait for

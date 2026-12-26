@@ -44,4 +44,4 @@ The files a git checkout would have: `.gitignore` and `.vercelignore` are follow
 
 ## Limits
 
-A team's spend budget and plan are the person's. A project paused by them answers with a paused page until they resume it in the dashboard: tell them, never work around it. Agents can read the budget (`get_spend`) but not change it.
+A team's spend budget and limits are the person's. A project paused by them answers with a paused page until they resume it in the dashboard: tell them, never work around it. Agents can read the budget (`get_spend`) but not change it.

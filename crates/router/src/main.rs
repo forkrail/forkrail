@@ -601,6 +601,12 @@ async fn registry_from_env(template: PoolConfig, base_domain: Option<String>) ->
         (None, Some(bin)) => Backend::Local(bin),
         _ => Backend::Lambda(Lambdas::new(lambda_config().await, std::env::var("FORKRAIL_HOME_REGION").ok())),
     };
+    // The spend ledger prices bytes by this router's region: made before anything is counted, and
+    // the first read of the table below is.
+    spend::init(match &backend {
+        Backend::Lambda(lambdas) => &lambdas.here,
+        Backend::Local(_) => "",
+    });
     let default_pool = match (&backend, function) {
         _ if env_or("FORKRAIL_DEFAULT_POOL", "1") == "0" => None,
         (Backend::Lambda(lambdas), Some(function)) => {
@@ -1394,8 +1400,8 @@ async fn main() -> Result<(), BoxError> {
         base_domain.clone(),
     )
     .await?;
-    // The spend ledger, before any worker starts: it prices bytes by this router's region.
-    tokio::spawn(spend::init(&registry.here()).clone().run());
+    // The spend ledger (made in `registry_from_env`), before any worker starts.
+    tokio::spawn(spend::ledger().clone().run());
     // Every router with its table in S3 reads forkrail's own costs as the guard counted them; a
     // public one (with a base domain) also publishes its month to date for the guard.
     let files = match state_bucket() {

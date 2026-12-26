@@ -47,7 +47,7 @@ or in a JSON config (Cursor, Windsurf, VS Code and others):
 
 ## Sign in
 
-Run `forkrail login` once, or let the agent call the `login` tool: it answers a link and a code, you approve the terminal in your browser, and the agent goes on. Without an address the CLI signs in to Forkrail Cloud; `forkrail login https://dashboard.your-domain.com` signs in to your own install. `FORKRAIL_TOKEN` works too, for CI.
+Run `forkrail login https://dashboard.your-domain.com` once, or let the agent call the `login` tool with that address: it answers a link and a code, you approve the terminal in your browser, and the agent goes on. On Forkrail Cloud, it's `forkrail login cloud`. After the first time, `forkrail login` alone signs in to the same one. `FORKRAIL_TOKEN` works too, for CI.
 
 ## Tell the project's agents how it deploys
 

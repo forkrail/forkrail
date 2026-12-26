@@ -148,7 +148,7 @@ pub async fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
     let dest = Destination::read(ctx, &project, target, git.as_ref()).await?;
     // Read here for the summary below, with the project's preset as the build reads it; the build
     // reads it again and reports its warnings.
-    let spec = vercel::read_as(&dir, dest.current.as_ref().and_then(|p| p.framework.as_deref()))?;
+    let spec = vercel::read_with(&dir, dest.current.as_ref().and_then(|p| p.framework.as_deref()), &dest.current.as_ref().map(state::Project::build_settings).unwrap_or_default())?;
     let (memory_mb, max_duration_s, concurrent) = publish::settings(&opts, (spec.memory_mb, spec.max_duration_s, spec.concurrent), spec.floor, dest.current.as_ref());
     let mut summary = if spec.static_only() {
         format!("{project}: {}, {}", spec.describe(), target.as_str())

@@ -60,6 +60,9 @@ use crate::lambda;
 use crate::storage;
 use crate::vercel;
 
+/// A repository's folders, and the app in them, for the import form (connect/folders.rs).
+pub mod folders;
+
 /// The whole commit, before selecting a project or applying its ignore files. Directories
 /// count here too. The build's filtered source has its own limits (source.rs).
 const MAX_ARCHIVE_ENTRIES: usize = 200_000;
@@ -810,6 +813,9 @@ pub struct Create {
     pub actor: Option<String>,
     /// Its framework preset (a Vercel slug), when chosen on import; None finds it from its files.
     pub framework: Option<String>,
+    /// Its Build and Output Settings, when set on import (build_settings.rs); empty uses the
+    /// framework's own.
+    pub build: crate::build_settings::BuildSettings,
 }
 
 /// A project made from a repository.
@@ -840,6 +846,11 @@ pub struct Created {
 pub async fn create(ctx: &Ctx, api: &Api, c: Create) -> Result<Created> {
     check_project(&c.project)?;
     env_vars::check_new(&c.env)?;
+    // Kept as the build reads them, refused before anything is made.
+    let clean = |key: &str, v: &Option<String>| v.as_deref().map(|v| crate::build_settings::clean(key, v)).transpose();
+    let build_command = clean("buildCommand", &c.build.build_command)?;
+    let install_command = clean("installCommand", &c.build.install_command)?;
+    let output_directory = clean("outputDirectory", &c.build.output_directory)?;
     let key = state::project_key(&c.project);
     let taken = || anyhow::anyhow!("a project named {} exists already: pick another name, or connect the repository in that project's settings", c.project);
     if ctx.store.exists(&key).await? {
@@ -858,6 +869,7 @@ pub async fn create(ctx: &Ctx, api: &Api, c: Create) -> Result<Created> {
     let mut project = new_project(&c.project);
     project.git = Some(link.clone());
     project.framework = c.framework.clone();
+    (project.build_command, project.install_command, project.output_directory) = (build_command, install_command, output_directory);
     if !ctx.store.create(&key, &project).await? {
         return Err(taken());
     }

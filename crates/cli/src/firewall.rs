@@ -432,6 +432,10 @@ pub fn apply(config: &mut Config, change: Change) -> Result<String> {
             let mut rule: Rule = serde_json::from_value(change.value).context("not a rule")?;
             rule.id = config.rules[at].id.clone();
             rule.group = config.rules[at].group.clone(); // its group changes with rules.group alone
+            // What a newer release wrote stays, unless the change has it.
+            for (key, value) in std::mem::take(&mut config.rules[at].unknown) {
+                rule.unknown.entry(key).or_insert(value);
+            }
             let note = format!("changed rule {:?}", rule.name);
             config.rules[at] = rule;
             note
@@ -894,6 +898,28 @@ mod tests {
         assert!(apply(&mut c, change("rules.remove", Some("nope"), Value::Null)).is_err());
         assert!(apply(&mut c, change("managedRules.update", None, Value::Null)).unwrap_err().to_string().contains("hosted plan"));
         assert!(apply(&mut c, change("rules.update", None, deny_path("x", "/"))).unwrap_err().to_string().contains("needs the id"));
+    }
+
+    #[test]
+    fn what_a_newer_release_wrote_stays() {
+        let written = json!({
+            "firewallEnabled": true,
+            "rules": [{"id": "r1", "name": "admin", "active": true, "conditionGroup": [{"conditions": [{"type": "path", "op": "pre", "value": "/admin"}]}], "action": {"mitigate": {"action": "deny"}}, "expires": "2027-01-01"}],
+            "ips": [],
+            "bots": {"mode": "strict"},
+        });
+        let mut c: Config = serde_json::from_value(written.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&c).unwrap(), written);
+        apply(&mut c, change("rules.update", Some("r1"), deny_path("admin area", "/admin/"))).unwrap();
+        apply(&mut c, change("rules.active", Some("r1"), json!(false))).unwrap();
+        let now = serde_json::to_value(&c).unwrap();
+        assert_eq!((&now["bots"], &now["rules"][0]["expires"], &now["rules"][0]["name"]), (&written["bots"], &json!("2027-01-01"), &json!("admin area")));
+        let mut later = deny_path("admin", "/admin");
+        later["expires"] = json!("2028-01-01");
+        apply(&mut c, change("rules.update", Some("r1"), later)).unwrap();
+        assert_eq!(c.rules[0].unknown["expires"], "2028-01-01");
+        // Nothing unknown, nothing written.
+        assert!(!serde_json::to_string(&Config::default()).unwrap().contains("unknown"));
     }
 
     #[test]

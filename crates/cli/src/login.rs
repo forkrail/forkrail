@@ -11,7 +11,7 @@
 //! `FORKRAIL_TOKEN` (with `FORKRAIL_API`, or the address a login saved) is used instead of the
 //! file, for a machine nobody sits at.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -105,8 +105,12 @@ pub fn resolve(env: impl Fn(&str) -> Option<String>, file: Option<Saved>) -> Res
 
 /// A dashboard's address as it's kept: `https://host`, without a path. Plain http only for this
 /// machine itself (a dashboard in development): a token must not cross a network unencrypted.
+/// `cloud` is Forkrail Cloud's.
 pub fn clean_api(url: &str) -> Result<String> {
     let url = url.trim().trim_end_matches('/');
+    if url.eq_ignore_ascii_case("cloud") {
+        return Ok(CLOUD.to_owned());
+    }
     let url = if url.contains("://") { url.to_owned() } else { format!("https://{url}") };
     let uri: hyper::Uri = url.parse().with_context(|| format!("{url} isn't an address"))?;
     let host = uri.host().with_context(|| format!("{url} has no host"))?;
@@ -162,15 +166,30 @@ fn machine() -> String {
     named.filter(|n| !n.is_empty()).or_else(|| std::env::var("HOSTNAME").ok()).unwrap_or_else(|| "a terminal".to_owned())
 }
 
-/// Forkrail Cloud's dashboard: where a login goes when nothing names another install.
+/// Forkrail Cloud's dashboard: where a login goes only when it's asked for by name (`cloud`).
 pub const CLOUD: &str = "https://dashboard.forkrail.com";
 
 /// The dashboard a login goes to: the one named, else `FORKRAIL_API`, else the one signed in to
-/// last, else Forkrail Cloud's.
-pub fn dashboard_for(url: Option<String>) -> Result<String> {
-    let saved = load()?;
-    let named = url.or_else(|| std::env::var(API_ENV).ok().filter(|v| !v.is_empty())).or_else(|| saved.map(|s| s.api));
-    clean_api(named.as_deref().unwrap_or(CLOUD))
+/// last. None when nothing says which: every install has its own, so the person is asked.
+pub fn dashboard_for(url: Option<String>) -> Result<Option<String>> {
+    let named = url.or_else(|| std::env::var(API_ENV).ok().filter(|v| !v.trim().is_empty()));
+    named.or(load()?.map(|s| s.api)).as_deref().map(clean_api).transpose()
+}
+
+/// Ask the person at this terminal which dashboard to sign in to.
+fn ask_dashboard() -> Result<String> {
+    const WHICH: &str = "which dashboard? Your own install's: `forkrail login https://dashboard.example.com`. Forkrail Cloud: `forkrail login cloud`";
+    if !std::io::stdin().is_terminal() {
+        bail!("{WHICH}");
+    }
+    eprint!("Your install's dashboard (https://dashboard.example.com), or cloud for Forkrail Cloud: ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).context("reading the answer")?;
+    if line.trim().is_empty() {
+        bail!("{WHICH}");
+    }
+    clean_api(&line)
 }
 
 /// A login under way: the secret this machine keeps, and what the person opens and checks.
@@ -224,7 +243,10 @@ pub async fn poll(pending: &Pending) -> Result<Option<(Saved, String)>> {
 
 /// `forkrail login [URL]`.
 pub async fn login(url: Option<String>, no_browser: bool) -> Result<()> {
-    let api = dashboard_for(url)?;
+    let api = match dashboard_for(url)? {
+        Some(api) => api,
+        None => ask_dashboard()?,
+    };
     let pending = begin(&api).await?;
     eprintln!();
     eprintln!("  To sign this terminal in, open:");
@@ -282,6 +304,9 @@ mod tests {
         assert_eq!(clean_api("app.example.com").unwrap(), "https://app.example.com");
         assert_eq!(clean_api("http://localhost:3043").unwrap(), "http://localhost:3043");
         assert_eq!(clean_api("http://127.0.0.1:3043/").unwrap(), "http://127.0.0.1:3043");
+        // `cloud` alone names Forkrail Cloud: an address that begins so is an address.
+        assert_eq!(clean_api("cloud").unwrap(), CLOUD);
+        assert_eq!(clean_api("cloud.example.com").unwrap(), "https://cloud.example.com");
         for bad in ["http://app.example.com", "https://app.example.com/api", "ftp://x", "https://app.example.com?x=1", ""] {
             assert!(clean_api(bad).is_err(), "{bad}");
         }

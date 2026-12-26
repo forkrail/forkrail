@@ -688,6 +688,53 @@ fn with_own_rules(current: Vec<aws_sdk_s3::types::LifecycleRule>) -> Vec<aws_sdk
     rules
 }
 
+/// The bucket's CORS rule that lets the dashboard's New project page send a folder or zip straight
+/// to it: `PUT`s from the dashboard's own address, nothing else. It gives no right to write: each
+/// upload still needs an address control signs, for one project's source of one exact size and
+/// SHA-256, good for a few minutes (remote.rs `upload_url`). A bucket's CORS rules are replaced
+/// together, so any others are read and kept.
+pub(super) async fn upload_rule(cx: &Cx, bucket: &str) -> Result<(), Problem> {
+    use aws_sdk_s3::types::CorsConfiguration;
+    let s3 = aws_sdk_s3::Client::new(&cx.config);
+    let current = cx
+        .call("services", "reading the bucket's CORS rules", || {
+            let s3 = s3.clone();
+            async move {
+                match s3.get_bucket_cors().bucket(bucket).send().await {
+                    Ok(out) => Ok(out.cors_rules().to_vec()),
+                    Err(e) if aws_text(&e).contains("NoSuchCORSConfiguration") => Ok(Vec::new()),
+                    Err(e) => Err(aws_text(&e)),
+                }
+            }
+        })
+        .await?;
+    let wanted = with_upload_rule(current.clone(), &cx.record.dashboard_url());
+    if wanted == current {
+        return Ok(());
+    }
+    let config = CorsConfiguration::builder().set_cors_rules(Some(wanted)).build().expect("rules");
+    cx.call("services", "letting the dashboard's New project page upload", || s3.put_bucket_cors().bucket(bucket).cors_configuration(config.clone()).send().map_err_text()).await?;
+    Ok(())
+}
+
+/// The bucket's CORS rules with the dashboard's own in place: any other rule is kept as it is.
+fn with_upload_rule(current: Vec<aws_sdk_s3::types::CorsRule>, dashboard: &str) -> Vec<aws_sdk_s3::types::CorsRule> {
+    const ID: &str = "dashboard-uploads";
+    let mut rules: Vec<_> = current.into_iter().filter(|r| r.id() != Some(ID)).collect();
+    rules.push(
+        aws_sdk_s3::types::CorsRule::builder()
+            .id(ID)
+            .allowed_origins(dashboard)
+            .allowed_methods("PUT")
+            .allowed_headers("*")
+            .expose_headers("ETag")
+            .max_age_seconds(3600)
+            .build()
+            .expect("a rule"),
+    );
+    rules
+}
+
 /// forkrail's own functions and their tables, queues and schedules, as stacks, in the order they
 /// name each other: control and the notifier make roles the tables' policies name.
 async fn services(cx: &Cx) -> Result<Outputs, Problem> {
@@ -753,6 +800,7 @@ async fn services(cx: &Cx) -> Result<Outputs, Problem> {
     let optimizer = async {
         let optimizer = cx.stack("services", "image", &image_parameters).await?;
         bucket_rules(cx, &bucket).await?;
+        upload_rule(cx, &bucket).await?;
         Ok::<_, Problem>(optimizer)
     };
     let (control, notify, state, web, schedules, optimizer, screenshot, guard) = tokio::join!(
@@ -1482,6 +1530,19 @@ mod tests {
         assert_eq!(rules[4].abort_incomplete_multipart_upload().and_then(|a| a.days_after_initiation()), Some(1));
         // Applied again, the same rules.
         assert_eq!(with_own_rules(rules.clone()), rules);
+    }
+
+    #[test]
+    fn the_buckets_upload_rule_is_the_dashboards_alone_and_keeps_others() {
+        use aws_sdk_s3::types::CorsRule;
+        let theirs = CorsRule::builder().id("theirs").allowed_origins("https://example.org").allowed_methods("GET").build().unwrap();
+        let old = CorsRule::builder().id("dashboard-uploads").allowed_origins("*").allowed_methods("GET").build().unwrap();
+        let rules = with_upload_rule(vec![old, theirs.clone()], "https://dashboard.example.com");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0], theirs);
+        assert_eq!((rules[1].allowed_origins(), rules[1].allowed_methods()), (&["https://dashboard.example.com".to_owned()][..], &["PUT".to_owned()][..]));
+        // Run again: the same, so an upgrade has nothing to write.
+        assert_eq!(with_upload_rule(rules.clone(), "https://dashboard.example.com"), rules);
     }
 
     #[test]

@@ -300,6 +300,7 @@ async fn round<W: Warm>(warm: Arc<W>, target: Target, need: usize, tally: Arc<st
                 environments.insert(report.env_id);
                 if report.env_invocations <= 1 {
                     new += 1;
+                    crate::spend::ledger().opened_env(&owner);
                     app_start_ms = app_start_ms.max(report.app_start_ms);
                 }
             }

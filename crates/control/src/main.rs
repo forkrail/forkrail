@@ -161,6 +161,14 @@ enum Request {
         /// The framework preset, a Vercel slug; null finds it from the project's files.
         #[serde(default, deserialize_with = "present")]
         framework: Option<Option<String>>,
+        /// The Build and Output Settings (the CLI's build_settings.rs), for its next builds: a
+        /// command or a folder ("" runs no command), null for the framework's own.
+        #[serde(default, deserialize_with = "present")]
+        build_command: Option<Option<String>>,
+        #[serde(default, deserialize_with = "present")]
+        install_command: Option<Option<String>>,
+        #[serde(default, deserialize_with = "present")]
+        output_directory: Option<Option<String>>,
         /// "Auto-assign custom domains": off, production deployments wait for Promote.
         #[serde(default, deserialize_with = "present")]
         auto_assign_domains: Option<Option<bool>>,
@@ -229,6 +237,13 @@ enum Request {
         #[serde(default)]
         fresh: bool,
     },
+    /// The folders of a repository (`owner/name`) on `branch` (its default if not given), those
+    /// with an app in them, and the one to deploy (the CLI's connect/folders.rs).
+    GitFolders {
+        repo: String,
+        #[serde(default)]
+        branch: Option<String>,
+    },
     /// Connect a project to a repository (`owner/name`): its pushes deploy from then on, `branch`
     /// (the repository's default if not given) to production.
     GitConnect {
@@ -258,6 +273,14 @@ enum Request {
         /// Its framework preset, a Vercel slug; absent or null finds it from its files.
         #[serde(default)]
         framework: Option<String>,
+        /// Its Build and Output Settings (the CLI's build_settings.rs); absent or null for the
+        /// framework's own.
+        #[serde(default)]
+        build_command: Option<String>,
+        #[serde(default)]
+        install_command: Option<String>,
+        #[serde(default)]
+        output_directory: Option<String>,
     },
     /// Make a project without a repository: empty, or from one of the templates
     /// (crates/cli/src/templates.rs), whose production deployment starts building at once.
@@ -655,16 +678,17 @@ async fn run(ctx: &Ctx, request: Request, actor: Option<&str>, via: Via) -> Resu
             let rec = remote::cancel(ctx, &id).await?;
             json!({"id": rec.id, "project": rec.project, "status": rec.status.as_str()})
         }
-        Request::Settings { project, memory_mb, max_duration_s, concurrent, max_inflight, framework, auto_assign_domains, skew_protection, skew_max_age_s, skew_threshold, skew_allowed_domains, keep_warm, analytics, regions } => {
-            // The function settings, the preset, auto-assign, skew protection and keep-warm: a project's role and egress stay the CLI's to change.
+        Request::Settings { project, memory_mb, max_duration_s, concurrent, max_inflight, framework, build_command, install_command, output_directory, auto_assign_domains, skew_protection, skew_max_age_s, skew_threshold, skew_allowed_domains, keep_warm, analytics, regions } => {
+            // The function settings, the preset and build settings, auto-assign, skew protection and keep-warm: a project's role and egress stay the CLI's to change.
             let skew = skew::Change { enabled: skew_protection, max_age_s: skew_max_age_s, threshold: skew_threshold, allowed_domains: skew_allowed_domains };
-            let change = Change { memory_mb, max_duration_s, concurrent, max_inflight, framework, auto_assign_domains, skew, keep_warm, analytics, regions, ..Default::default() };
+            let change = Change { memory_mb, max_duration_s, concurrent, max_inflight, framework, build_command, install_command, output_directory, auto_assign_domains, skew, keep_warm, analytics, regions, ..Default::default() };
             let p = project::update(ctx, &project, &change, false).await?;
             let skew = skew::get(ctx, &project).await?;
             let keep = forkrail_cli::warm::keep_view(forkrail_cli::warm::keep_get(ctx, &project).await?);
             let analytics = forkrail_cli::web_analytics::get(ctx, &project).await?;
             json!({
                 "project": p.name, "memory_mb": p.memory_mb, "max_duration_s": p.max_duration_s, "concurrent": p.concurrent, "max_inflight": p.max_inflight, "framework": p.framework,
+                "build_command": p.build_command, "install_command": p.install_command, "output_directory": p.output_directory,
                 "auto_assign_domains": p.auto_assigns_domains(), "skew": skew, "keep_warm": keep, "analytics": analytics,
                 "regions": p.regions, "home_region": ctx.install.home_region,
             })
@@ -706,6 +730,7 @@ async fn run(ctx: &Ctx, request: Request, actor: Option<&str>, via: Via) -> Resu
         Request::SourceList { id } => json!(source::list(ctx, &id).await?),
         Request::SourceFile { id, path } => json!(source::file(ctx, &id, &path).await?),
         Request::GitRepos { query, fresh } => json!(github(ctx).await?.repos(query.as_deref(), fresh).await?),
+        Request::GitFolders { repo, branch } => json!(github(ctx).await?.folders(&repo, branch.as_deref()).await?),
         Request::GitConnect { project, repo, branch, root, workspace } => {
             let api = github(ctx).await?;
             let link = connect::connect(ctx, &api, Connect { project: project.clone(), repo, branch, root, workspace, actor: actor.map(str::to_owned) }).await?;
@@ -715,12 +740,13 @@ async fn run(ctx: &Ctx, request: Request, actor: Option<&str>, via: Via) -> Resu
             let was = connect::disconnect(ctx, &project).await?;
             json!({"project": project, "was": was.map(|link| link.repo)})
         }
-        Request::ProjectCreate { project, repo, branch, root, workspace, env, framework } => {
+        Request::ProjectCreate { project, repo, branch, root, workspace, env, framework, build_command, install_command, output_directory } => {
             if let Some(slug) = &framework {
                 Change { framework: Some(Some(slug.clone())), ..Default::default() }.check()?;
             }
             let api = github(ctx).await?;
-            json!(connect::create(ctx, &api, Create { project, repo, branch, root, workspace, env, actor: actor.map(str::to_owned), framework }).await?)
+            let build = forkrail_cli::build_settings::BuildSettings { build_command, install_command, output_directory };
+            json!(connect::create(ctx, &api, Create { project, repo, branch, root, workspace, env, actor: actor.map(str::to_owned), framework, build }).await?)
         }
         Request::ProjectDelete { project } => json!(project::delete(ctx, &project).await?),
         Request::ProjectRename { project, name } => json!(project::rename(ctx, &project, &name).await?),
@@ -1021,7 +1047,7 @@ fn allowed(role: &str, request: &Request, target: Option<Target>) -> Result<(), 
                 // Development's values, and every target's names: a developer works with both.
                 EnvPull { .. } => Ok(()),
                 Promote { .. } | Rollback { .. } => production(true),
-                Settings { .. } | GitRepos { .. } | GitConnect { .. } | GitDisconnect { .. } | ProjectCreate { .. } | ProjectNew { .. } | ProjectDelete { .. } | ProjectRename { .. } => Err(A_MEMBERS.to_owned()),
+                Settings { .. } | GitRepos { .. } | GitFolders { .. } | GitConnect { .. } | GitDisconnect { .. } | ProjectCreate { .. } | ProjectNew { .. } | ProjectDelete { .. } | ProjectRename { .. } => Err(A_MEMBERS.to_owned()),
                 Redirects { .. } | Routes { .. } => Err("a developer deploys previews: a project's redirects and routing rules change every deployment, so they're a member's to change".to_owned()),
                 // Asking for a domain to be looked at again changes nothing it serves.
                 Domains { op: DomainsOp::Check { .. } } => Ok(()),
@@ -1072,8 +1098,9 @@ fn about(request: &Request) -> Value {
             "skip_domain": skip_domain, "same_source": same_source, "no_cache": no_cache,
         }),
         Request::BuildCancel { id } => json!({"id": id}),
-        Request::Settings { project, memory_mb, max_duration_s, concurrent, max_inflight, framework, auto_assign_domains, skew_protection, skew_max_age_s, skew_threshold, skew_allowed_domains, keep_warm, analytics, regions } => json!({
+        Request::Settings { project, memory_mb, max_duration_s, concurrent, max_inflight, framework, build_command, install_command, output_directory, auto_assign_domains, skew_protection, skew_max_age_s, skew_threshold, skew_allowed_domains, keep_warm, analytics, regions } => json!({
             "project": project, "memory_mb": memory_mb, "max_duration_s": max_duration_s, "concurrent": concurrent, "max_inflight": max_inflight, "framework": framework, "auto_assign_domains": auto_assign_domains,
+            "build_command": build_command, "install_command": install_command, "output_directory": output_directory,
             "skew_protection": skew_protection, "skew_max_age_s": skew_max_age_s, "skew_threshold": skew_threshold, "skew_allowed_domains": skew_allowed_domains,
             "keep_warm": keep_warm, "analytics": analytics, "regions": regions,
         }),
@@ -1083,9 +1110,13 @@ fn about(request: &Request) -> Value {
         Request::SourceList { id } => json!({"id": id}),
         Request::SourceFile { id, path } => json!({"id": id, "path": path}),
         Request::GitRepos { query, fresh } => json!({"query": query, "fresh": fresh}),
+        Request::GitFolders { repo, branch } => json!({"repo": repo, "branch": branch}),
         Request::GitConnect { project, repo, branch, root, workspace } => json!({"project": project, "repo": repo, "branch": branch, "root": root, "workspace": workspace}),
         Request::GitDisconnect { project } => json!({"project": project}),
-        Request::ProjectCreate { project, repo, branch, root, workspace, env, framework } => json!({"project": project, "repo": repo, "branch": branch, "root": root, "workspace": workspace, "keys": env.keys().collect::<Vec<_>>(), "framework": framework}),
+        Request::ProjectCreate { project, repo, branch, root, workspace, env, framework, build_command, install_command, output_directory } => json!({
+            "project": project, "repo": repo, "branch": branch, "root": root, "workspace": workspace, "keys": env.keys().collect::<Vec<_>>(), "framework": framework,
+            "build_command": build_command, "install_command": install_command, "output_directory": output_directory,
+        }),
         Request::ProjectNew { project, template } => json!({"project": project, "template": template}),
         Request::ProjectDelete { project } => json!({"project": project}),
         Request::ProjectRename { project, name } => json!({"project": project, "name": name}),
@@ -1310,6 +1341,7 @@ mod tests {
             Request::GitPullRequest { number: 12, .. }
         ));
         assert!(matches!(parse(json!({"action": "git_repos"})), Request::GitRepos { query: None, fresh: false }));
+        assert!(matches!(parse(json!({"action": "git_folders", "repo": "ada/engine"})), Request::GitFolders { branch: None, .. }));
         assert!(matches!(parse(json!({"action": "git_connect", "project": "p", "repo": "ada/engine"})), Request::GitConnect { branch: None, root: None, workspace: false, .. }));
         let linked = parse(json!({"action": "git_connect", "project": "p", "repo": "ada/engine", "root": "apps/web", "workspace": true}));
         assert!(matches!(linked, Request::GitConnect { workspace: true, .. }));
@@ -1570,6 +1602,7 @@ mod tests {
             json!({"action": "git_connect", "project": "p", "repo": "ada/engine"}),
             json!({"action": "git_disconnect", "project": "p"}),
             json!({"action": "git_repos"}),
+            json!({"action": "git_folders", "repo": "ada/engine"}),
             json!({"action": "project_create", "project": "p", "repo": "ada/engine"}),
             json!({"action": "git_branch_deleted", "project": "p", "repo_id": 7, "branch": "feature/logs"}),
             json!({"action": "git_pull_request", "project": "p", "repo_id": 7, "number": 12, "branch": "feature/logs"}),

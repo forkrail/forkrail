@@ -288,8 +288,9 @@ def long(live, checks):
     """Started first and looked at by `late`: what only EventBridge Scheduler can hold."""
     m = mark()
     sent = live.send("orders", {"mark": m}, delaySeconds=LONG_S)
+    at = time.time()
     run = live.flow("start", workflow="later", args=[m]).get("run")
-    live.save(long={"mark": m, "at": time.time(), "run": run})
+    live.save(long={"mark": m, "at": at, "run": run})
     checks.ok("long delay: a message for 16 minutes from now is taken", str(sent.get("messageId", "")).startswith("msg_"), str(sent)[:200])
     checks.ok("long sleep: a run that sleeps 16 minutes starts", bool(run))
     there = eventually(lambda: len(live.aws("scheduler", "list-schedules", "--group-name", "forkrail-queue").get("Schedules", [])) >= 2, 20)

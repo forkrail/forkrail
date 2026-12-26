@@ -499,7 +499,7 @@ forkrail counts what every project costs while it's spent, not hours later from 
 **What's counted**, at AWS's list price (free allowances aren't taken off: they're the whole account's), in the units AWS bills:
 - function time: every invocation from the invoke until it returns, start-up included, counted every second while it's open, at the function's memory; and each invocation;
 - bytes to and from visitors, as the router's kernel counted them on each connection (TLS handshakes, headers and retransmits included), at $0.09/GB (what comes in is free); a router with Global Accelerator in front (`FORKRAIL_ACCELERATOR=1` on it) adds the accelerator's premium for where the visitor is ($0.015/GB in North America and Europe, up to $0.105/GB for Australia), which `forkrail install` has none of;
-- bytes between the router and the functions ($0.01/GB each way; $0.02/GB between regions);
+- bytes between the router and the functions ($0.01/GB each way; between regions what the sending region charges, from $0.02/GB);
 - what a function sends to the internet itself (its own calls and uploads, $0.09/GB): its runtime reads the environment's network counters every 2 seconds and takes off what went to the router;
 - builds: the builder's memory for as long as each build ran;
 - the image optimizer's invocations, warm-ups, and the router's S3 requests.
@@ -1322,7 +1322,7 @@ Connect a project to a GitHub repository and every push deploys it, as on Vercel
 
 **Connect.** Back on Settings → Git the repositories the app can read are listed, the most recently pushed first, with a search box. **Connect** one and the card shows it from then on, with:
 - the **production branch**: the repository's default branch unless you change it;
-- the **root directory** (its own card): the folder that holds the project, for a repository with several;
+- the **root directory** (its own card): the folder that holds the project, for a repository with several, typed or picked from the repository's folders;
 - **Disconnect**, which stops deploying from it and leaves every deployment as it is.
 
 A repository can be connected to more than one project (each with its own root directory), and a push deploys them all. The same from a terminal, with AWS credentials:
@@ -1332,6 +1332,7 @@ forkrail git repos                                   # what the app can read
 forkrail git connect shop acme/shop                  # pushes to its default branch go to production
 forkrail git connect shop acme/mono --branch release --root apps/shop
 forkrail git connect shop acme/shop --create         # make the project shop from the repository, and deploy it
+forkrail git folders acme/mono                       # the folders with an app, and the one --create deploys
 forkrail git deploy shop                             # deploy the production branch's newest commit now
 forkrail git disconnect shop
 ```
@@ -1343,10 +1344,22 @@ forkrail git connect shop acme/mono --root apps/shop --workspace
 ```
 
 - The builder receives the whole filtered repository. The regular upload rules now start at the repository's top. Root and nested `.gitignore`, `.ignore` and `.vercelignore` files apply. Dependency folders, caches, `.env.local` and `.env.*.local` stay out. Review what the build can read, including any committed `.env` or `.npmrc` files outside the app. The GitHub archive size limit still applies before filtering.
-- The app's `vercel.json`, install and build commands, output directory and dashboard source view stay relative to `apps/shop`. The nearest lockfile wins, from the app up to the repository's top. To run an install at the top, set `"installCommand": "cd ../.. && npm ci"` in the app's `vercel.json`. The build command starts back in the app. The app-only build cache is skipped for workspace builds.
+- The app's `vercel.json`, install and build commands, output directory and dashboard source view stay relative to `apps/shop`. The nearest lockfile wins, from the app up to the repository's top. To run an install at the top, set `"installCommand": "cd ../.. && npm ci"` in the app's `vercel.json`. The build command starts back in the app.
 - A rebuild uses the original upload and app folder. Reconnect without `--workspace` for folder-only builds going forward. The control actions `git_connect` and `project_create` accept `"workspace": true` alongside `"root"`. Connecting without that option, including through a dashboard that omits it, uses the folder-only default. Update the CLI, control function and builders before enabling this option. Older versions cannot read workspace deployments or build requests.
 
-**A new project from a repository.** A project needn't exist first. On the dashboard's **New project** page, **Import** one of the listed repositories, then give the project its name (it can't be changed later), its production branch, its root directory, and any env vars its build and its app need (they're set for production and previews alike; paste a `.env` file into a key to fill them in). **Deploy** makes the project, connected from the start, and builds its production branch at once: you land on that build's log. If the build can't be started the project is there all the same, and its next push deploys; if its env vars couldn't be saved, nothing is deployed until you add them.
+**A new project from a repository.** A project needn't exist first. On the dashboard's **New project** page, **Import** one of the listed repositories, then give the project its name (it can't be changed later), its production branch, its root directory, its build settings (below), and any env vars its build and its app need (they're set for production and previews alike; paste a `.env` file into a key to fill them in). **Deploy** makes the project, connected from the start, and builds its production branch at once: you land on that build's log. If the build can't be started the project is there all the same, and its next push deploys; if its env vars couldn't be saved, nothing is deployed until you add them.
+
+The **root directory** is filled in for you: Forkrail looks for an app at the repository's top and up to three folders below, and picks the one with a site by the names people give them (`apps/web`, `web`, `frontend`, …), then any other site, then an API; examples, tests and templates are never picked. **Browse** opens the repository's folders, each marked with its framework, to choose another. A project in a folder below takes the whole repository along ("Shared workspace files", above), which **Include files outside the root directory in the build** turns off. `forkrail git connect NAME OWNER/REPO --create` picks the same folder when you give no `--root` (`--root .` for the top).
+
+**Build and Output Settings.** What a build runs comes from the framework. **Settings → Build** (or the form of a new project) changes any of the three, as on Vercel: the **build command**, the **output directory** (inside the root directory) and the **install command**. One left as it is follows the framework, and one set and left empty runs nothing. `vercel.json`'s `buildCommand`, `outputDirectory` and `installCommand` win over them, and a change takes effect with the next deployment. From a terminal:
+
+```bash
+forkrail project shop --build-command "pnpm build:shop" --output-directory dist
+forkrail project shop --install-command ""             # install nothing
+forkrail project shop --build-command default          # the framework's own again
+```
+
+**A folder or a zip.** The **New project** page also takes a project's folder or a zip of it, dropped or chosen, with no Git and no terminal. The browser reads it and leaves out what a build makes again (`node_modules`, `.venv`, `.git`, build output and caches) and what `.gitignore` and `.vercelignore` name; `.env` files aren't sent, their values are offered as env vars instead. What's left goes straight from the browser to the install's own bucket, to an address that takes that one zip for a few minutes, and is built like any other deploy. A site of plain pages without an `index.html` asks which page opens at `/`. At most 1 GB and 100,000 files. The bucket takes uploads from the dashboard's own address only: `forkrail install` sets that, and `forkrail upgrade` on an install from before 0.4.0.
 
 **What a push does.** GitHub tells the dashboard (a signed webhook; anything unsigned is refused), which hands the push to forkrail's control function. That function fetches the pushed commit's files from GitHub, and they're built in your account's builder exactly like `forkrail deploy`: the build log is live in the dashboard, the project's env vars for the target apply, and the build cache is used. On GitHub the commit shows a status, `forkrail/<project>`: pending while it builds, then a link to the deployment, or to its build log if it failed. GitHub is also told of the deployment itself, under an environment named `Production – <project>` or `Preview – <project>`: that is what puts **View deployment** on the commit's pull request once it's ready.
 
@@ -1398,7 +1411,7 @@ forkrail sweep shop --yes      # one project's
 
 Lambda keeps its own copy of every published version's code, so nothing that runs reads these files; files under an hour old are never counted, in case a deploy is under way.
 
-A sweep of the whole install also covers `static/` in every region's bucket: static files, their manifests, routing programs, bulk redirect tables, firewall configurations, image settings and Next.js builds' configs for the router, all named by content and shared between projects. One goes only when nothing names it: no kept deployment, no entry of the routing table, no kept version of a project's redirects, rules or firewall (an old version can be published again). `static/` is left alone while a deployment is being made, since a deploy doesn't upload files the bucket has already, and when anything that might name a file can't be read.
+A sweep of the whole install also covers `static/` in every region's bucket: static files, their manifests, routing programs, bulk redirect tables, firewall configurations, image settings and Next.js builds' configs for the router, all named by content and shared between projects, and the prerendered pages a Next.js deployment starts its cache with, which are its own. One goes only when nothing names it: no kept deployment, no entry of the routing table, no kept version of a project's redirects, rules or firewall (an old version can be published again). `static/` is left alone while a deployment is being made, since a deploy doesn't upload files the bucket has already, and when anything that might name a file can't be read.
 
 **Deleting a project** (Settings → Advanced in the dashboard, or `forkrail rm --project NAME`, which asks for the name again unless `--yes`) takes out everything of it: it stops being served at once, then its schedules, env var values, functions in every region, deployments (records, build logs, the deleted ones still restorable too) and files (packages, sources, uploads, build cache, page previews, versions of its redirects, rules and firewall) go, and its custom domains with them. A build under way is canceled first. The request logs it already wrote are kept, as everyone's are. Every step can run again, so a delete that stops halfway is finished by deleting again. The dashboard's own project can't be deleted this way. One deployment that isn't production goes with `forkrail rm ID` or its ⋯ menu → Delete (a developer may delete previews), restorably: section 8, "How long deployments are kept".
 

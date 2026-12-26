@@ -145,6 +145,7 @@ impl Destination {
             pushed: false,
             previous_sha: None,
             framework: self.current.as_ref().and_then(|p| p.framework.clone()),
+            build_settings: self.current.as_ref().map(Project::build_settings).unwrap_or_default(),
             skew,
             skew_if_framework,
         }

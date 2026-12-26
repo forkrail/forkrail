@@ -69,6 +69,7 @@ It's built for production from the start: routers in every region you choose wit
 | **Spend limits** | One monthly budget for the team and one per project. Owners hear at 50%, 75% and 100%, and a project at its limit pauses until you resume it. |
 | **Upgrades** | Upgrade from the dashboard or with `forkrail upgrade` while your apps keep serving, and go back with one click. Only releases signed with forkrail's key are taken. |
 | **Queues and workflows** | Vercel Queues and the Workflow SDK run as they are, with the messages and runs kept in your account. The dashboard shows each one, and can send a message again or cancel a run. |
+| **Coding agents and chat apps** | `forkrail mcp` for Claude Code, Codex, Cursor and others, and an address on your own install for Claude and ChatGPT. A failed build comes with a prompt an agent can fix it from. |
 | **Everything else** | Cron jobs from `vercel.json`, encrypted environment variables per environment and branch, password-protected previews, and GitHub sign-in for your team. |
 
 ## Quickstart
