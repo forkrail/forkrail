@@ -24,9 +24,14 @@ Resources:
         ScanOnPush: true
       EncryptionConfiguration:
         EncryptionType: AES256
+      # An image with a tag the first rule names is never expired by the second, however old it is
+      # (ECR's rule: only by a rule before it), and there are only two such tags, `keep-before` and
+      # `keep-newest` (crates/cli/src/install/release.rs), so the first never expires anything.
       LifecyclePolicy:
         LifecyclePolicyText: >-
-          {"rules": [{"rulePriority": 1, "description": "Keep the five newest images: the one the builder runs and the ones before it",
+          {"rules": [{"rulePriority": 1, "description": "Never the image the builder runs, or the one going back would run",
+          "selection": {"tagStatus": "tagged", "tagPrefixList": ["keep-"], "countType": "imageCountMoreThan", "countNumber": 10}, "action": {"type": "expire"}},
+          {"rulePriority": 2, "description": "The five newest images stay, and any the rule above keeps",
           "selection": {"tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 5}, "action": {"type": "expire"}}]}
       RepositoryPolicyText:
         Version: "2012-10-17"

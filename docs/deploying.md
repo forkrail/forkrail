@@ -145,6 +145,7 @@ Every deploy builds in the install's builder (`--local` builds on your machine i
 - **Dependencies are kept between builds**, as on Vercel. After a build that succeeded, the builder keeps the project's `node_modules` folders (a site), or its installed, compiled Python requirements (an API), in the install's bucket (`cache/<project>/`), and the next build starts from them. A site's install command still runs every time, as Vercel's does, and has little to do: the dashboard's `npm install` takes 1-3 s that way instead of 10-16. A Python API's requirements are used again while `requirements.txt` says the same, and installed again when it changes. Production builds use only what production builds kept; a preview uses the previews', or production's until there's one. A cache is started afresh 24 days after it began, so an unpinned requirement moves to its newest release at least that often, and the bucket deletes one no build has used for 7 days: none is kept past 31 days. `--no-cache` on `deploy` or `redeploy` builds without it and keeps a new one, like Vercel's `--force`; a production deployment made that way also starts its Node app without the project's code cache (see "Cold starts of Node apps"). A custom `installCommand` that deletes `node_modules` first (`npm ci`) gains nothing from it. Go keeps its module and build caches, Rust Cargo's registry and target folder, with their files' times (Cargo goes by them): a Go build drops from about 20 s to 2, a small Rust one from about 75 s to 24. A Next.js build also keeps its `.next/cache`, in an archive of its own (`cache/<project>/<target>.next.tar.zst`) written after every build, not only when the dependencies change: see "`.next/cache`" under Next.js.
 - **Redeploy builds it again** from that upload, as Vercel's does, with the project's env vars and settings as they are now. A deployment built on a machine has no upload, so its redeploy publishes its build again, as before.
 - **Cancel** in the dashboard, or `forkrail cancel <id>`, stops it within a few seconds; nothing is published. Ctrl-C in the terminal only stops watching it.
+- **A build's end isn't missed.** Lambda reports it to the control function, which publishes the build. Should that report get lost, the control function finds the end itself, which the builder leaves beside its output: it looks at every build under way once a minute. A build that never says how it ended is marked failed 50 minutes after it started.
 
 The builder can do nothing in the install by itself: it reads its order and source, and writes its output, through URLs signed for that one build, and it writes no CloudWatch logs. The project's code it runs therefore can't reach the install's state, functions, secrets or other projects' builds. Between builds of different projects everything a build left behind is deleted, and every process it started is stopped. Set it up once with `deploy/aws/builder.sh repo` (the image repository) and `deploy/aws/builder.sh release` (the image and the function, `deploy/install/builder.yaml`); `release` again to pick up AWS's patched base images.
 
@@ -240,6 +241,26 @@ A code cache is compiled code, and a module's cache stays for as long as its sou
 
 A new environment also fetches the whole package first, 4 to 5 ms for each MB, so a Node API's package leaves out what a running app doesn't read of its npm packages: type declarations, source maps and readmes, about half of a NestJS API's. An app with TypeScript (`typescript`, `ts-node`, …) in its `dependencies` keeps the declarations, since it may compile code as it runs; what a function's `includeFiles` names stays; and `FORKRAIL_WHOLE_PACKAGES=1` in the env vars keeps everything.
 
+### WebSockets
+
+Functions take WebSocket connections the way Vercel's do, so an app that accepts them there runs unchanged: `ws` or Socket.IO on the app's `http.Server`, Hono's `upgradeWebSocket`, a function that exports its server (`export default server`), `upgradeWebSocket()` from `@vercel/functions` 3.10 or later in a route handler (Next.js has no API of its own for it), and ASGI apps such as FastAPI and Starlette. Nothing to turn on.
+
+- **The upgrade is a request first.** It goes through what any request goes through: the firewall and its rate limits, a paused project, deployment protection, Routing Middleware and the routes. Only once those leave it to a function does the socket open, on one of that deployment's instances, which answers the upgrade as the app's own server would. The app's headers and cookies on its `101` reach the visitor, as on any answer.
+- **One instance holds up to 500 sockets**, beside the requests it answers, and isn't idle while one is open. Past 500, another instance starts. A socket stays on the instance that took it, and on the deployment that took it after a new one goes live.
+- **How long a socket stays open:** the function's maxDuration from when it opened, 300 s unless the project or `vercel.json` sets another (up to 900 s), as on Vercel. Then forkrail closes it with code `1012` (service restart), to the visitor and to the app. It closes the same way when the instance reaches the end of its life, when a spend limit pauses the project (a visitor in the middle of a message is cut off instead), and when a router restarts for a release (spread over 20 seconds, so the visitors don't all come back at once). Clients should reconnect, waiting a little longer after each failed try, and subscribe again to what they follow.
+- **Quiet sockets stay open.** One nothing has gone over for 5 minutes gets a ping.
+- **Logs:** each socket is one request line with status `101`, written when it ends, with how long it was open, the bytes each way and how it ended (`ok`, `timeout`, `paused`, `draining`, `closed_abruptly`, `too_slow`).
+- **Cost:** what any function costs. While a socket is open its instance runs, and Lambda bills that time (the sockets on one instance share it); the bytes are data transfer. Spend limits count both while the socket is open, not only at its end.
+- **Slow visitors.** When a visitor reads slower than the app sends, the router holds up to 16 MB for it, then the app's sends wait (with `ws`, `bufferedAmount` grows). A project's slow visitors share 64 MB; once that's full, the next one that needs more is disconnected, and so is a visitor that takes nothing for a minute. Another project's sockets never wait on them.
+- **Each router holds about 4,800 sockets** on the installer's t4g.small: half its memory, less the 320 MB kept for bytes on their way to slow visitors, at 128 KB a socket, and half its open files (`FORKRAIL_SOCKETS_MAX` on the router sets another number). The other half is for pages and requests, which never wait on sockets. Past it, a new socket gets `503` with `Retry-After: 5` and the ones open stay open. One address holds at most 256 connections open, each socket being one ([system mitigations](#firewall)): when more people than that use sockets behind one address (a large office, a carrier), raise it with `forkrail firewall limits --connections 1024`. Visitors who come through the install's CloudFront aren't counted that way. Once three quarters of a router's sockets are open, an address already holding a sixteenth of them (about 300) gets `429` with `Retry-After: 5` for more. To keep one address from holding many of your sockets sooner, add a [rate limit](#firewall) on the socket's path: one address can hold at most what it may open in the time a socket stays open, so 60 a minute on `/api/ws` keeps one under 300 open sockets at the default 300 s.
+- **Your AWS account's concurrency.** Every instance with a socket open counts toward the account's Lambda concurrency in its region, as a request does. A new AWS account may allow only 10 at once (about 5,000 sockets); ask for more in the Service Quotas console (AWS Lambda, "Concurrent executions"). The dashboard's Infrastructure page shows the limit and the peak.
+
+Socket.IO needs the function's own path on the server and in the client (`path: '/api/socket-io', addTrailingSlash: false`), since its default `/socket.io` doesn't reach a function in `api/`, and clients must use `transports: ['websocket']`: with long polling, each poll can reach a different instance, and an instance knows only its own clients. An app that listens on its own port keeps the default path. Visitors of one room can be on different instances, and a reconnect can reach another one, so keep rooms, presence and history in a store every instance shares, such as Redis (Socket.IO's Redis adapter does it for broadcasts).
+
+A deployment made before WebSockets came (an install before 0.3.0) answers an upgrade as the plain request it was: deploy it again. The redeploy also sets its Lambda function's timeout to 30 minutes (15 before), so the instance outlives its sockets; an account or region that refuses 30 minutes gets the most it takes, and its sockets close by the instance's end instead.
+
+Not yet: WSGI apps (Flask with `flask-sock` or Flask-SocketIO: use an ASGI framework for the socket routes), and not checked yet: Bun's own server, Nitro (and Nuxt) and h3.
+
 ### Function regions
 
 A new project's functions run in one region, as on Vercel: the install's home region (us-east-1, Vercel's `iad1`). After that a project stays where its production runs until it picks regions, so the projects from before function regions, which run in every router's region, keep doing so. Pick regions where the function's database or the APIs it calls are, so each request's calls to them stay short:
@@ -303,6 +324,96 @@ forkrail schedules enable my-api --all
 ```
 
 The dashboard's Schedules page does the same, with each schedule's runs, and the logs page filters by schedule. Anyone on the team sees them; members and owners run and change them.
+
+### Queues and workflows
+
+Apps that use Vercel Queues (`@vercel/queue`) or the Workflow SDK (`workflow` 4 and later) run as they are, with no keys and no settings. The install keeps the messages and the runs in your AWS account (its `queues` stack: a queue, a bucket for big messages, two DynamoDB tables and an EventBridge Scheduler group), and the routers deliver each message to the deployment that sent it.
+
+```ts
+import { send } from '@vercel/queue'
+await send('orders', { orderId: 'ord_123' })            // anywhere in the app
+
+// app/api/queues/orders/route.ts
+import { handleCallback } from '@vercel/queue'
+export const POST = handleCallback(async (message) => { await fulfil(message.orderId) })
+```
+
+```json
+{
+  "functions": {
+    "app/api/queues/orders/route.ts": {
+      "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "orders", "retryAfterSeconds": 30, "maxDeliveries": 5, "maxConcurrency": 10 }]
+    }
+  }
+}
+```
+
+- Each route that consumes a topic gets its own copy, as a POST from the router with Vercel's metadata (message id, delivery count, consumer group). A topic ending in `*` takes every topic that starts with it. The Build Output's queue triggers count too, so a framework's build that writes them needs nothing in `vercel.json`.
+- Consumer routes are private: a visitor's request to one gets a 404, and the queue's own headers are taken off what visitors send. A deployment only ever gets its own project's messages.
+- A delivery that answers an error, times out or crashes is tried again after `retryAfterSeconds` (60 by default); after 32 tries the wait doubles each time, up to an hour. With `maxDeliveries`, the message is given up on after that many; without it, when its retention ends. Messages given up on (or whose deployment was deleted) are kept 7 days, and can be sent again once the consumer is fixed.
+- Limits: a message up to 100 MB (over 192 KB, the body goes to the bucket); retention 60 seconds to 7 days (24 hours by default); a delay up to 7 days (over 15 minutes, Scheduler holds it); 100 consumers a deployment. `maxConcurrency` is exact with one router polling the queue.
+- Workflows: the runtime gives the SDK forkrail's backend (`WORKFLOW_TARGET_WORLD`); an app that sets that variable itself keeps the backend it names. The build adds the consumer of the SDK's flow route. Each run's data is kept in the `forkrail-workflows` table, by project and environment, until 7 days after the run ends. Retention keeps a deployment that runs are still waiting on ("Workflow runs are waiting on it"), and deleting a project deletes its runs and its queue messages given up on.
+
+```bash
+forkrail queues ls my-app                       # topics: sent, delivered, retried, waiting, given up on
+forkrail queues inspect my-app orders           # consumers, and the messages given up on with their refs
+forkrail queues resend my-app orders --all      # or name the refs
+forkrail workflows ls my-app --status failed    # runs of the last 30 days
+forkrail workflows inspect my-app wrun_01K...   # step by step
+forkrail workflows cancel my-app wrun_01K...    # or rerun
+```
+
+The dashboard's Workflows page does the same (tabs Workflows and Queues). Anyone on the team looks; members and owners send messages again, cancel runs and run them again. `--json` and the MCP server's tools answer the same.
+
+**What it costs.** AWS's prices, counted in spend budgets with the rest: about $0.40 per million queue requests (a message is sent, taken and deleted; each 64 KB counts as one), $1 per million messages held by Scheduler, DynamoDB on demand for idempotency keys and workflow data, and S3 for big bodies. A delivery is a function request, billed as one. While no deployment has a consumer, the routers don't poll the queue, so an install whose apps use no queue pays nothing for it.
+
+**Functions running at once.** Every delivery runs the consumer's function. A new AWS account may run only 10 at once in a region: past that, deliveries wait and are tried again (the topic's last error says "No function was free in time"). The dashboard's Infrastructure page shows the limit and asks AWS for more (Service Quotas, Lambda, Concurrent executions); AWS usually answers within a day.
+
+**A router in another region** takes apps' queue calls there and sends them to the queue in the home region; set `FORKRAIL_QUEUE_POLL=0` on it so only the home region's routers deliver (and `maxConcurrency` stays exact), and `FORKRAIL_WORKFLOW_REGION=<home region>`, beside the queue's own variables (`FORKRAIL_QUEUE_URL`, `FORKRAIL_QUEUE_BUCKET`, `FORKRAIL_QUEUE_TABLE`, `FORKRAIL_QUEUE_SCHEDULER_ROLE`, `FORKRAIL_WORKFLOW_TABLE`), as the home router has them.
+
+### Storage: Files, Edge Config and databases
+
+Three kinds of store, on the dashboard's **Storage** page and in the CLI. Each is made once for the install and connected to the projects that use it; connecting writes the env vars the code reads, on every environment, and a redeploy gives them to the running app. Everyone on the team sees the stores; members and owners change them.
+
+**Files** (`@vercel/blob`, unchanged) keeps an app's files in the install's S3 bucket and serves them from `storage.<your domain>`:
+
+```bash
+forkrail files create uploads                    # --private: read only with a token or a presigned URL
+forkrail files connect uploads my-app            # sets BLOB_READ_WRITE_TOKEN; --prefix AVATARS for a second store
+forkrail files put uploads logo.png --pathname brand/logo.png
+forkrail files ls uploads brand/                 # -r: every folder; rm deletes by URL or pathname
+forkrail files token uploads                     # a read-write token for use outside your projects, shown once
+```
+
+- `put`, `list`, `head`, `copy`, `rename`, `del`, multipart and client uploads, presigned URLs, `ttlDays` and `optimizeImage` work as they do on Vercel, with `@vercel/blob` 3. One request takes up to 5 GB; bigger files go in parts (`multipart: true`).
+- Files of a type that could run script in a browser (HTML, SVG) are served in a sandbox, and HTML as a download.
+- The first store takes the name `storage.<your domain>`: it's refused while a project named `storage` or a custom domain has it.
+
+**Edge Config** (`@vercel/edge-config`, unchanged) is a small JSON store, for feature flags and settings, that a Node function reads from memory:
+
+```bash
+forkrail edge-config create flags --file flags.json
+forkrail edge-config connect flags my-app        # sets EDGE_CONFIG; --env NAME for a second store
+forkrail edge-config set flags checkout true     # in force within seconds, no redeploy
+forkrail edge-config versions flags              # restore flags VERSION goes back to one
+```
+
+- A store holds up to 10,000 items and 1 MB; a project's functions read up to 3 stores.
+- Other languages, builds and your own computer read it over HTTPS with the connection string (`forkrail edge-config token flags`). Vercel's Edge Config REST API is answered at `https://dashboard.<your domain>/api/v1/edge-config` for a forkrail token.
+
+**Databases** are made at a provider, in your own account there, which runs and bills them: Postgres at Neon, Supabase or Prisma Postgres, Redis at Upstash, SQLite at Turso. Link the account once (Settings > Integrations, or the CLI), or add any Postgres or Redis you already run by its connection string:
+
+```bash
+forkrail db link neon < neon-key.txt             # a key made at the provider, read from stdin
+forkrail db create postgres shop --partner neon  # --near fra1: nearest that region
+forkrail db create redis cache --url < url.txt   # one you already have
+forkrail db connect shop my-app                  # --target preview for one environment, --prefix REPORTS for a second database
+```
+
+- A project gets the names Vercel's integrations write (`DATABASE_URL`, `POSTGRES_URL`, `KV_REST_API_URL`, `TURSO_DATABASE_URL` and so on). One added by its connection string sets only `DATABASE_URL` or `REDIS_URL`.
+- Provider keys are kept encrypted in your AWS account, and only the control function reads them. `forkrail db rm` forgets a database here and leaves it at its provider; `--at-partner` deletes it there too, with its data.
+
+**What it costs.** Files cost S3's storage and requests, and data out like any answer. They count toward the install's budget, and stores pause with it. Edge Config costs next to nothing. forkrail adds nothing to a provider's bill.
 
 ## 5. Real users
 
@@ -461,6 +572,20 @@ forkrail usage my-api --daily
 Each request in `logs` shows how many lines the app printed for it. Since 2026-11-09 the runtime tags each line with the request the app was serving, so `--request ID` shows exactly that request's output; deployments made before then show the worker's lines while it ran, until they're deployed again. The same goes for outgoing requests and route templates, which only deployments made since then report.
 
 Lines an app prints after its response (a traceback logged once the 500 has gone out, say) can reach the router only when Lambda next runs that environment, since it freezes the environment once the worker has nothing to do. `--request` still finds them by the request's id.
+
+### Drains
+
+A drain sends a project's logs (each request, what its functions print, its builds' output) or its Web Analytics page views and events to an HTTPS endpoint of yours within a few seconds, in Vercel's drain format and signed as Vercel signs them (`x-vercel-signature`: the HMAC-SHA1 of the body, hex), so a receiver written for Vercel's drains works as it is. Add one in Project Settings → Drains, or:
+
+```bash
+forkrail drains add my-api Axiom https://api.axiom.co/v1/datasets/my-api/ingest --headers-stdin < axiom-headers.txt
+forkrail drains add my-site Events https://collector.example.com/in --type analytics --env production --sample 50
+forkrail drains ls my-api          # each drain, and how the last day went
+forkrail drains test my-api Axiom  # one test record now
+forkrail drains pause my-api Axiom # resume, rm
+```
+
+`add` prints the drain's signing secret once. Its secret and header values are kept encrypted with the install's key, and only the routers can open them. Endpoints must be public HTTPS: private, link-local and metadata addresses are refused when the drain is saved and again when each request connects. What drains send counts in spend as the project's outgoing data, and a project paused by its budget sends nothing. Requests CloudFront answers from its own cache never reach a router, so they aren't sent. `FORKRAIL_DRAINS=off` on the routers turns drains off for the whole install.
 
 Alarms (set up once with `test-env.sh monitor HOST EMAIL`, then confirm the mail from AWS):
 - Route 53 checks `https://HOST/_forkrail/health` every 30 s from several regions, and records connect and first-byte times (Route 53 console → Health checks → the check → Latency). Two failed minutes mail you: the router, its certificate or DNS is broken.
@@ -782,7 +907,7 @@ A SvelteKit, Astro, Nuxt, TanStack Start, React Router or Remix project needs no
 
 What code moved from Vercel finds: the `VERCEL_*` system variables (section 2), with `NOW_BUILDER=1` and `CI=1` in builds and `NODE_ENV=production` in a framework's functions; `x-vercel-forwarded-for`, `x-vercel-id` and the `x-vercel-ip-*` location headers (section 7), set by the router, never a client's; `@vercel/functions`' helpers and `@vercel/request-context`'s `waitUntil`, which keeps the invocation open until its work settles. `@vercel/analytics` reports to forkrail's own Web Analytics once a project has it on (below), and loads an empty script while it's off. Speed Insights keep working without errors: the router answers `/_vercel/speed-insights/*` with a script that does nothing and 204 for beacons (nothing is collected).
 
-Services that sign in with Vercel's OIDC token need their own keys here, since apps get no `VERCEL_OIDC_TOKEN`: AI Gateway (the AI SDK's default provider for a model given by name) needs `AI_GATEWAY_API_KEY`, or a provider called directly; Vercel Blob connected by OIDC only (`BLOB_STORE_ID`) needs `BLOB_READ_WRITE_TOKEN`; Vercel Flags its SDK key in `FLAGS`; AWS through `@vercel/oidc-aws-credentials-provider` a project role instead ("Calling AWS from the app", below). The Workflow SDK picks Vercel's backend whenever `VERCEL_DEPLOYMENT_ID` is set, as it is here: set `WORKFLOW_TARGET_WORLD`. Services reached with a key in an env var (a database, Upstash, Blob with a read-write token, Edge Config with a request per read) work from forkrail as from anywhere.
+Services that sign in with Vercel's OIDC token need their own keys here, since apps get no `VERCEL_OIDC_TOKEN`: AI Gateway (the AI SDK's default provider for a model given by name) needs `AI_GATEWAY_API_KEY`, or a provider called directly; Vercel Blob connected by OIDC only (`BLOB_STORE_ID`) needs `BLOB_READ_WRITE_TOKEN`, or a Files store of the install's own (section 4, Storage); Vercel Flags its SDK key in `FLAGS`; AWS through `@vercel/oidc-aws-credentials-provider` a project role instead ("Calling AWS from the app", below). Services reached with a key in an env var (a database, Upstash, Vercel's Blob with a read-write token, Vercel's Edge Config with a request per read) work from forkrail as from anywhere.
 
 **A Nitro project already on forkrail** builds with Nitro's `vercel` preset from its next deploy: route rules, `isr`, Nuxt Image and Nitro 3's tasks then work as on Vercel. One that pins `node-server` (`NITRO_PRESET`, `nitro.preset`, or a CI variable such as `GITHUB_ACTIONS` in its env) keeps running as one server, as before, and its build warns; remove the pin to move it.
 
@@ -793,7 +918,7 @@ Refused by name, so the build stops rather than deploy something that behaves di
 - React Router or Remix routes on the Edge runtime (`export const config = { runtime: "edge" }`: remove it to run the route on Node); Remix's classic compiler (`remix.config.js` without Vite); React Router without a `vite.config`.
 - Astro with another adapter (`@astrojs/node`, Netlify's, Cloudflare's), or `output: "server"` without one; SvelteKit without Vercel's adapter, `adapter-auto` or `adapter-static`; TanStack Start without Nitro; a Nitro preset other than `vercel` and `node-server`; SolidStart before 1.0 (`solid-start`).
 - Jekyll and Middleman: Vercel builds them with Ruby 3.3 and `bundle install`, and forkrail's builder has no Ruby, nor a C compiler for the gems that compile. Zola: Vercel runs its x86_64 Linux build; forkrail builds on arm64, and Zola's arm64 builds (0.20 and later) need glibc 2.35, where the builder's Amazon Linux 2023 has 2.34.
-- In a Build Output: `services` (several apps in one deployment) and `daemons`; functions on Python or any runtime but Node and Edge; `awsLambdaHandler`; `experimentalTriggers` (Vercel Queues); schedules sent to a `function`, `topic` or `service` (Nitro's `NITRO_VERCEL_SCHEDULES=private`); routes with `locale` (Next.js's i18n), `important`, `env` or `handle: rewrite`/`resource`; functions whose own `environment` give a variable different values; more than 250 MB of functions, Lambda's limit; a version other than 3.
+- In a Build Output: `services` (several apps in one deployment) and `daemons`; functions on Python or any runtime but Node and Edge; `awsLambdaHandler`; schedules sent to a `function`, `topic` or `service` (Nitro's `NITRO_VERCEL_SCHEDULES=private`); routes with `locale` (Next.js's i18n), `important`, `env` or `handle: rewrite`/`resource`; functions whose own `environment` give a variable different values; more than 250 MB of functions, Lambda's limit; a version other than 3.
 - `vercel.json`'s `skipMiddlewareRequestBody`; middleware written in Python.
 
 Deployed with a warning in the build log: an Edge function's `assets` (not served to its `fetch`), `shouldAddSourcemapSupport` (stack traces without source maps), prerender settings forkrail doesn't read, a prerender fallback missing from the output (the page is made on its first request), and `images` in `vercel.json` beside a framework's own (the framework's are used).
@@ -1021,9 +1146,13 @@ Each project has a firewall in front of all its deployments and domains, and the
 
 The install's firewall runs first; a project's bypass never skips it. Turning a project's custom rules off (`forkrail firewall disable`) leaves its IP blocks on. Schedules' runs come from the router itself and skip the firewall. Header conditions see the headers as the app will: the router's own `x-forwarded-*` and location headers replace any the client sent.
 
+**Default rules** refuse the paths bots probe for secrets left behind (`.env` files, `.git` folders, keys, backups, server config and debug pages; the list is `crates/common/src/default-rules.json`, nine on and four a project may turn on). They run after the install's and the project's own rules, so a project's deny or redirect answers first and its bypass (a rule's or an IP block's) skips them, for that project only; an app's own rate-limit questions never meet them. They deny with a 403 and never hold the address, and a line names the rule as `default_<id>`. A new project has them from its first deployment; a project from before them (`default_rules` unset in its routing) keeps working as it did until a member turns them on. Members and owners change them at once, with nothing to publish: `forkrail firewall defaults ls my-app`, `defaults on my-app` (all of them), `defaults off my-app env_files` (one), or Firewall > Rule Settings > Default rules. Turned off as a whole, each rule's choice is kept for when they're on again.
+
+**Groups** keep rules that belong together in one place in the list, like folders: `forkrail firewall group add my-api "Admin area"`, `group put my-api RULE GROUP` (`--none` takes it out), `group ls`. A group's rules stay together and run in their order; groups are drafts until published, like rules (up to 50).
+
 **Attack mode** challenges every visitor to a project, before its IP blocks and rules, for 1, 6 or 24 hours (`forkrail firewall attack-mode my-app --for 6h`, `--off`); it applies at once. Crons, verified crawlers (Google, Bing, Apple, DuckDuckGo and OpenAI's search and user fetchers, by the address ranges they publish, fetched daily) and Stripe's and GitHub's webhooks pass, as do system bypasses.
 
-**System mitigations** are always on, in front of everything, for every project: an address may hold at most 256 connections open (`FORKRAIL_SHIELD_CONNECTIONS`), and one that sends more than 5,000 requests in 10 seconds over all projects (`FORKRAIL_SHIELD_REQUESTS`; the busiest legitimate client seen sent 391) is blocked for 10 minutes (`FORKRAIL_SHIELD_BLOCK_S`): its connections are closed before the TLS handshake, and requests on connections it has get 429. What they refuse isn't logged request by request: a `mitigation` line per address a minute says how much, and `forkrail-attack` (`test-env.sh attack-alarm`) mails when 10,000 or more are refused in 10 minutes. **System bypasses** leave an address or range alone, on every host of the project or one domain (`forkrail firewall system-bypass add my-app 203.0.113.0/24 --domain api.example.com --note partner`; up to 100), and apply at once; they never skip the custom rules. A project's (which its members set) covers its own hosts' requests; only the install's (an owner's, `--install`) also lift the connection cap and the refusal of a blocked address at connect, since a connection names no host yet. The limits are an install's to change, all projects at once, and apply on every router within a second: `forkrail firewall limits --connections 1024 --requests 20000 --block 5m` (an owner's; without options it shows them; `--reset` goes back to 256, 5,000 and 10 minutes), or the DDoS tab's Edit. Raise them for traffic that really comes from few addresses (a carrier's shared address, a partner's servers in bulk); for one known address a system bypass is better. An owner can pause the system mitigations for 24 hours (`forkrail firewall pause`, `resume`). Below HTTP, Global Accelerator brings AWS Shield Standard.
+**System mitigations** are always on, in front of everything, for every project: an address may hold at most 256 connections open (`FORKRAIL_SHIELD_CONNECTIONS`), and one that sends more than 5,000 requests in 10 seconds over all projects (`FORKRAIL_SHIELD_REQUESTS`; the busiest legitimate client seen sent 391) is blocked for 10 minutes (`FORKRAIL_SHIELD_BLOCK_S`): its connections are closed before the TLS handshake, and requests on connections it has get 429. What they refuse isn't logged request by request: a `mitigation` line per address a minute says how much, and `forkrail-attack` (`test-env.sh attack-alarm`) mails when 10,000 or more are refused in 10 minutes. **System bypasses** leave an address or range alone, on every host of the project or one domain (`forkrail firewall system-bypass add my-app 203.0.113.0/24 --domain api.example.com --note partner`; up to 100), and apply at once; they never skip the custom rules. A project's (which its members set) covers its own hosts' requests; only the install's (an owner's, `--install`) also lift the connection cap and the refusal of a blocked address at connect, since a connection names no host yet. The limits are an install's to change, all projects at once, and apply on every router within a second: `forkrail firewall limits --connections 1024 --requests 20000 --block 5m` (an owner's; without options it shows them; `--reset` goes back to 256, 5,000 and 10 minutes), or the DDoS tab's Edit. A project can have its own, counted for its hosts apart from every other project's, for a busy API: `forkrail firewall limits --project my-api --requests 50000` (members and owners; up to 4,096 connections and 200,000 requests per 10 seconds; one left unset stays the install's; `--reset` goes back to the install's). They're kept in the project's routing (`shield`), so a router from before them reads the table as it did. Raise them for traffic that really comes from few addresses (a carrier's shared address, a partner's servers in bulk); for one known address a system bypass is better. An owner can pause the system mitigations for 24 hours (`forkrail firewall pause`, `resume`). Below HTTP, Global Accelerator brings AWS Shield Standard.
 
 Every change is a draft until published (attack mode, system bypasses and the pause apply at once); `diff` shows what publishing would change, every version is kept, and any can be made live again. A published change is in force on every router within about a second (each router reads the routing table every second, and loads a new configuration before using it: one it can't read leaves the previous one in force).
 
@@ -1071,7 +1200,7 @@ A project is found the way Vercel finds it, with no configuration: its framework
 - Node handlers take both of Vercel's shapes: `export default function handler(req, res)` (or `module.exports`), with `req.query`, `req.cookies`, `req.body` (by content type), `res.status()`, `res.json()`, `res.send()` and `res.redirect()`; and Web handlers, `export function GET(request)` (a method it doesn't export is 405) or `export default { fetch }`, which return a `Response` and may stream it. A file with `export const config = { runtime: 'edge' }` runs in Node, its default export taking a `Request`. TypeScript is compiled per file with esbuild; the function's package keeps the npm packages it imports and what they depend on, not the whole `node_modules`.
 - A Python `handler` class runs in an HTTP server of its own, as on Vercel, and sees the raw path; ASGI apps get their lifespan when first called; WSGI apps run through a2wsgi. One install of the project's requirements serves them all. A Python app found from the project's dependencies (FastAPI, Flask, Django) is that framework's preset instead, as Vercel's import picks it, unless `api/` holds several Python functions or `vercel.json` says `"framework": null`.
 - `functions` sets `memory`, `maxDuration` (or `"max"`), `includeFiles` and `excludeFiles` by pattern (`api/*.ts`, `api/**/*.py`); the first pattern that matches a file is the one it gets, and a pattern that matches none fails the build, as on Vercel. A Node file's own `export const config = { maxDuration }` counts when `functions` gives it none. `crons` reach a function through the same routes, so `{ "path": "/api/cron" }` runs `api/cron.ts` with `Authorization: Bearer $CRON_SECRET`.
-- Beside them the site is served as on Vercel: a static framework's build (Vite, Astro, …), or the project's own folder (`public/` if it has one). A project's functions share one Lambda function, so they run on one language's runtime: Node and Python functions in one project, or functions beside a server (Express, Nitro), are refused for now.
+- Beside them the site is served as on Vercel: a static framework's build (Vite, Astro, …), or the project's own folder (`public/` if it has one). A project with a `build` script and no framework must leave `public/` (or the folder `outputDirectory` names): without it the build fails, as on Vercel, rather than publish the source. When an app is in a folder below, the error names it. A project's functions share one Lambda function, so they run on one language's runtime: Node and Python functions in one project, or functions beside a server (Express, Nitro), are refused for now.
 - A project forkrail always ran as one function stays one: `builds`, `functions` naming one `.py` or `.js` file, or `api/main.py` or `server.mjs`, when that file is the only function of its language in `api/`.
 
 **Go and Rust**, on Lambda's `provided.al2023` with forkrail's runtime as the `bootstrap`:
@@ -1269,7 +1398,7 @@ forkrail sweep shop --yes      # one project's
 
 Lambda keeps its own copy of every published version's code, so nothing that runs reads these files; files under an hour old are never counted, in case a deploy is under way.
 
-A sweep of the whole install also covers `static/` in every region's bucket: static files, their manifests, routing programs, bulk redirect tables and firewall configurations, all named by content and shared between projects. One goes only when nothing names it: no kept deployment, no entry of the routing table, no kept version of a project's redirects, rules or firewall (an old version can be published again). `static/` is left alone while a deployment is being made, since a deploy doesn't upload files the bucket has already, and when anything that might name a file can't be read.
+A sweep of the whole install also covers `static/` in every region's bucket: static files, their manifests, routing programs, bulk redirect tables, firewall configurations, image settings and Next.js builds' configs for the router, all named by content and shared between projects. One goes only when nothing names it: no kept deployment, no entry of the routing table, no kept version of a project's redirects, rules or firewall (an old version can be published again). `static/` is left alone while a deployment is being made, since a deploy doesn't upload files the bucket has already, and when anything that might name a file can't be read.
 
 **Deleting a project** (Settings → Advanced in the dashboard, or `forkrail rm --project NAME`, which asks for the name again unless `--yes`) takes out everything of it: it stops being served at once, then its schedules, env var values, functions in every region, deployments (records, build logs, the deleted ones still restorable too) and files (packages, sources, uploads, build cache, page previews, versions of its redirects, rules and firewall) go, and its custom domains with them. A build under way is canceled first. The request logs it already wrote are kept, as everyone's are. Every step can run again, so a delete that stops halfway is finished by deleting again. The dashboard's own project can't be deleted this way. One deployment that isn't production goes with `forkrail rm ID` or its ⋯ menu → Delete (a developer may delete previews), restorably: section 8, "How long deployments are kept".
 
@@ -1291,24 +1420,21 @@ Project names are lowercase letters, digits and dashes. `www`, `api`, `app`, `do
 
 ## 13. Moving from Vercel
 
-Most code written for Vercel runs unchanged. forkrail gives apps Vercel's system variables (section 2) and its request context (`waitUntil` from `@vercel/functions` keeps the worker open until the work settles; `ipAddress`, `geolocation` and `getEnv` read what the router sends), answers the paths pages ask the platform for (`/_vercel/insights/*` itself, so `@vercel/analytics` reports to forkrail's Web Analytics once it's on; `/_vercel/speed-insights/*` with an empty script and 204s, so `@vercel/speed-insights` loads without errors and reports nothing; `/_vercel/image`), and takes the platform's own `x-vercel-*` headers off what visitors send (`x-vercel-forwarded-for` is always the visitor's address). Packages that reach a service with a key of their own work once their env vars come along: `@vercel/kv` and `@vercel/postgres` (Upstash and Neon), `@vercel/edge-config` (`EDGE_CONFIG`; each read is a request to Vercel, which bills it), `flags`, `@vercel/og`, `@vercel/firewall` (the router answers its rate-limit checks) and `@vercel/otel` (traces go where `OTEL_EXPORTER_OTLP_*` says).
+Most code written for Vercel runs unchanged. forkrail gives apps Vercel's system variables (section 2) and its request context (`waitUntil` from `@vercel/functions` keeps the worker open until the work settles; `ipAddress`, `geolocation` and `getEnv` read what the router sends), answers the paths pages ask the platform for (`/_vercel/insights/*` itself, so `@vercel/analytics` reports to forkrail's Web Analytics once it's on; `/_vercel/speed-insights/*` with an empty script and 204s, so `@vercel/speed-insights` loads without errors and reports nothing; `/_vercel/image`), and takes the platform's own `x-vercel-*` headers off what visitors send (`x-vercel-forwarded-for` is always the visitor's address). Packages that reach a service with a key of their own work once their env vars come along: `@vercel/kv` and `@vercel/postgres` (Upstash and Neon), `flags`, `@vercel/og`, `@vercel/firewall` (the router answers its rate-limit checks) and `@vercel/otel` (traces go where `OTEL_EXPORTER_OTLP_*` says). Vercel Queues (`@vercel/queue`, with `vercel.json`'s and the Build Output's queue triggers) and the Workflow SDK (`workflow` 4 and later) run as they are: the install keeps the messages and the runs in your AWS account, and delivers them to the deployment that sent them (section 4, Queues and workflows). An app that sets `WORKFLOW_TARGET_WORLD` itself keeps the backend it names. `@vercel/blob` and `@vercel/edge-config` read stores of the install's own once a project is connected to them (section 4, Storage); with Vercel's own token or connection string they keep reaching the store on Vercel, which bills it.
 
 **Vercel's own services are different.** They sign in with an OIDC token Vercel makes for each of its functions, which only Vercel can make, so on forkrail they build and deploy fine and then fail at their first call. A build looks for them in `package.json` (and the lockfile, for the version installed) and in the names of the project's env vars for the target being deployed (never their values), and says what to do as a warning in the build log (`warning: …`, shown in the deployment's log in the dashboard). A static site, or a Python, Go or Rust app (whose `package.json` is only for its front end), gets none: no Node code of its own runs on the server.
 
 | Package | What breaks on forkrail | Fix |
 |---|---|---|
 | `ai` 5 and later, `@ai-sdk/gateway` (AI Gateway) | A model named by a string (`'openai/gpt-5'`) or by `gateway(…)` signs in with `AI_GATEWAY_API_KEY`, else the OIDC token: every such call fails with `GatewayAuthenticationError`. A project with a provider package of its own (`@ai-sdk/openai` and the like) is taken to call that one and isn't warned. | Add `AI_GATEWAY_API_KEY` (an AI Gateway API key from Vercel's dashboard; Vercel still bills the calls), or call a provider directly, such as `@ai-sdk/amazon-bedrock` with a project role (section 9) |
-| `@vercel/blob`, `@vercel/kv2` (Blob underneath) | A store connected through OIDC gives the project `BLOB_STORE_ID` and no token: every call fails with "No blob credentials found" | Create a read-write token for the store in Vercel's dashboard and add it as `BLOB_READ_WRITE_TOKEN` (the files stay in Vercel Blob, billed by Vercel), or move the files to S3 |
-| `workflow` 4 and later, `@workflow/*` (Workflow SDK) | It picks its backend as the app starts: `WORKFLOW_TARGET_WORLD`, else Vercel's whenever `VERCEL_DEPLOYMENT_ID` is set, **which forkrail sets, as Vercel does**. Vercel's backend needs the OIDC token, so every workflow fails to start | `WORKFLOW_TARGET_WORLD=@workflow/world-postgres` with `WORKFLOW_POSTGRES_URL` (or `DATABASE_URL`), and `@workflow/world-postgres` in the dependencies. Its worker runs inside the app, and an app on forkrail runs only while it has a worker open, so queued steps and `sleep`s go on while requests keep one open, not on their own |
+| `@vercel/blob`, `@vercel/kv2` (Blob underneath) | A store connected through OIDC gives the project `BLOB_STORE_ID` and no token: every call fails with "No blob credentials found" | Make a Files store and connect the project (section 4, Storage), or create a read-write token for the store in Vercel's dashboard and add it as `BLOB_READ_WRITE_TOKEN` (the files stay in Vercel Blob, billed by Vercel) |
 | `@vercel/sandbox` | Without `token`, `teamId` and `projectId` passed in, it asks for the OIDC token | Add `VERCEL_TOKEN` (a Vercel access token), `VERCEL_TEAM_ID` and `VERCEL_PROJECT_ID` and pass them to `Sandbox.create` (forkrail's own `VERCEL_PROJECT_ID` is the project's name; a project's own value wins) |
 | `@vercel/flags-core`, `@flags-sdk/vercel` (Vercel Flags) | Reads flags with the `FLAGS` SDK key, else the OIDC token | Add `FLAGS` (the SDK key, `vf_server_…`) |
-| `@vercel/queue` (Vercel Queues) | Sends with the OIDC token; only Vercel delivers to the consumers `vercel.json`'s queue triggers name | A queue in your AWS account, such as SQS, with a project role |
 | `@vercel/schedules` | Signs in with the OIDC token | `crons` in `vercel.json` (section 4, Schedules) |
 | `@vercel/connect`, `@vercel/integrations` | Sign in with the OIDC token unless the code passes `vercelToken` | The services' own keys or OAuth apps, as env vars |
 | `@vercel/kms` | Signs in with the OIDC token | AWS KMS with a project role |
 | `@vercel/passport` | Reads the visitor from a header Vercel's proxy adds after its own sign-in: every visitor reads as signed out | Sign-in in the app, or deployment protection (`forkrail protection`) for a team-only site |
 | `@vercel/oidc-aws-credentials-provider`, `@vercel/oidc` | No token to trade for AWS credentials, or to read | A project role (`forkrail project NAME --role ROLE`, section 9): the AWS SDK picks it up with no keys |
-| `upgradeWebSocket()` (`@vercel/functions`) | Throws: forkrail's functions don't take WebSocket connections. No warning, since the rest of the package works | A WebSocket service of its own |
 
 Never copy `VERCEL_OIDC_TOKEN` from `vercel env pull` into forkrail: it's a development token that expires in 12 hours.
 

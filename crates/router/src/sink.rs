@@ -67,9 +67,27 @@ pub enum Table {
     Outgoing = 1,
     /// The spend ledger's counts (`spend.rs`).
     Usage = 2,
+    /// CloudFront's lines, a row each (`edge_stream.rs`).
+    EdgeRequests = 3,
+    /// Drains' deliveries (`drains.rs`), for the Drains page.
+    DrainDeliveries = 4,
+    /// What happened to queue messages outside their deliveries: sends, expiries, gives-up
+    /// (`queue.rs`). Deliveries are requests, in the access log.
+    QueueEvents = 5,
+    /// Workflow runs' events, as the World reports each write (`workflow.rs`): for the dashboard's
+    /// runs.
+    WorkflowEvents = 6,
 }
 
-const TABLES: [(Table, &str); 3] = [(Table::AppLogs, "app_logs"), (Table::Outgoing, "outgoing"), (Table::Usage, "usage")];
+const TABLES: [(Table, &str); 7] = [
+    (Table::AppLogs, "app_logs"),
+    (Table::Outgoing, "outgoing"),
+    (Table::Usage, "usage"),
+    (Table::EdgeRequests, "edge_requests"),
+    (Table::DrainDeliveries, "drain_deliveries"),
+    (Table::QueueEvents, "queue_events"),
+    (Table::WorkflowEvents, "workflow_events"),
+];
 
 impl Table {
     fn name(self) -> &'static str {
@@ -102,7 +120,7 @@ pub struct Config {
 type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 pub struct Sink {
-    buffers: [Mutex<Vec<u8>>; 3],
+    buffers: [Mutex<Vec<u8>>; TABLES.len()],
     wake: Notify,
     /// `"router_region":"…","router":"…",` for every row's start.
     router_fields: String,
@@ -153,7 +171,15 @@ pub fn get() -> Option<&'static Arc<Sink>> {
 /// Start the sink and its sender. The returned handle flushes on shutdown.
 pub fn start(cfg: Config) -> Result<Flusher, BoxError> {
     let sink = Arc::new(Sink {
-        buffers: [Mutex::new(Vec::with_capacity(1 << 20)), Mutex::new(Vec::with_capacity(1 << 20)), Mutex::new(Vec::with_capacity(64 << 10))],
+        buffers: [
+            Mutex::new(Vec::with_capacity(1 << 20)),
+            Mutex::new(Vec::with_capacity(1 << 20)),
+            Mutex::new(Vec::with_capacity(64 << 10)),
+            Mutex::new(Vec::with_capacity(64 << 10)),
+            Mutex::new(Vec::new()),
+            Mutex::new(Vec::with_capacity(16 << 10)),
+            Mutex::new(Vec::with_capacity(16 << 10)),
+        ],
         wake: Notify::new(),
         router_fields: format!("\"router_region\":{},\"router\":{},", json_string(&cfg.router_region), json_string(&cfg.router)),
         usage_unsent: Default::default(),
@@ -204,8 +230,9 @@ fn now_seconds() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// The start of every row one worker's stream writes: who it is. Built once per stream.
-pub struct RowPrefix(String);
+/// The start of every row one worker's stream writes: who it is. Built once per stream. With its
+/// project and deployment, for drains.
+pub struct RowPrefix(String, Box<(String, String)>);
 
 /// An outgoing call, as it is stored.
 pub struct Call<'a> {
@@ -222,6 +249,50 @@ pub struct Call<'a> {
     pub error: Option<&'a str>,
 }
 
+/// A row of `workflow_events`: one event of a run, as the World reported its write (the app's
+/// word, shown only to its own project).
+pub struct WorkflowEvent<'a> {
+    pub project: &'a str,
+    /// `production` or `preview`: where the run's data is kept.
+    pub environment: &'a str,
+    /// The deployment the run runs on.
+    pub deployment: &'a str,
+    pub run: &'a str,
+    pub workflow: &'a str,
+    /// The run's status after the write.
+    pub status: &'a str,
+    /// `run_created`, `step_started`, `wait_created` …
+    pub event: &'a str,
+    /// The step's name, for a step's events.
+    pub step: &'a str,
+    /// The step, hook or wait the event is of.
+    pub correlation: &'a str,
+    /// Its place in the run's events, from 1.
+    pub slot: u32,
+    /// A sleep's end, Unix ms (0: none).
+    pub until_ms: u64,
+    /// What the write stored, on its first event's row.
+    pub bytes: u64,
+}
+
+/// A row of `queue_events`: what happened to a message, and to which consumer's copy of it
+/// (empty for the send itself).
+pub struct QueueEvent<'a> {
+    pub project: &'a str,
+    pub deployment: &'a str,
+    pub topic: &'a str,
+    pub consumer: &'a str,
+    pub message: &'a str,
+    /// `sent`, `no_consumer`, `expired`, `gave_up`, `deployment_gone`, `consumer_gone`.
+    pub event: &'a str,
+    pub detail: &'a str,
+    /// For a send: the consumers it went to.
+    pub consumers: u32,
+    /// Deliveries made of that copy.
+    pub deliveries: u32,
+    pub bytes: u64,
+}
+
 impl Sink {
     pub fn prefix(&self, project: &str, deployment: &str, worker: &str) -> RowPrefix {
         RowPrefix(format!(
@@ -230,15 +301,17 @@ impl Sink {
             json_string(deployment),
             json_string(worker),
             self.router_fields
-        ))
+        ), Box::new((project.to_owned(), deployment.to_owned())))
     }
 
     /// One line of an app's output.
     pub fn app_line(&self, prefix: &RowPrefix, ts: f64, request: Option<&str>, stream: &str, line: &str) {
         let received = now_seconds();
+        let time = if near(ts, received) { ts } else { received };
+        crate::drains::app_line(&prefix.1.0, &prefix.1.1, time, request, stream, line);
         self.row(Table::AppLogs, line.len() + 256, |row| {
             row.extend_from_slice(prefix.0.as_bytes());
-            let _ = write!(row, "\"time\":{:.6},\"received\":{received:.6},", if near(ts, received) { ts } else { received });
+            let _ = write!(row, "\"time\":{time:.6},\"received\":{received:.6},");
             if let Some(request) = request {
                 row.extend_from_slice(b"\"request\":");
                 push_json(row, request);
@@ -289,6 +362,13 @@ impl Sink {
         self.row(Table::Usage, rows.len(), |r| r.extend_from_slice(rows));
     }
 
+    /// Rows of CloudFront's lines (`edge_stream::rows`), `JSONEachRow`.
+    pub fn edge_rows(&self, rows: &[u8]) {
+        if !rows.is_empty() {
+            self.row(Table::EdgeRequests, rows.len(), |r| r.extend_from_slice(rows));
+        }
+    }
+
     /// Whether every spend row handed over is in ClickHouse.
     pub fn usage_drained(&self) -> bool {
         self.usage_unsent.load(Ordering::Relaxed) <= 0
@@ -299,6 +379,44 @@ impl Sink {
         let mut r = Vec::with_capacity(256);
         self.usage_into(&mut r, time, row);
         r
+    }
+
+    /// One thing that happened to a queue message (`queue.rs`).
+    pub fn queue_event(&self, e: &QueueEvent<'_>) {
+        self.row(Table::QueueEvents, 512 + e.detail.len(), |r| {
+            let _ = write!(r, "{{\"time\":{:.3},", now_seconds());
+            r.extend_from_slice(self.router_fields.as_bytes());
+            for (name, value) in [("project", e.project), ("deployment", e.deployment), ("topic", e.topic), ("consumer", e.consumer), ("message", e.message), ("event", e.event), ("detail", e.detail)] {
+                let _ = write!(r, "\"{name}\":");
+                push_json(r, value);
+                r.push(b',');
+            }
+            let _ = write!(r, "\"consumers\":{},\"deliveries\":{},\"bytes\":{}}}\n", e.consumers, e.deliveries, e.bytes);
+        });
+    }
+
+    /// One event of a workflow run (`workflow.rs`).
+    pub fn workflow_event(&self, e: &WorkflowEvent<'_>) {
+        self.row(Table::WorkflowEvents, 384 + e.workflow.len() + e.step.len(), |r| {
+            let _ = write!(r, "{{\"time\":{:.3},", now_seconds());
+            r.extend_from_slice(self.router_fields.as_bytes());
+            for (name, value) in [("project", e.project), ("environment", e.environment), ("deployment", e.deployment), ("run", e.run), ("workflow", e.workflow), ("status", e.status), ("event", e.event), ("step", e.step), ("correlation", e.correlation)] {
+                let _ = write!(r, "\"{name}\":");
+                push_json(r, value);
+                r.push(b',');
+            }
+            let _ = write!(r, "\"slot\":{},\"until\":{},\"bytes\":{}}}\n", e.slot, e.until_ms, e.bytes);
+        });
+    }
+
+    /// One delivery of a drain (`drains.rs`).
+    pub fn drain_delivery(&self, d: &crate::drains::DeliveryRow<'_>) {
+        self.row(Table::DrainDeliveries, 384 + d.error.len(), |r| {
+            r.push(b'{');
+            r.extend_from_slice(self.router_fields.as_bytes());
+            d.write_fields(r);
+            r.extend_from_slice(b"}\n");
+        });
     }
 
     /// One of the spend ledger's counts, as of `time` (Unix seconds), into the buffer.
@@ -372,7 +490,7 @@ struct Sender {
     spill_dir: Option<PathBuf>,
     spill_limit: u64,
     /// What waits to be sent, oldest first, for each table.
-    queues: [VecDeque<Batch>; 3],
+    queues: [VecDeque<Batch>; TABLES.len()],
     /// The table whose turn it is.
     turn: usize,
     in_memory: usize,
@@ -548,7 +666,7 @@ impl Sender {
             }),
             spill_dir: cfg.spill_dir,
             spill_limit: cfg.spill_limit,
-            queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            queues: Default::default(),
             turn: 0,
             in_memory: 0,
             on_disk: 0,
@@ -840,7 +958,7 @@ mod tests {
 
     fn sink() -> Sink {
         Sink {
-            buffers: [Mutex::new(Vec::new()), Mutex::new(Vec::new()), Mutex::new(Vec::new())],
+            buffers: Default::default(),
             wake: Notify::new(),
             router_fields: "\"router_region\":\"us-east-1\",\"router\":\"i-1\",".into(),
             usage_unsent: Default::default(),
@@ -956,6 +1074,20 @@ mod tests {
         assert_eq!((got[0]["quantity"].as_u64(), got[0]["cost_n"].as_i64(), got[0]["time"].as_u64()), (Some(1_000_000), Some(98_000), Some(1_795_132_800)));
         assert_eq!((&got[0]["router"], &got[0]["router_region"], &got[0]["region"]), (&"i-1".into(), &"us-east-1".into(), &"us-east-1".into()));
         assert_eq!((&got[1]["project"], &got[1]["zone"], &got[1]["meter"]), (&"".into(), &"".into(), &"s3_get".into()));
+    }
+
+    #[test]
+    fn workflow_events_are_rows_clickhouse_reads() {
+        let sink = sink();
+        let e = WorkflowEvent { project: "orbit", environment: "production", deployment: "8a146169", run: "wrun_01", workflow: "workflow//./src/flows/signup.ts//signup", status: "running", event: "wait_created", step: "", correlation: "wait_\"1", slot: 7, until_ms: 1_797_000_000_000, bytes: 812 };
+        sink.workflow_event(&e);
+        let got = rows(&sink, Table::WorkflowEvents);
+        assert_eq!(got.len(), 1);
+        let r = &got[0];
+        assert_eq!((&r["project"], &r["environment"], &r["run"], &r["event"], &r["correlation"]), (&"orbit".into(), &"production".into(), &"wrun_01".into(), &"wait_created".into(), &"wait_\"1".into()));
+        assert_eq!((r["slot"].as_u64(), r["until"].as_u64(), r["bytes"].as_u64()), (Some(7), Some(1_797_000_000_000), Some(812)));
+        assert_eq!(r["router"], "i-1");
+        assert!(r["time"].as_f64().is_some());
     }
 
     #[test]

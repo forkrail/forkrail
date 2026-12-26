@@ -20,7 +20,8 @@ pub const PLACE_ENV: &str = "FORKRAIL_CODE_CACHE_OBJECT";
 /// function reads and the routers can't (they may only invoke functions), and the runtime keeps it
 /// from the app's environment: whatever else may invoke the function gets no compiled code.
 pub const TOKEN_ENV: &str = "FORKRAIL_CODE_CACHE_TOKEN";
-/// The queue that times when a deployment's cache is taken, in the home region.
+/// The queue that times when a deployment's cache is taken, in the home region. The control
+/// function's looks at builds under way are timed by it too (the CLI's buildcheck.rs).
 pub const QUEUE: &str = "forkrail-code-cache";
 /// The most a stored cache holds, unzipped: past it the smallest modules are left out. A cold
 /// start downloads it while the app starts, so one that takes long to arrive saves nothing. A

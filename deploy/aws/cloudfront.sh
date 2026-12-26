@@ -68,7 +68,8 @@ ERROR_CODES="400 403 404 405 414 416 500 501 502 503 504"
 COMMENT=forkrail-routers
 ORIGIN_TIMEOUT="${ORIGIN_TIMEOUT:-60}"
 YES="${YES:-0}"
-TAG_KEY=Project
+# The tag every forkrail resource carries (and the cost allocation tag).
+TAG_KEY=project
 TAG_VALUE=forkrail
 # AWS's managed policies: CachingDisabled, and AllViewerExceptHostHeader (every viewer header but
 # Host, so the edge's connections are the origin name's, shared by all apps).
@@ -198,7 +199,8 @@ cmd_origin() {
   zone="$(zone_id)"
   if [ -z "$zone" ]; then
     zone="$(aws route53 create-hosted-zone --name "$ORIGIN" --caller-reference "forkrail-origin-$(date +%s)" \
-      --hosted-zone-config Comment="CloudFront's origin: the routers (deploy/aws/cloudfront.sh)" --query HostedZone.Id --output text | sed 's|/hostedzone/||')"
+      --hosted-zone-config "$(jq -nc '{Comment: "CloudFront origin: the routers (deploy/aws/cloudfront.sh)"}')" \
+      --query HostedZone.Id --output text | sed 's|/hostedzone/||')"
     aws route53 change-tags-for-resource --resource-type hostedzone --resource-id "$zone" --add-tags "Key=$TAG_KEY,Value=$TAG_VALUE"
     log "made the zone $zone"
   fi

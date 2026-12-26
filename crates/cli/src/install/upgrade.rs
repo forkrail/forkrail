@@ -46,7 +46,7 @@ use tokio::sync::mpsc;
 
 use super::problem::{Problem, aws_text};
 use super::record::{RECORD_KEY, Record};
-use super::release::Release;
+use super::release::{self as rel, Release};
 use super::steps::{self, MapErrText as _};
 use super::{Cx, Event, Reporter, boxes, checks, copier, download, now_ms, sign, stacks};
 
@@ -384,6 +384,56 @@ impl Run {
     }
     fn step_mut(&mut self, id: &str) -> Option<&mut StepView> {
         self.steps.iter_mut().find(|s| s.id == id)
+    }
+}
+
+/// The newest run, as a deployment of the dashboard needs it: whichever release wrote it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Moving {
+    op: String,
+    to: String,
+    state: String,
+    beat_ms: u64,
+    finished_ms: Option<u64>,
+}
+
+impl Moving {
+    /// Why a change of the dashboard asked for at `asked` gives way to this run, at `now`: it's
+    /// going, or it went on after the asking. What's asked for after it ended doesn't.
+    fn over(&self, asked: u64, now: u64) -> Option<String> {
+        let back = self.op == "back";
+        if self.state == "running" && now.saturating_sub(self.beat_ms) <= STALE_MS {
+            let doing = if back { "going back" } else { "upgrading" };
+            return Some(format!("forkrail is {doing} to {} now, and its dashboard with it: try again once that's done (Settings > Updates shows it)", self.to));
+        }
+        let ran = match (back, self.state == "done") {
+            (true, true) => "went back",
+            (true, false) => "was going back",
+            (false, true) => "was upgraded",
+            (false, false) => "was being upgraded",
+        };
+        (asked < self.finished_ms.unwrap_or(self.beat_ms)).then(|| format!("forkrail {ran} to {} after this was asked for, and its dashboard with it: ask again if this should still happen", self.to))
+    }
+}
+
+/// Why `project`'s production may not change as someone asked at `asked` (Unix ms): it's the
+/// dashboard, and forkrail is being upgraded or gone back, or was since. The dashboard comes with
+/// its release, so another one put live meanwhile would be left running on an engine it isn't
+/// for. The upgrade's own changes (`Ctx::upgrading`) go ahead.
+pub async fn dashboard_taken(ctx: &crate::deploy::Ctx, project: &str, asked: u64) -> Result<Option<String>> {
+    if project != DASHBOARD_PROJECT || ctx.upgrading {
+        return Ok(None);
+    }
+    let run = ctx.store.get_value::<Moving>(UPGRADE_KEY).await.context("reading whether forkrail is being upgraded")?;
+    Ok(run.and_then(|r| r.over(asked, now_ms())))
+}
+
+/// `dashboard_taken`, as a refusal.
+pub async fn refuse_dashboard(ctx: &crate::deploy::Ctx, project: &str, asked: u64) -> Result<()> {
+    match dashboard_taken(ctx, project, asked).await? {
+        Some(why) => bail!(why),
+        None => Ok(()),
     }
 }
 
@@ -868,13 +918,33 @@ async fn save(s3: &aws_sdk_s3::Client, bucket: &str, run: &mut Run, etag: &mut S
 /// Step `id`'s work.
 async fn one(cx: &Cx, id: &str, job: &Job) -> Result<Ended, Problem> {
     match id {
-        "release" => release(cx, job).await,
+        "release" => {
+            // Going back runs the builder image that runs now: kept from here on, before the
+            // new one is copied, and the new one with it.
+            keep_image(cx, &job.before.builder_image, rel::KEEP_BEFORE).await;
+            let ended = release(cx, job).await?;
+            if let Ended::Done(outputs) = &ended {
+                keep_image(cx, outputs.get("builder_image").map_or("", String::as_str), rel::KEEP_NEWEST).await;
+            }
+            Ok(ended)
+        }
         "access" => access(cx, job).await,
         "analytics" => analytics(cx, job).await,
         "router" => router(cx, job).await,
         "services" => services(cx, job).await,
         "dashboard" => dashboard(cx, job).await,
         other => unreachable!("no step {other}"),
+    }
+}
+
+/// Keeps a builder image from expiring in the install's registry, which has only the newest few
+/// (deploy/install/registry.yaml). The upgrade goes on without: it matters many releases later.
+async fn keep_image(cx: &Cx, image: &str, tag: &str) {
+    if image.is_empty() {
+        return;
+    }
+    if let Err(why) = rel::tag_image(&aws_sdk_ecr::Client::new(&cx.config), "forkrail-builder", image, tag).await {
+        cx.report.note(format!("     warning: the builder's image couldn't be marked as one to keep ({tag}): {why}"));
     }
 }
 
@@ -943,8 +1013,17 @@ async fn access(cx: &Cx, job: &Job) -> Result<Ended, Problem> {
     cx.stack("roles", "install-roles", &[]).await?;
     let names = ["install-secrets", "secrets", "registry", "state", "web", "schedules", "retention"];
     futures_util::future::try_join_all(names.iter().map(|name| cx.stack("roles", name, &[]))).await?;
-    // The bucket's lifecycle rules (optimized images and unused build caches expire).
+    // Queues and workflows (0.3.0): made on an install from before them, before the router that
+    // reads them starts. Its policies go onto control's and the routers' roles, which exist.
+    let queues = steps::queues_parameters(cx, "roles").await?;
+    let queues: Vec<(&str, String)> = queues.iter().map(|(k, v)| (*k, v.clone())).collect();
+    cx.stack("roles", "queues", &queues).await?;
+    // The bucket's lifecycle rules (optimized images, unused build caches and drains' tests expire).
     steps::bucket_rules(cx, &cx.bucket()).await?;
+    // The Files token key (files.rs), which an install from before Files lacks: made once, never
+    // replaced (every store's tokens are made with it).
+    let ssm = aws_sdk_ssm::Client::new(&cx.config);
+    steps::put_secret(cx, &ssm, forkrail_common::files::TOKEN_KEY_PARAM, &forkrail_common::random_hex(32), false).await?;
     // The alerts topic's policy: an install from before 0.2.0 has SNS's own, which lets in the
     // roles that run apps and builds. Its alarms, Budgets and forkrail's own roles keep using it.
     if let Some(topic) = cx.record.output("services", "alerts_topic").map(str::to_owned) {
@@ -1184,7 +1263,8 @@ fn pinged(body: &Value) -> bool {
 async fn dashboard(cx: &Cx, job: &Job) -> Result<Ended, Problem> {
     let to = job.after("dashboard")?.clone();
     let fail = |action: &str, e: anyhow::Error| steps::problem("dashboard", action, format!("{e:#}"), "The dashboard couldn't be updated.", "Run the upgrade again: it carries on from here.");
-    let ctx = crate::deploy::Ctx::connect(cx.config.clone(), cx.region(), Some(&cx.bucket())).await.map_err(|e| fail("reaching the install", e))?;
+    let mut ctx = crate::deploy::Ctx::connect(cx.config.clone(), cx.region(), Some(&cx.bucket())).await.map_err(|e| fail("reaching the install", e))?;
+    ctx.upgrading = true;
     let before = match job.prior.get("before") {
         Some(id) => Some(id.clone()),
         None => dashboard_deployment(cx).await.map_err(|e| fail("reading the dashboard's deployment", e))?,
@@ -2021,6 +2101,114 @@ mod tests {
         let back = new_run("back", &Parts { version: "0.2.0".into(), ..Default::default() }, "0.1.6", "ada", "terminal");
         assert_eq!(back.steps.first().map(|s| s.id.as_str()), Some("dashboard"));
         assert!(back.notes.is_empty() && back.monthly_usd.is_none());
+    }
+
+    #[test]
+    fn the_dashboard_gives_way_to_a_run() {
+        let run = |text: &str| serde_json::from_str::<Moving>(text).unwrap();
+        // Going, whenever it was asked for.
+        let going = run(r#"{"id":"a","op":"back","to":"0.2.0","state":"running","beat_ms":1000000,"canary":true}"#);
+        assert!(going.over(1_000_500, 1_001_000).unwrap().contains("going back to 0.2.0 now"));
+        // Quiet for too long, it stopped: only what was asked for before that gives way.
+        let quiet = 1_000_001 + STALE_MS;
+        assert!(going.over(999_999, quiet).is_some());
+        assert_eq!(going.over(1_000_000, quiet), None);
+        // Done: a deployment that was building since before it ended would put another release's
+        // dashboard live. One asked for afterwards is as wanted.
+        let done = run(r#"{"op":"upgrade","to":"0.3.0","state":"done","beat_ms":1990000,"finished_ms":2000000}"#);
+        assert!(done.over(1_500_000, 2_010_000).unwrap().contains("to 0.3.0 after this was asked for"));
+        assert_eq!(done.over(2_000_000, 2_010_000), None);
+        // Stopped partway: the same.
+        let failed = run(r#"{"op":"upgrade","to":"0.3.0","state":"failed","beat_ms":1990000,"finished_ms":2000000}"#);
+        assert!(failed.over(1_999_999, 2_000_500).is_some());
+        assert_eq!(failed.over(2_000_400, 2_000_500), None);
+    }
+
+    /// Against a stand-in AWS (moto):
+    ///
+    ///   moto_server -p 5055
+    ///   AWS_ENDPOINT_URL=http://127.0.0.1:5055 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
+    ///   AWS_REGION=us-east-1 RUST_MIN_STACK=33554432 cargo test -p forkrail-cli --lib dashboard_e2e -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "needs a stand-in AWS: moto_server on localhost:5055 (see its comment)"]
+    async fn dashboard_e2e_only_the_upgrade_changes_it_while_one_runs() {
+        use crate::deploy::{self, Ctx, PreviewEnv, Redeploy};
+        use crate::publish::{self, Destination, Files};
+        use crate::state::{Project, Target, Via, project_key};
+        const BUCKET: &str = "forkrail-dashboard-e2e";
+        let aws = aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await;
+        let mut ctx = Ctx::connect(aws.clone(), "us-east-1", Some(BUCKET)).await.unwrap();
+        let s3 = ctx.store.s3.clone();
+        let _ = s3.create_bucket().bucket(BUCKET).send().await;
+        ctx.store.table = None;
+        for old in s3.list_objects_v2().bucket(BUCKET).send().await.unwrap().contents() {
+            s3.delete_object().bucket(BUCKET).key(old.key().unwrap()).send().await.unwrap();
+        }
+        // Production deployments of static files alone, as a publish makes them.
+        let folder = crate::package::TempDir::new("dashboard-e2e").unwrap();
+        std::fs::create_dir(folder.path().join("public")).unwrap();
+        std::fs::write(folder.path().join("public/index.html"), "hello").unwrap();
+        let files = crate::statics::prepare(&folder.path().join("public"), folder.path(), false, &[], None).unwrap();
+        let publish = async |ctx: &Ctx, project: &str, id: &str| {
+            let built: crate::build::Build = serde_json::from_value(json!({
+                "format": crate::build::FORMAT, "id": id, "project": project, "target": "production", "built": "2026-12-25T12:00:00Z",
+                "language": "node", "entry": "", "source_sha256": "0".repeat(64), "source_files": 0, "static": files,
+            }))
+            .unwrap();
+            let dest = Destination::read(ctx, project, Target::Production, None).await.unwrap();
+            publish::publish(ctx, &dest, Files::Folder(folder.path()), &built, &publish::Options::default(), Instant::now()).await.unwrap().live
+        };
+        let production = async |ctx: &Ctx, project: &str| ctx.store.get_value::<Project>(&project_key(project)).await.unwrap().unwrap().production.unwrap();
+        let run = async |op: &str, state: &str, beat_ms: u64, finished_ms: Option<u64>| {
+            let body = json!({"id": "r", "op": op, "to": "0.3.0", "state": state, "beat_ms": beat_ms, "finished_ms": finished_ms});
+            s3.put_object().bucket(BUCKET).key(UPGRADE_KEY).body(serde_json::to_vec(&body).unwrap().into()).send().await.unwrap();
+        };
+        let again = |id: &str| Redeploy { id: id.to_owned(), target: None, skip_domain: false, actor: None, via: Via::Dashboard, no_cache: false };
+
+        // No upgrade yet: as any project.
+        for (project, id) in [(DASHBOARD_PROJECT, "aaaaaaa1"), (DASHBOARD_PROJECT, "aaaaaaa2"), ("shop", "bbbbbbb1"), ("shop", "bbbbbbb2")] {
+            assert!(publish(&ctx, project, id).await);
+        }
+
+        // One going, either way: nothing of a person's moves the dashboard, and another project's goes on.
+        for op in ["upgrade", "back"] {
+            run(op, "running", now_ms(), None).await;
+            let said = [
+                deploy::rollback(&ctx, DASHBOARD_PROJECT, Some("aaaaaaa1")).await.unwrap_err(),
+                deploy::promote(&ctx, "aaaaaaa1", PreviewEnv::Refuse, None, Via::Dashboard).await.err().unwrap(),
+                deploy::redeploy_any(&ctx, again("aaaaaaa1")).await.err().unwrap(),
+            ];
+            for e in said {
+                assert!(format!("{e:#}").contains("to 0.3.0 now, and its dashboard with it"), "{e:#}");
+            }
+            assert_eq!(production(&ctx, DASHBOARD_PROJECT).await, "aaaaaaa2");
+        }
+        // One building since before it began ends without going live.
+        assert!(!publish(&ctx, DASHBOARD_PROJECT, "aaaaaaa3").await);
+        assert_eq!(production(&ctx, DASHBOARD_PROJECT).await, "aaaaaaa2");
+        let routes = ctx.store.get_value::<forkrail_common::routes::Routes>(crate::state::ROUTES_KEY).await.unwrap().unwrap();
+        assert!(routes.hosts.iter().any(|(h, id)| h.contains("aaaaaaa3") && id == "aaaaaaa3"), "it keeps its own address");
+        assert!(!routes.hosts.iter().any(|(h, id)| !h.contains("aaaaaaa3") && id == "aaaaaaa3"), "and no other");
+        assert_eq!(deploy::rollback(&ctx, "shop", Some("bbbbbbb1")).await.unwrap(), "bbbbbbb1");
+
+        // The upgrade itself does both.
+        ctx.upgrading = true;
+        assert_eq!(deploy::rollback(&ctx, DASHBOARD_PROJECT, Some("aaaaaaa1")).await.unwrap(), "aaaaaaa1");
+        assert!(publish(&ctx, DASHBOARD_PROJECT, "aaaaaaa4").await);
+        ctx.upgrading = false;
+
+        // Over, but this one was building since before it ended: it doesn't go live either.
+        run("back", "done", now_ms() - 5_000, Some(now_ms() - 5_000)).await;
+        let mut building = deploy::record(&ctx, "aaaaaaa4").await.unwrap();
+        (building.id, building.created, building.status) = ("aaaaaaa6".into(), crate::state::rfc3339(now_ms() / 1000 - 60), crate::state::Status::Building);
+        ctx.store.update(&crate::state::deployment_key("aaaaaaa6"), |_: Option<crate::state::DeploymentRecord>| Ok(building.clone())).await.unwrap();
+        assert!(!publish(&ctx, DASHBOARD_PROJECT, "aaaaaaa6").await);
+        assert_eq!(production(&ctx, DASHBOARD_PROJECT).await, "aaaaaaa4");
+        // What's asked for now is a person's again, whether it finished or went quiet.
+        assert_eq!(deploy::rollback(&ctx, DASHBOARD_PROJECT, Some("aaaaaaa1")).await.unwrap(), "aaaaaaa1");
+        run("upgrade", "running", now_ms() - STALE_MS - 1_000, None).await;
+        assert!(publish(&ctx, DASHBOARD_PROJECT, "aaaaaaa5").await);
+        assert_eq!(production(&ctx, DASHBOARD_PROJECT).await, "aaaaaaa5");
     }
 
     #[test]

@@ -266,9 +266,87 @@ pub async fn push_image(ecr: &aws_sdk_ecr::Client, repository: &str, layout: &Pa
     }
 }
 
+/// The tags of the two builder images an install may need, which its registry never expires
+/// (deploy/install/registry.yaml): what the builder ran as the last upgrade began, so what going
+/// back runs again, and what that upgrade brought.
+pub const KEEP_BEFORE: &str = "keep-before";
+pub const KEEP_NEWEST: &str = "keep-newest";
+
+/// Puts `tag` on `image` (`<repository URI>@<digest>`), an image that ECR repository `repository`
+/// has already, and takes it off the one that had it.
+pub async fn tag_image(ecr: &aws_sdk_ecr::Client, repository: &str, image: &str, tag: &str) -> Result<(), String> {
+    let digest = image.rsplit_once('@').map(|(_, digest)| digest).filter(|d| d.starts_with("sha256:")).ok_or_else(|| format!("{image:?} names no image by its digest"))?;
+    let id = aws_sdk_ecr::types::ImageIdentifier::builder().image_digest(digest).build();
+    let found = ecr.batch_get_image().repository_name(repository).image_ids(id).send().await.map_err(|e| aws_text(&e))?;
+    let Some(image) = found.images().first() else {
+        return Err(found.failures().first().and_then(|f| f.failure_reason()).unwrap_or("the registry doesn't have it").to_owned());
+    };
+    let manifest = image.image_manifest().ok_or("ECR gave no manifest")?;
+    match ecr.put_image().repository_name(repository).image_manifest(manifest).set_image_manifest_media_type(image.image_manifest_media_type().map(str::to_owned)).image_tag(tag).image_digest(digest).send().await {
+        Ok(_) => Ok(()),
+        // It has the tag.
+        Err(e) if aws_text(&e).contains("ImageAlreadyExists") => Ok(()),
+        Err(e) => Err(aws_text(&e)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tags `registry.yaml` keeps for good are the ones the upgrade puts on its images, and
+    /// nothing else's.
+    #[test]
+    fn the_registry_keeps_the_images_an_upgrade_marks() {
+        let template = include_str!("../../../../deploy/install/registry.yaml");
+        let text = template.split("LifecyclePolicyText: >-").nth(1).unwrap().split("RepositoryPolicyText").next().unwrap();
+        let policy: serde_json::Value = serde_json::from_str(text).unwrap();
+        let rules = policy["rules"].as_array().unwrap();
+        let (kept, others) = (&rules[0]["selection"], &rules[1]["selection"]);
+        let prefix = kept["tagPrefixList"][0].as_str().unwrap();
+        assert!([KEEP_BEFORE, KEEP_NEWEST].iter().all(|tag| tag.starts_with(prefix)), "{prefix}");
+        assert!(!"install-0.3.0".starts_with(prefix));
+        // ECR: a rule for any image comes last, and two images can't be more than the first allows.
+        assert!(kept["countNumber"].as_u64().unwrap() > 2 && others["tagStatus"] == "any" && rules.len() == 2);
+        assert!(rules[0]["rulePriority"].as_u64() < rules[1]["rulePriority"].as_u64());
+    }
+
+    /// Against a stand-in AWS (moto):
+    ///
+    ///   moto_server -p 5055
+    ///   AWS_ENDPOINT_URL=http://127.0.0.1:5055 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
+    ///   AWS_REGION=us-east-1 cargo test -p forkrail-cli --lib image_e2e -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "needs a stand-in AWS: moto_server on localhost:5055 (see its comment)"]
+    async fn image_e2e_a_kept_tag_moves_to_the_image_it_is_put_on() {
+        let ecr = aws_sdk_ecr::Client::new(&aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await);
+        let repository = format!("keep-{}", forkrail_common::random_hex(4));
+        ecr.create_repository().repository_name(&repository).send().await.unwrap();
+        let mut images = Vec::new();
+        for n in 1..=2 {
+            let manifest = format!(r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:{n:064}","size":1}},"layers":[]}}"#);
+            let put = ecr.put_image().repository_name(&repository).image_manifest(&manifest).image_manifest_media_type("application/vnd.oci.image.manifest.v1+json").image_tag(format!("install-{n}")).send().await.unwrap();
+            images.push(format!("1.dkr.ecr.us-east-1.amazonaws.com/{repository}@{}", put.image().unwrap().image_id().unwrap().image_digest().unwrap()));
+        }
+        let tagged = async |tag: &str| {
+            let id = aws_sdk_ecr::types::ImageIdentifier::builder().image_tag(tag).build();
+            let found = ecr.batch_get_image().repository_name(&repository).image_ids(id).send().await.unwrap();
+            found.images().first().and_then(|i| i.image_id()?.image_digest()).map(str::to_owned)
+        };
+        let digest = |image: &str| image.rsplit_once('@').map(|(_, d)| d.to_owned());
+        assert_eq!(tagged(KEEP_BEFORE).await, None);
+        // Twice, as an upgrade that's run again does it.
+        for _ in 0..2 {
+            tag_image(&ecr, &repository, &images[0], KEEP_BEFORE).await.unwrap();
+            assert_eq!(tagged(KEEP_BEFORE).await, digest(&images[0]));
+        }
+        tag_image(&ecr, &repository, &images[1], KEEP_BEFORE).await.unwrap();
+        assert_eq!(tagged(KEEP_BEFORE).await, digest(&images[1]));
+        // Its own tag stays, and so does the image that lost the other.
+        assert_eq!((tagged("install-1").await, tagged("install-2").await), (digest(&images[0]), digest(&images[1])));
+        assert!(tag_image(&ecr, &repository, &format!("x@sha256:{}", "0".repeat(64)), KEEP_NEWEST).await.is_err());
+        assert!(tag_image(&ecr, &repository, "x:latest", KEEP_NEWEST).await.is_err());
+    }
 
     #[test]
     fn zip_keys_follow_the_scripts() {

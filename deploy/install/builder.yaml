@@ -7,7 +7,9 @@ AWSTemplateFormatVersion: "2010-09-09"
 #
 # A build is one asynchronous invocation, never retried by Lambda. Lambda reports how each ended,
 # success or failure, to the topic forkrail-builds, which the control function listens on to publish
-# the build or record why there's none. One that ran out of the builder's memory is sent once to the
+# the build or record why there's none. The builder also leaves how its build ended in the install's
+# bucket, where the control function finds it should the report get lost
+# (crates/cli/src/buildcheck.rs). One that ran out of the builder's memory is sent once to the
 # large builder, forkrail-builder-large (the same image and role, `LargeMemorySize`), and its
 # project's builds start there from then on (crates/cli/src/remote.rs `again_large`); one that runs
 # out there too fails.

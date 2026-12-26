@@ -148,11 +148,13 @@ async fn insert(ctx: &Ctx, dest: &Destination, id: &str, how: Begin) -> Result<(
         redeploy_of: how.redeploy_of,
         kept_source: None,
         builder: how.builder,
+        closing: None,
         upload: how.upload,
         github_deployment: how.github_deployment,
         pinned: None,
         importer: None,
         schedules: Vec::new(),
+        queues: Vec::new(),
         functions: Vec::new(),
         deploy_hook: how.deploy_hook,
         skew_protection: false,
@@ -201,6 +203,7 @@ pub async fn ended(ctx: &Ctx, project: &str, id: &str, status: Status, failure: 
                 r.status = status;
                 r.error = failure.clone();
                 r.ended_at = Some(now_rfc3339_ms());
+                r.closing = None;
             }
             let mut info = r.log.clone().unwrap_or_default();
             (info.lines, info.bytes, info.cut, info.kept) = (log.lines, log.bytes, log.cut, log.kept.clone());

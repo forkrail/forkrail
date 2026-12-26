@@ -545,13 +545,18 @@ class KeepConnection:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
+        if scope["type"] not in ("http", "websocket"):
             return await self.app(scope, receive, send)
         rid = next((v.decode("latin-1") for k, v in scope.get("headers", ()) if k == b"x-forkrail-request-id"), None)
         mark = next((v.decode("latin-1") for k, v in scope.get("headers", ()) if k == b"x-forkrail-loop"), None)
         token, marked = request_id.set(rid), loop_mark.set(mark)
         try:
-            await self.handle(scope, receive, send, rid)
+            if scope["type"] == "websocket":
+                # A WebSocket (crates/runtime/src/websocket.rs): the app's own, its lines tagged
+                # with its request as a request's are.
+                await self.app(scope, receive, send)
+            else:
+                await self.handle(scope, receive, send, rid)
         finally:
             request_id.reset(token)
             loop_mark.reset(marked)
@@ -790,7 +795,7 @@ class Functions:
                 elif message["type"] == "lifespan.shutdown":
                     await send({"type": "lifespan.shutdown.complete"})
                     return
-        if scope["type"] != "http":
+        if scope["type"] not in ("http", "websocket"):
             return
         named = None
         headers = []
@@ -803,6 +808,9 @@ class Functions:
         # is read after it.
         scope["headers"] = headers
         picked = self.pick(named, scope["path"])
+        if picked is None and scope["type"] == "websocket":
+            # Refused before it opened: uvicorn answers the upgrade 403.
+            return await send({"type": "websocket.close", "code": 1008})
         if picked is None:
             return await plain(send, 404, NOT_FOUND, b"NOT_FOUND")
         file, params = picked
@@ -816,6 +824,8 @@ class Functions:
             loaded = await self.load(file)
         except Exception:
             logging.getLogger("uvicorn.error").exception(f"Error importing {file}")
+            if scope["type"] == "websocket":
+                return await send({"type": "websocket.close", "code": 1011})
             return await plain(send, 500, FAILED, b"FUNCTION_INVOCATION_FAILED")
         await loaded(scope, receive, send)
 
@@ -1035,6 +1045,14 @@ def load_functions(path):
     return module.FUNCTIONS
 
 
+def websocket_protocol(**kwargs):
+    """uvicorn's WebSocket protocol, imported for the first socket: most apps never open one, and
+    its library takes tens of milliseconds of a cold start."""
+    from uvicorn.protocols.websockets.auto import AutoWebSocketsProtocol
+
+    return AutoWebSocketsProtocol(**kwargs)
+
+
 def main():
     path, _, attr = sys.argv[1].partition(":")
     module = path.removesuffix(".py").replace("/", ".")
@@ -1055,6 +1073,8 @@ def main():
         # h11's own limit is 16 KiB of headers, under what the router lets through (about 128 KB,
         # as on Vercel): past it uvicorn would answer 400 itself, outside the app.
         h11_max_incomplete_event_size=int(os.environ.get("FORKRAIL_MAX_HEADER_BYTES") or 0) or None,
+        # The packager adds websockets to every Python app; one packaged before that may have neither.
+        ws=websocket_protocol if any(map(importlib.util.find_spec, ("websockets", "wsproto"))) else "none",
         # The router writes the access log.
         access_log=False,
         log_level="warning",

@@ -30,7 +30,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use forkrail_common::firewall::{Config, Decision, Firewall, Limiter, NoLimits, Request, Verdict};
+use forkrail_common::firewall::{Apart, Config, Decision, Firewall, Limiter, Next, NoLimits, Request, Verdict};
 use forkrail_common::statics::firewall_key;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -51,12 +51,16 @@ const MAX_SPARE: usize = 64;
 pub struct Refs {
     pub install: Option<String>,
     pub projects: BTreeMap<String, String>,
+    /// The default rules of each project that has them on (default_rules.rs).
+    pub defaults: crate::default_rules::Choices,
 }
 
 #[derive(Default)]
 struct Loaded {
     install: Option<Arc<Firewall>>,
     projects: HashMap<String, Arc<Firewall>>,
+    /// The default rules, every project's that has them on (default_rules.rs).
+    defaults: crate::default_rules::Defaults,
 }
 
 /// Who a hold is for: the whole install, or one project; and the address, as `holder` has it.
@@ -162,6 +166,7 @@ impl Firewalls {
         }
         let loaded = self.loaded.read().unwrap().clone();
         loaded.install.as_ref().is_some_and(|f| !f.is_empty()) || loaded.projects.get(project).is_some_and(|f| !f.is_empty())
+            || loaded.defaults.of(project).is_some()
     }
 
     /// Whether the install's firewall or `project`'s could answer another visitor asking for the
@@ -171,7 +176,21 @@ impl Firewalls {
     /// isn't: a limit counts what reaches the routers, and a kept answer never does.
     pub fn tells_visitors_apart(&self, project: &str, req: &Request) -> bool {
         let loaded = self.loaded.read().unwrap().clone();
-        loaded.install.as_ref().is_some_and(|f| f.tells_visitors_apart(req)) || loaded.projects.get(project).is_some_and(|f| f.tells_visitors_apart(req))
+        if loaded.install.as_ref().is_some_and(|f| f.tells_visitors_apart(req)) {
+            return true;
+        }
+        // The default rules run after the project's own, and its bypass skips
+        // them (`judge`): a visitor it lets past them and one it doesn't are told apart where they
+        // answer the URL (default_rules.rs).
+        let next = match loaded.projects.get(project).map(|f| f.apart(req, false)) {
+            Some(Apart::Yes) => return true,
+            Some(Apart::No(next)) => next,
+            None => Next::Everyone,
+        };
+        match next {
+            Next::Nobody => false,
+            next => loaded.defaults.of(project).is_some_and(|d| d.apart(req, next == Next::Some) == Apart::Yes),
+        }
     }
 
     /// Judge a request to `project` (empty for a host no project has). `count`: whether rate
@@ -193,12 +212,14 @@ impl Firewalls {
         }
         let loaded = self.loaded.read().unwrap().clone();
         let mut reported = Judged::allow();
+        let mut skip_defaults = api;
         let firewalls = [(None, loaded.install.as_ref()), (scope.clone(), scope.as_ref().and_then(|p| loaded.projects.get(p)))];
         for (who, firewall) in firewalls {
             let Some(firewall) = firewall else { continue };
             let scoped = Scoped { counters: &self.counters, scope: who.as_deref() };
             let limiter: &dyn Limiter = if count { &scoped } else { &NoLimits };
             let Verdict { decision, rule } = firewall.check(req, limiter);
+            skip_defaults |= who.is_some() && decision == Decision::Bypass; // a project's bypass skips the default rules too
             if !api && let (Some(d), Some(rule)) = (decision.persist(), &rule) {
                 let answer = match decision {
                     Decision::RateLimited { .. } => Held::RateLimited,
@@ -214,6 +235,10 @@ impl Firewalls {
             if decision != Decision::Allow {
                 reported = Judged { decision, rule, held: false };
             }
+        }
+        // The default rules, after the project's own (default_rules.rs).
+        if !skip_defaults && let Some(judged) = crate::default_rules::judge(&loaded.defaults, project, req) {
+            return judged;
         }
         reported
     }
@@ -322,6 +347,9 @@ impl Firewalls {
         let mut in_force = Refs::default();
         let mut next = Loaded::default();
         let previous = self.loaded.read().unwrap().clone();
+        // The default rules, compiled here: nothing to read.
+        next.defaults = crate::default_rules::Defaults::compile(&wanted.defaults, &previous.defaults);
+        in_force.defaults = wanted.defaults.clone();
         if let Some(id) = &wanted.install {
             match self.get(id, statics).await {
                 Some(f) => {
@@ -405,8 +433,17 @@ impl Firewalls {
 
     #[cfg(test)]
     pub fn set(&self, install: Option<Firewall>, projects: Vec<(&str, Firewall)>) {
-        let loaded = Loaded { install: install.map(Arc::new), projects: projects.into_iter().map(|(p, f)| (p.to_owned(), Arc::new(f))).collect() };
+        let defaults = self.loaded.read().unwrap().defaults.clone(); // as set_defaults left them
+        let loaded = Loaded { install: install.map(Arc::new), projects: projects.into_iter().map(|(p, f)| (p.to_owned(), Arc::new(f))).collect(), defaults };
         *self.loaded.write().unwrap() = Arc::new(loaded);
+    }
+
+    /// The default rules as `refs` choose them, the rest kept (default_rules.rs's tests).
+    #[cfg(test)]
+    pub fn set_defaults(&self, refs: &Refs) {
+        let previous = self.loaded.read().unwrap().clone();
+        let defaults = crate::default_rules::Defaults::compile(&refs.defaults, &previous.defaults);
+        *self.loaded.write().unwrap() = Arc::new(Loaded { install: previous.install.clone(), projects: previous.projects.clone(), defaults });
     }
 }
 
@@ -668,12 +705,12 @@ mod tests {
         let good_id = "a".repeat(64);
         std::fs::write(dir.join(format!("static/firewall/{good_id}.json")), &good).unwrap();
         let f = Firewalls::new();
-        let refs = Refs { install: None, projects: [("app".to_owned(), good_id.clone())].into() };
+        let refs = Refs { install: None, projects: [("app".to_owned(), good_id.clone())].into(), ..Refs::default() };
         assert!(f.sync(&refs, &statics).await);
         assert_eq!(judge(&f, "app", "192.0.2.1", "/blocked").action(), "deny");
         // A version that isn't there yet: the one before stays until it can be read.
         let next_id = "b".repeat(64);
-        let refs2 = Refs { install: None, projects: [("app".to_owned(), next_id.clone())].into() };
+        let refs2 = Refs { install: None, projects: [("app".to_owned(), next_id.clone())].into(), ..Refs::default() };
         assert!(!f.sync(&refs2, &statics).await);
         assert_eq!(judge(&f, "app", "192.0.2.1", "/blocked").action(), "deny");
         assert_eq!(f.in_force.borrow().projects.get("app"), Some(&good_id));

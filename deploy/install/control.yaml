@@ -154,8 +154,8 @@ Resources:
                   - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/state/firewall/*
                   - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/cache/*
                   - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/previews/*
-              # A remote build's order (encrypted under the env key), its output (which the builder
-              # writes through a URL this role presigns), both deleted when it ends.
+              # A remote build's order (encrypted under the env key), its output and how it ended
+              # (which the builder writes through URLs this role presigns), all deleted when it ends.
               - Sid: RemoteBuilds
                 Effect: Allow
                 Action:
@@ -488,7 +488,28 @@ Resources:
     Metadata:
       com.aws.cloudformation.Context:
         why: The rights publishing needs, held by a function only IAM can reach, so neither the internet-facing routers nor the dashboard hold them.
-        must: Never kms:Decrypt beyond alias/forkrail-env (and alias/forkrail-state through DynamoDB), never Lambda beyond forkrail-app-*, never iam:PassRole on its own role or the routers'. Never Scan, export or restore the state table. The GitHub App's private key is read here and by no other role of the install.
+        must: Never kms:Decrypt beyond alias/forkrail-env (and alias/forkrail-state through DynamoDB, and the Files token key's parameter alone under alias/forkrail-install through SSM, in the Storage policy), never Lambda beyond forkrail-app-*, never iam:PassRole on its own role or the routers'. Never Scan, export or restore the state table. The GitHub App's private key is read here and by no other role of the install.
+
+  # Drains' signing secrets and custom headers (crates/cli/src/drains.rs), sealed as they're set with
+  # the install's key, bound to their drain: only sealed here (the key's policy refuses this role
+  # Decrypt), opened by the routers alone. A policy of its own, as the inline one is full.
+  DrainSecrets:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: forkrail-control-drains
+      Roles: [!Ref Role]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: SealDrainSecrets
+            Effect: Allow
+            Action: kms:Encrypt
+            Resource: !Sub arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*
+            Condition:
+              ForAnyValue:StringEquals:
+                kms:ResourceAliases: alias/forkrail-install
+              StringEquals:
+                kms:EncryptionContext:forkrail: drain-secret
 
   # Production deployments' own code caches (crates/cli/src/codecache.rs): taken from them in rounds,
   # which the queue below times, and stored where the workers' role reads its own. A policy of its
@@ -554,6 +575,70 @@ Resources:
               - sqs:GetQueueAttributes
               - sqs:ChangeMessageVisibility
             Resource: !GetAtt CodeCacheQueue.Arn
+
+  # What the Storage page keeps: databases at providers, Files stores and Edge Configs. A policy of
+  # its own, as the inline one is full (AWS takes 10,240 characters of a role's inline policies, and
+  # an install behind CloudFront has a statement more).
+  #
+  # Files and Edge Config stores (the CLI's files.rs and edge_config.rs): their records, Edge
+  # Config's versions in every region's bucket, and the Files token key the stores' tokens are made
+  # with (a SecureString under the install key, which control may decrypt for this parameter
+  # alone: install-secrets.yaml). Files' own files are the routers' to read and write: control
+  # reaches them through the routers' API, never in the bucket.
+  Storage:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: forkrail-control-storage
+      Roles: [!Ref Role]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Databases at providers (the CLI's databases.rs): which accounts are linked and which
+          # databases there are, never a secret.
+          - Sid: DatabaseRecords
+            Effect: Allow
+            Action: s3:PutObject
+            Resource: !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/state/databases/*
+          # Each linked account's key, and what a database needs that its provider can't give again,
+          # SecureStrings under the env key (EnvKey above) that control alone writes and reads. The
+          # dashboard's role can't.
+          - Sid: DatabaseSecrets
+            Effect: Allow
+            Action:
+              - ssm:GetParameter
+              - ssm:PutParameter
+              - ssm:DeleteParameter
+            Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/databases/*
+          - Sid: StoreRecords
+            Effect: Allow
+            Action:
+              - s3:PutObject
+              - s3:DeleteObject
+            Resource:
+              - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/state/files/*
+              - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/state/edge-config/*
+          # Writing a version is PublishBuilds' and RegionObjects' (static/*); a deleted store's
+          # versions go here.
+          - Sid: EdgeConfigVersions
+            Effect: Allow
+            Action: s3:DeleteObject
+            Resource:
+              - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/static/edge-config/*
+              - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}-*/static/edge-config/*
+          - Sid: FilesTokenKey
+            Effect: Allow
+            Action: ssm:GetParameter
+            Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/files/token-key
+          - Sid: FilesTokenKeyDecrypt
+            Effect: Allow
+            Action: kms:Decrypt
+            Resource: !Sub arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*
+            Condition:
+              ForAnyValue:StringEquals:
+                kms:ResourceAliases: alias/forkrail-install
+              StringEquals:
+                kms:ViaService: !Sub ssm.${AWS::Region}.amazonaws.com
+                kms:EncryptionContext:PARAMETER_ARN: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/files/token-key
 
   Function:
     Type: AWS::Lambda::Function
@@ -653,7 +738,8 @@ Resources:
   # reads two at a time (SQS's least), so that a hundred deploys at once don't fill it, and a new
   # account's 10 concurrent functions keep room for apps (a round runs at most 3 of the app's). A
   # round that fails is made up for by the next, so a message lives an hour and there's no
-  # dead-letter queue.
+  # dead-letter queue. Also looks at builds under way, every minute until each has ended
+  # (crates/cli/src/buildcheck.rs): Lambda's report of a build's end can get lost.
   CodeCacheQueue:
     Type: AWS::SQS::Queue
     Properties:

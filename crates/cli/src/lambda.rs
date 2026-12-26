@@ -24,8 +24,12 @@ use forkrail_common::{codecache, envfile};
 
 pub use forkrail_common::install::{FUNCTION_PREFIX, PROJECT_TAG, TAG_KEY, TAG_VALUE, function_name};
 
-/// Lambda's maximum. The router hands a worker off at 13 minutes, before Lambda's limit.
-const TIMEOUT_S: i32 = 900;
+/// Lambda's maximum, 30 minutes since November 2026 (15 before). The router hands a worker off at
+/// 13 minutes for requests; a WebSocket open on it keeps it until the socket's own end, at most the
+/// function's maxDuration (15 minutes) after it opened, so the invocation outlives the socket. An
+/// account or region that refuses it gets the limit it names (`timeout_limit`), and its sockets
+/// close by the invocation's end instead.
+const TIMEOUT_S: i32 = 1800;
 const WAIT_LIMIT: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
@@ -66,6 +70,7 @@ impl Lambda {
         let code = FunctionCode::builder().s3_bucket(bucket).s3_key(key).build();
         let mut tries = 0;
         let mut memory = cfg.memory_mb;
+        let mut timeout = TIMEOUT_S;
         loop {
             let created = self
                 .client
@@ -78,7 +83,7 @@ impl Lambda {
                 .role(&cfg.role_arn)
                 .architectures(Architecture::Arm64)
                 .memory_size(memory as i32)
-                .timeout(TIMEOUT_S)
+                .timeout(timeout)
                 .environment(environment(&cfg.env))
                 .kms_key_arn(&cfg.kms_key_arn)
                 .set_layers(Some(layers.to_vec()))
@@ -89,6 +94,7 @@ impl Lambda {
             match created {
                 Ok(_) => return Ok(memory),
                 Err(e) if let Some(cap) = fit(name, memory, &DisplayErrorContext(&e).to_string()) => memory = cap,
+                Err(e) if let Some(cap) = timeout_limit(&DisplayErrorContext(&e).to_string()).filter(|cap| *cap < timeout) => timeout = cap,
                 // A role created moments ago takes a few seconds before Lambda can assume it.
                 Err(e) if tries < 10 && DisplayErrorContext(&e).to_string().contains("cannot be assumed") => {
                     tries += 1;
@@ -121,6 +127,7 @@ impl Lambda {
         // Until the code update lands, the configuration can't change.
         self.wait(name).await?;
         let mut memory = cfg.memory_mb;
+        let mut timeout = TIMEOUT_S;
         loop {
             let updated = self
                 .client
@@ -130,7 +137,7 @@ impl Lambda {
                 .handler("unused")
                 .role(&cfg.role_arn)
                 .memory_size(memory as i32)
-                .timeout(TIMEOUT_S)
+                .timeout(timeout)
                 .environment(environment(&cfg.env))
                 .kms_key_arn(&cfg.kms_key_arn)
                 .set_layers(Some(layers.to_vec()))
@@ -139,6 +146,7 @@ impl Lambda {
             match updated {
                 Ok(_) => return Ok(memory),
                 Err(e) if let Some(cap) = fit(name, memory, &DisplayErrorContext(&e).to_string()) => memory = cap,
+                Err(e) if let Some(cap) = timeout_limit(&DisplayErrorContext(&e).to_string()).filter(|cap| *cap < timeout) => timeout = cap,
                 Err(e) => bail!("updating {name}'s configuration: {}", DisplayErrorContext(&e)),
             }
         }
@@ -520,6 +528,15 @@ pub fn memory_limit(said: &str) -> Option<u32> {
     rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok().filter(|cap| (128..10_240).contains(cap))
 }
 
+/// Lambda's refusal of a timeout over what it takes there (`Timeout: value must be less than or
+/// equal to 900`): that limit, to try again with.
+pub fn timeout_limit(said: &str) -> Option<i32> {
+    let lower = said.to_ascii_lowercase();
+    let at = lower.find("timeout")?;
+    let rest = lower[at..].split("less than or equal to ").nth(1)?;
+    rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok().filter(|cap| (60..TIMEOUT_S).contains(cap))
+}
+
 /// A refusal of `asked` MB for the account's lower limit: that limit, to try again with, said in
 /// the log. None for any other refusal.
 fn fit(name: &str, asked: u32, said: &str) -> Option<u32> {
@@ -539,6 +556,9 @@ mod tests {
         assert_eq!(memory_limit("Resource handler returned message: \"'MemorySize' value failed to satisfy constraint: Member must have value less than or equal to 512 (Service: Lambda, Status Code: 400"), Some(512));
         assert_eq!(memory_limit("ValidationException: 1 validation error detected: Value '4096' at 'memorySize' failed to satisfy constraint: Member must have value less than or equal to 3008"), Some(3008));
         assert_eq!(memory_limit("Timeout: value must be less than or equal to 900"), None);
+        assert_eq!(timeout_limit("1 validation error detected: Value '1800' at 'timeout' failed to satisfy constraint: Member must have value less than or equal to 900"), Some(900));
+        assert_eq!(timeout_limit("Timeout: value must be less than or equal to 900"), Some(900));
+        assert_eq!(timeout_limit("MemorySize: value must be less than or equal to 3008"), None);
         assert_eq!(memory_limit("The role defined for the function cannot be assumed by Lambda."), None);
         // Lambda's own most is no account limit.
         assert_eq!(memory_limit("'MemorySize' value failed to satisfy constraint: Member must have value less than or equal to 10240"), None);

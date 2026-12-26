@@ -31,9 +31,9 @@ use crate::vercel::{Language, Spec};
 pub const MAX_UNZIPPED: u64 = 262_144_000;
 /// Names never packaged: version control, local state, caches, virtualenvs, secrets.
 const EXCLUDED_NAMES: [&str; 8] = [".git", ".vercel", "__pycache__", ".venv", "venv", ".DS_Store", ".vercelignore", ".pytest_cache"];
-/// Added to every Python app: the shim serves the app with uvicorn, with uvloop and httptools, and
-/// a WSGI app (Flask, Django) through a2wsgi.
-const PYTHON_SERVER: [&str; 4] = ["uvicorn", "uvloop", "httptools", "a2wsgi"];
+/// Added to every Python app: the shim serves the app with uvicorn, with uvloop and httptools, its
+/// WebSockets with websockets, and a WSGI app (Flask, Django) through a2wsgi.
+const PYTHON_SERVER: [&str; 5] = ["uvicorn", "uvloop", "httptools", "websockets", "a2wsgi"];
 /// The Python version of a build from before versions were read.
 const PYTHON_VERSION: &str = "3.13";
 

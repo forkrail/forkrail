@@ -1,7 +1,6 @@
 //! Code that works only on Vercel: npm packages that sign in to Vercel's own services with the OIDC
-//! token Vercel gives its functions (forkrail has none to give), and the Workflow SDK, which picks
-//! Vercel's backend because forkrail sets `VERCEL_DEPLOYMENT_ID` as Vercel does. They build and
-//! deploy fine and fail at their first call, so a build looks for them in the project's dependencies
+//! token Vercel gives its functions (forkrail has none to give). They build and deploy fine and
+//! fail at their first call, so a build looks for them in the project's dependencies
 //! (`package.json`, and its lockfile for the version installed) beside the names of the project's
 //! env vars for the target (never their values), and warns with the fix (docs/deploying.md, "Moving
 //! from Vercel").
@@ -9,8 +8,8 @@
 //! What each package does without its token was read from its published code (the versions named
 //! below, 2026-11-16). Packages that work off Vercel as they are get nothing: `@vercel/og`,
 //! `@vercel/kv`, `@vercel/postgres`, `flags`, `@vercel/firewall`, `@vercel/otel`,
-//! `@vercel/edge-config`, `@vercel/functions` (whose `upgradeWebSocket()` alone fails, which no
-//! dependency shows), `@vercel/analytics` and `@vercel/speed-insights` (the router answers them).
+//! `@vercel/edge-config`, `@vercel/functions` (its `upgradeWebSocket()` too: docs/deploying.md,
+//! "WebSockets"), `@vercel/analytics` and `@vercel/speed-insights` (the router answers them).
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +23,16 @@ pub fn warnings<'a>(dir: &Path, target: &str, env: impl IntoIterator<Item = &'a 
     let Some(deps) = Deps::read(dir) else { return Vec::new() };
     let env: BTreeSet<&str> = env.into_iter().map(String::as_str).collect();
     check(&deps, target, &env)
+}
+
+/// The Workflow SDK's package, if the project uses it: `workflow` 4 and later (0.x-2.x is another
+/// package, a workspace manager), else any of `@workflow/`. Its runs work here as they are: the
+/// runtime gives it forkrail's backend (`WORKFLOW_TARGET_WORLD`), and the build adds its flow
+/// route's queue consumer (workflows.rs).
+pub fn workflow_sdk(dir: &Path) -> Option<String> {
+    let deps = Deps::read(dir)?;
+    let workflow = deps.direct("workflow").filter(|_| deps.at_least("workflow", 4)).map(|_| "workflow");
+    workflow.or_else(|| deps.direct_names().find(|n| n.starts_with("@workflow/"))).map(str::to_owned)
 }
 
 fn check(deps: &Deps, target: &str, env: &BTreeSet<&str>) -> Vec<String> {
@@ -60,20 +69,7 @@ fn check(deps: &Deps, target: &str, env: &BTreeSet<&str>) -> Vec<String> {
             format!("BLOB_READ_WRITE_TOKEN {none_for}, so unless the code passes `token` itself every Blob call fails (\"No blob credentials found\")")
         };
         warnings.push(format!(
-            "{package}: {why}. In Vercel's dashboard, open the store (Storage), create a read-write token, and add it here as BLOB_READ_WRITE_TOKEN; the files stay in Vercel Blob, billed by Vercel"
-        ));
-    }
-
-    // The Workflow SDK (`workflow` 4 and later; 4.0.1-beta.0 and 5.5.0 read): its backend (its
-    // "world") is WORKFLOW_TARGET_WORLD, else Vercel's whenever VERCEL_DEPLOYMENT_ID is set, which
-    // signs in with Vercel's OIDC token. `workflow` 0.x-2.x is another package (a workspace
-    // manager).
-    let workflow = deps.direct("workflow").filter(|_| deps.at_least("workflow", 4)).map(|_| "workflow").or_else(|| deps.direct_names().find(|n| n.starts_with("@workflow/")));
-    if let Some(package) = workflow
-        && !env.contains("WORKFLOW_TARGET_WORLD")
-    {
-        warnings.push(format!(
-            "{package}: the Workflow SDK runs on WORKFLOW_TARGET_WORLD's backend, else on Vercel's whenever VERCEL_DEPLOYMENT_ID is set. forkrail sets VERCEL_DEPLOYMENT_ID (as Vercel does) and WORKFLOW_TARGET_WORLD {none_for}, so it picks Vercel's, which needs Vercel's OIDC token: every workflow fails to start. Set WORKFLOW_TARGET_WORLD=@workflow/world-postgres with WORKFLOW_POSTGRES_URL (or DATABASE_URL) and add @workflow/world-postgres to the dependencies; its worker runs inside the app, so on forkrail queued steps and sleeps go on only while the app has a worker open"
+            "{package}: {why}. Make a Files store (Storage, or `forkrail files create NAME`) and connect it to this project, which sets BLOB_READ_WRITE_TOKEN; or, to keep the files in Vercel Blob, create a read-write token in Vercel's dashboard and add it here as BLOB_READ_WRITE_TOKEN"
         ));
     }
 
@@ -117,11 +113,7 @@ fn check(deps: &Deps, target: &str, env: &BTreeSet<&str>) -> Vec<String> {
 
 /// Packages that need Vercel's OIDC token (or, for Passport, a header Vercel's proxy adds) in
 /// production, with what fails on forkrail and what to use instead.
-const OIDC_ONLY: [(&str, &str); 8] = [
-    (
-        "@vercel/queue",
-        "Vercel Queues (0.11.0) signs in with Vercel's OIDC token unless the code passes its own `token` (VERCEL_QUEUE_TOKEN is for `vercel dev` only), and only Vercel delivers messages to the consumers vercel.json's queue triggers name: on forkrail sending fails at its first call and nothing is delivered. Use a queue in your AWS account, such as SQS, with the project's AWS role (`forkrail project NAME --role ROLE`)",
-    ),
+const OIDC_ONLY: [(&str, &str); 7] = [
     (
         "@vercel/schedules",
         "Vercel's Schedules SDK (0.0.3) signs in with Vercel's OIDC token (VERCEL_SCHEDULE_TOKEN is for `vercel dev` only), which forkrail doesn't have: it fails at its first call. Use vercel.json's `crons`, which forkrail runs",
@@ -409,7 +401,7 @@ mod tests {
         let blob = project(&[("package.json", r#"{"dependencies": {"@vercel/blob": "^2.0.0"}}"#)]);
         let w = warned(blob.path(), &["BLOB_STORE_ID"]);
         assert_eq!(w.len(), 1);
-        assert!(w[0].starts_with("@vercel/blob: BLOB_STORE_ID without BLOB_READ_WRITE_TOKEN is a Blob store connected through Vercel's OIDC token") && w[0].contains("add it here as BLOB_READ_WRITE_TOKEN"), "{}", w[0]);
+        assert!(w[0].starts_with("@vercel/blob: BLOB_STORE_ID without BLOB_READ_WRITE_TOKEN is a Blob store connected through Vercel's OIDC token") && w[0].contains("Make a Files store") && w[0].contains("add it here as BLOB_READ_WRITE_TOKEN"), "{}", w[0]);
         assert!(warned(blob.path(), &["BLOB_STORE_ID", "BLOB_READ_WRITE_TOKEN"]).is_empty());
         assert!(warned(blob.path(), &[])[0].contains("BLOB_READ_WRITE_TOKEN isn't set for production, so unless the code passes `token` itself"));
         let kv2 = project(&[("package.json", r#"{"dependencies": {"@vercel/kv2": "0.0.19"}}"#)]);
@@ -418,21 +410,16 @@ mod tests {
     }
 
     #[test]
-    fn the_workflow_sdk_picks_vercels_backend() {
+    fn the_workflow_sdk_runs_here_without_a_warning() {
         let wf = project(&[("package.json", r#"{"dependencies": {"workflow": "^5.5.0"}}"#)]);
-        let w = warned(wf.path(), &["DATABASE_URL"]);
-        assert_eq!(w.len(), 1);
-        assert!(
-            w[0].starts_with("workflow: ") && w[0].contains("forkrail sets VERCEL_DEPLOYMENT_ID") && w[0].contains("Set WORKFLOW_TARGET_WORLD=@workflow/world-postgres"),
-            "{}",
-            w[0]
-        );
-        assert!(warned(wf.path(), &["WORKFLOW_TARGET_WORLD"]).is_empty());
+        assert!(warned(wf.path(), &[]).is_empty());
+        assert_eq!(workflow_sdk(wf.path()).as_deref(), Some("workflow"));
         // `workflow` before 4 is another package; Vercel's scope is Vercel's at any version.
         let other = project(&[("package.json", r#"{"devDependencies": {"workflow": "^2.0.6"}}"#)]);
-        assert!(warned(other.path(), &[]).is_empty());
+        assert_eq!(workflow_sdk(other.path()), None);
         let scoped = project(&[("package.json", r#"{"dependencies": {"@workflow/next": "4.0.1-beta.3"}}"#)]);
-        assert!(warned(scoped.path(), &[])[0].starts_with("@workflow/next: "));
+        assert_eq!(workflow_sdk(scoped.path()).as_deref(), Some("@workflow/next"));
+        assert_eq!(workflow_sdk(project(&[]).path()), None);
     }
 
     #[test]
@@ -442,10 +429,11 @@ mod tests {
             r#"{"dependencies": {"@vercel/queue": "0.11", "@vercel/schedules": "0", "@vercel/connect": "2", "@vercel/kms": "0.3", "@vercel/passport": "1", "@vercel/integrations": "0.1", "@vercel/oidc-aws-credentials-provider": "3", "@vercel/oidc": "4"}}"#,
         )]);
         let w = warned(all.path(), &[]);
-        assert_eq!(w.len(), 8, "{w:?}");
+        assert_eq!(w.len(), 7, "{w:?}");
         assert!(w.iter().all(|w| w.contains("Vercel's OIDC token") || w.contains("Vercel's proxy")), "{w:?}");
         assert!(w.iter().any(|w| w.starts_with("@vercel/oidc-aws-credentials-provider: ") && w.contains("give the project an IAM role")), "{w:?}");
-        assert!(w.iter().any(|w| w.starts_with("@vercel/queue: ") && w.contains("nothing is delivered")), "{w:?}");
+        // Vercel Queues run here as they are (forkrail_common::queue).
+        assert!(!w.iter().any(|w| w.starts_with("@vercel/queue: ")), "{w:?}");
         assert!(w.iter().any(|w| w.starts_with("@vercel/passport: ") && w.contains("every visitor reads as signed out")), "{w:?}");
 
         // Sandbox and Flags work with their own keys.

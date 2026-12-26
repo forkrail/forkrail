@@ -69,7 +69,7 @@ Environment=FORKRAIL_TUNNEL_LISTEN=0.0.0.0:7443,0.0.0.0:7444
 Environment=FORKRAIL_LOG_DIR=/var/log/forkrail
 Environment=MALLOC_MMAP_THRESHOLD_=1048576
 LogsDirectory=forkrail
-StateDirectory=forkrail/redirects forkrail/bots forkrail/pages forkrail/keepwarm
+StateDirectory=forkrail/redirects forkrail/bots forkrail/pages forkrail/keepwarm forkrail/edge-config
 EnvironmentFile=/etc/forkrail/router.env
 # The binary staged beside it goes in place; without one (after a reboot, say), the latest from S3.
 ExecStartPre=+/bin/sh -c 'if [ -f /opt/forkrail/forkrail-router.new ]; then mv -f /opt/forkrail/forkrail-router.new /opt/forkrail/forkrail-router; else /usr/bin/aws s3 --region $REGION cp --quiet s3://$BUCKET/forkrail-router /opt/forkrail/forkrail-router; fi; chmod 755 /opt/forkrail/forkrail-router'

@@ -68,6 +68,9 @@ use crate::logs::LineSplitter;
 use crate::{env_id, logs, mem};
 
 const NODE_SHIM: &str = include_str!("shim.mjs");
+/// The workflow SDK's backend on forkrail (`WORKFLOW_TARGET_WORLD`): runs and their steps kept by
+/// the router, on the queue's pipe (workflow-world.mjs, the router's workflow.rs).
+const WORKFLOW_WORLD: &str = include_str!("workflow-world.mjs");
 const PYTHON_SHIM: &str = include_str!("shim.py");
 const REQUEST_ID: &str = "x-forkrail-request-id";
 /// On a shimmed app's answers: the id of the request it answers (shim.mjs, shim.py). Checked and
@@ -458,6 +461,13 @@ impl UserApp {
                     std::fs::write(&path, crate::nextcache::NEXT_CACHE_JS)?;
                     command.arg("--import").arg(path);
                 }
+                // The workflow SDK's backend: ours, unless the app names its own. Without it the SDK
+                // takes VERCEL_DEPLOYMENT_ID for Vercel's own and every run fails.
+                if !crate::userenv::is_set("WORKFLOW_TARGET_WORLD") {
+                    let path = dir.join("forkrail-world.mjs");
+                    std::fs::write(&path, WORKFLOW_WORLD)?;
+                    command.env("WORKFLOW_TARGET_WORLD", &path);
+                }
                 command.arg(&config.entry);
                 command.envs(crate::codecache::node_env(crate::codecache::mode()));
                 command.envs(crate::modulepack::node_env(&config.dir, &dir)?);
@@ -723,10 +733,9 @@ impl UserApp {
         Ok((parts.headers, body))
     }
 
-    /// Send one request from the tunnel to the app.
-    pub async fn handle(&self, req: Request<Incoming>) -> Result<Response<AppBody>, Error> {
-        let (mut parts, body) = req.into_parts();
-        let request_id = parts.headers.get(REQUEST_ID).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    /// Point a request from the tunnel at the app: its host, the program that serves it (several
+    /// functions), and the app's address. None when no program serves its path (a 404).
+    fn prepare(&self, parts: &mut hyper::http::request::Parts) -> Result<Option<String>, Error> {
         // HTTP/2 carries the host in the URI; HTTP/1.1 wants the header.
         if let Some(host) = parts.uri.authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok()) {
             parts.headers.insert(HOST, host);
@@ -744,7 +753,7 @@ impl UserApp {
                 {
                     parts.headers.insert(FUNCTION_HEADER, named);
                 }
-                &self.authority
+                self.authority.clone()
             }
             Some(table) => match table.pick(named.as_ref().and_then(|v| v.to_str().ok()), parts.uri.path()) {
                 Some((i, params)) => {
@@ -763,14 +772,33 @@ impl UserApp {
                         }
                         parts.uri = format!("{}?{query}", parts.uri.path()).parse()?;
                     }
-                    &table.authorities[i]
+                    table.authorities[i].clone()
                 }
-                None => return Ok(not_found()),
+                None => return Ok(None),
             },
         };
         let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
         parts.uri = format!("http://{authority}{path_and_query}").parse()?;
         parts.version = Version::HTTP_11;
+        Ok(Some(authority))
+    }
+
+    /// Open a WebSocket the router sent on the tunnel (`websocket.rs`), on the program that serves
+    /// its path. `guard` counts it as open until it ends; `closing` ends it with the invocation.
+    pub async fn upgrade(&self, mut req: Request<Incoming>, guard: forkrail_common::InflightGuard, closing: watch::Receiver<bool>) -> Result<Response<AppBody>, Error> {
+        let on_router = hyper::upgrade::on(&mut req);
+        let (mut parts, _) = req.into_parts();
+        let Some(authority) = self.prepare(&mut parts)? else { return Ok(not_found()) };
+        Ok(crate::websocket::open(parts, on_router, authority, guard, closing).await)
+    }
+
+    /// Send one request from the tunnel to the app.
+    pub async fn handle(&self, req: Request<Incoming>) -> Result<Response<AppBody>, Error> {
+        let (mut parts, body) = req.into_parts();
+        let request_id = parts.headers.get(REQUEST_ID).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        if self.prepare(&mut parts)?.is_none() {
+            return Ok(not_found());
+        }
         let guard = match (&self.serving, &request_id) {
             (Some(serving), Some(id)) => Some(serving.enter(id.clone())),
             _ => None,
@@ -871,8 +899,10 @@ fn app_command(program: &std::path::Path, dir: &std::path::Path, port: &str) -> 
         .env("PORT", port)
         .envs(crate::egress::app_env().iter().map(|(k, v)| (k, v)))
         .envs(crate::purge::app_env().iter().map(|(k, v)| (k, v)))
+        .envs(crate::queue::app_env().iter().map(|(k, v)| (k, v)))
         .envs(crate::nextcache::app_env().iter().map(|(k, v)| (k, v)))
         .envs([crate::ownhosts::app_env()])
+        .envs(crate::edgeconfig::app_env())
         // Local mode passes the worker's token this way; the app has no business with it.
         .env_remove(LOCAL_PAYLOAD_ENV)
         .stdin(Stdio::null())

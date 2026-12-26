@@ -73,9 +73,9 @@ pub async fn run(proxy: &Arc<Proxy>, target: &Target, head: &mut UpstreamHead, i
         log.middleware = Some("failed");
         return Ran::Answered(log_now(log, response, "middleware"));
     };
-    let mut body = match read_all(incoming, &head.headers, proxy, max_body(head.payload), client_version).await {
+    let mut body = match read_all(incoming, &head.headers, proxy, &target.project, max_body(head.payload), client_version).await {
         Ok(body) => body,
-        Err(Unread::TooLarge) => {
+        Err(Unread::TooLarge | Unread::Full) => {
             log.middleware = Some("too_large");
             let response = coded(StatusCode::PAYLOAD_TOO_LARGE, "FUNCTION_PAYLOAD_TOO_LARGE", "Request Entity Too Large");
             return Ran::Answered(log_now(log, response, "too_large"));
@@ -215,10 +215,10 @@ pub async fn run(proxy: &Arc<Proxy>, target: &Target, head: &mut UpstreamHead, i
 
 /// The whole request body, for the middleware and then whatever routing reaches: a middleware gets
 /// the body as the function would, so both need it, and the router can't send a stream twice.
-/// Past `max`, or past what the router-wide buffer has room for now, it's `TooLarge`: answered as
-/// Vercel answers a body over its limit, rather than giving the middleware less than was sent
-/// (the rest read and thrown away first, `drain_refused`).
-async fn read_all(mut body: Incoming, headers: &HeaderMap, proxy: &Proxy, max: u64, version: Version) -> Result<UpstreamBody, Unread> {
+/// Past `max`, or past what its project may hold of the router's buffer now (`buffers.rs`), it's
+/// `TooLarge`: answered as Vercel answers a body over its limit, rather than giving the middleware
+/// less than was sent (the rest read and thrown away first, `drain_refused`).
+async fn read_all(mut body: Incoming, headers: &HeaderMap, proxy: &Proxy, project: &str, max: u64, version: Version) -> Result<UpstreamBody, Unread> {
     if body.is_end_stream() {
         return Ok(UpstreamBody::Buffered { bytes: Bytes::new(), _room: None });
     }
@@ -228,7 +228,7 @@ async fn read_all(mut body: Incoming, headers: &HeaderMap, proxy: &Proxy, max: u
         return Err(Unread::TooLarge);
     }
     let mut bytes = BytesMut::new();
-    let mut room: Option<OwnedSemaphorePermit> = None;
+    let mut room = proxy.buffers.upload(project);
     while let Some(frame) = body.frame().await {
         let Ok(data) = frame.map_err(Unread::Failed)?.into_data() else { continue };
         let read = (bytes.len() + data.len()) as u64;
@@ -237,18 +237,14 @@ async fn read_all(mut body: Incoming, headers: &HeaderMap, proxy: &Proxy, max: u
             drain_refused(body, version, headers, read).await;
             return Err(Unread::TooLarge);
         }
-        let Ok(permit) = proxy.buffered.clone().try_acquire_many_owned(data.len().min(proxy.buffer_total) as u32) else {
+        if !room.hold(data.len(), Duration::ZERO).await {
             drop((bytes, room));
             drain_refused(body, version, headers, read).await;
             return Err(Unread::TooLarge);
-        };
-        match &mut room {
-            Some(room) => room.merge(permit),
-            None => room = Some(permit),
         }
         bytes.extend_from_slice(&data);
     }
-    Ok(UpstreamBody::Buffered { bytes: bytes.freeze(), _room: room })
+    Ok(UpstreamBody::Buffered { bytes: bytes.freeze(), _room: Some(room) })
 }
 
 /// Send the middleware its call, on a worker of the deployment's pool. An attempt that never
@@ -290,7 +286,8 @@ async fn call(pool: &Arc<Pool>, head: &UpstreamHead, body: &mut UpstreamBody, fu
         log.worker = Some(lease.worker.id.clone());
         log.start = Some(lease.start);
         // Read in full (`read_all`), so the function gets it again after.
-        let request = call_head.request(body.take().expect("a buffered body is always there"));
+        let mut request = call_head.request(body.take().expect("a buffered body is always there"));
+        crate::edge_config::mark(&mut request, pool.project(), lease.worker.edge_config);
         let mut sender = lease.sender();
         let sent = match tokio::time::timeout_at(deadline, sender.try_send_request(request)).await {
             Ok(sent) => sent,

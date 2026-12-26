@@ -155,6 +155,9 @@ PEER_KEY_PARAM=/forkrail/router/peer-key
 # The secret CloudFront sends the routers (crates/router/src/front.rs), made by deploy/aws/cloudfront.sh;
 # routers read it only with FORKRAIL_CLOUDFRONT_SECRET_PARAM set.
 CLOUDFRONT_SECRET_PARAM=/forkrail/router/cloudfront-secret
+# The key Files' tokens are made and checked with (crates/common/src/files.rs), control's and the
+# routers'.
+FILES_TOKEN_KEY_PARAM=/forkrail/files/token-key
 # The port routers reach each other on for pages, open to the other routers' addresses only.
 PEER_PORT=7445
 # The install's own secrets' key (deploy/install/install-secrets.yaml): the token, the challenge and
@@ -299,6 +302,9 @@ ensure_roles() {
     --arg challenge "arn:aws:ssm:$STATE_REGION:$ACCOUNT:parameter$CHALLENGE_KEY_PARAM" \
     --arg peer "arn:aws:ssm:$STATE_REGION:$ACCOUNT:parameter$PEER_KEY_PARAM" \
     --arg cloudfront "arn:aws:ssm:$STATE_REGION:$ACCOUNT:parameter$CLOUDFRONT_SECRET_PARAM" \
+    --arg files_key "arn:aws:ssm:$STATE_REGION:$ACCOUNT:parameter$FILES_TOKEN_KEY_PARAM" \
+    --arg files "arn:aws:s3:::$BUCKET/files/*" \
+    --arg files_images "arn:aws:s3:::$BUCKET/images/files.*" \
     --arg schedules "arn:aws:sqs:$STATE_REGION:$ACCOUNT:forkrail-schedules" \
     --arg edge_stream "arn:aws:kinesis:*:$ACCOUNT:stream/forkrail-edge" \
     --arg events "arn:aws:sqs:$STATE_REGION:$ACCOUNT:forkrail-events" \
@@ -338,17 +344,24 @@ ensure_roles() {
       # The Web Analytics salt of the day (crates/router/src/insights.rs): made by the first router to
       # need it, deleted once its day is over.
       {Effect: "Allow", Action: ["s3:PutObject", "s3:DeleteObject"], Resource: $salts},
+      # Files (crates/router/src/files.rs): the files of its stores and their expiry markers.
+      {Effect: "Allow", Action: ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"], Resource: $files},
+      # What the image optimizer made for a store, deleted once the store has it.
+      {Effect: "Allow", Action: "s3:DeleteObject", Resource: $files_images},
       {Effect: "Allow", Action: "cloudwatch:PutMetricData", Resource: "*",
         Condition: {StringEquals: {"cloudwatch:namespace": "forkrail"}}},
-      {Effect: "Allow", Action: "ssm:GetParameter", Resource: [$token, $ingest, $challenge, $peer, $cloudfront]},
-      # Its four secrets, decrypted through SSM with the install key, and no other parameter of the
+      {Effect: "Allow", Action: "ssm:GetParameter", Resource: [$token, $ingest, $challenge, $peer, $cloudfront, $files_key]},
+      # Its secrets, decrypted through SSM with the install key, and no other parameter of the
       # account: AmazonSSMManagedInstanceCore (for Run Command) allows ssm:GetParameter on all.
       {Sid: "OwnSecrets", Effect: "Allow", Action: "kms:Decrypt", Resource: $keys, Condition: {
         "ForAnyValue:StringEquals": {"kms:ResourceAliases": $install_key},
-        StringEquals: {"kms:ViaService": $ssm, "kms:EncryptionContext:PARAMETER_ARN": [$token, $ingest, $challenge, $peer, $cloudfront]}}},
+        StringEquals: {"kms:ViaService": $ssm, "kms:EncryptionContext:PARAMETER_ARN": [$token, $ingest, $challenge, $peer, $cloudfront, $files_key]}}},
+      {Sid: "OpenDrainSecrets", Effect: "Allow", Action: "kms:Decrypt", Resource: $keys, Condition: {
+        "ForAnyValue:StringEquals": {"kms:ResourceAliases": $install_key},
+        StringEquals: {"kms:EncryptionContext:forkrail": "drain-secret"}}},
       {Sid: "NoOtherParameters", Effect: "Deny",
         Action: ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory"],
-        NotResource: [$token, $ingest, $challenge, $peer, $cloudfront]},
+        NotResource: [$token, $ingest, $challenge, $peer, $cloudfront, $files_key]},
       {Effect: "Allow", Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"], Resource: $schedules},
       # The real-time log stream of CloudFront, only where an install has one (deploy/aws/edge-stream.sh):
       # read by one router (crates/router/src/edge_stream.rs). Never written from here.
@@ -543,7 +556,7 @@ Environment=MALLOC_MMAP_THRESHOLD_=1048576
 LogsDirectory=forkrail
 # Large tables of bulk redirects, kept on disk and mapped rather than held in memory (statics.rs),
 # the verified crawlers' published ranges (bots.rs), and pages (cache/disk.rs).
-StateDirectory=forkrail/redirects forkrail/bots forkrail/pages forkrail/keepwarm
+StateDirectory=forkrail/redirects forkrail/bots forkrail/pages forkrail/keepwarm forkrail/edge-config
 EnvironmentFile=/etc/forkrail/router.env
 # The binary push staged goes in place; without one (after a reboot, say), the latest build comes from S3.
 ExecStartPre=+/bin/sh -c 'if [ -f /opt/forkrail/forkrail-router.new ]; then mv -f /opt/forkrail/forkrail-router.new /opt/forkrail/forkrail-router; else /usr/bin/aws s3 --region $STATE_REGION cp --quiet s3://$BUCKET/forkrail-router /opt/forkrail/forkrail-router; fi; chmod 755 /opt/forkrail/forkrail-router'
@@ -1137,6 +1150,17 @@ ensure_peer_key() {
     --key-id "$INSTALL_KEY" --value file:///dev/stdin --tags "Key=$TAG_KEY,Value=$TAG_VALUE" >/dev/null
 }
 
+# The key Files' tokens are made and checked with, made once: a new one would end every token.
+ensure_files_token_key() {
+  if aws ssm --region "$STATE_REGION" get-parameter --name "$FILES_TOKEN_KEY_PARAM" --query Parameter.Name --output text >/dev/null 2>&1; then
+    return
+  fi
+  ensure_install_key
+  log "making the Files token key ($FILES_TOKEN_KEY_PARAM)"
+  openssl rand -hex 32 | tr -d '\n' | aws ssm --region "$STATE_REGION" put-parameter --name "$FILES_TOKEN_KEY_PARAM" --type SecureString \
+    --key-id "$INSTALL_KEY" --value file:///dev/stdin --tags "Key=$TAG_KEY,Value=$TAG_VALUE" >/dev/null
+}
+
 # The Elastic IP of the router in region $1, or nothing if it has none.
 router_ip() {
   local ip
@@ -1397,6 +1421,7 @@ $ROUTER_RESTART"
     [ "${FORKRAIL_ROLES:-1}" = 0 ] || ensure_roles
     ensure_challenge_key
     ensure_peer_key
+    ensure_files_token_key
     upload_router
     [ "$AWS_REGION" != "$STATE_REGION" ] || [ "${FORKRAIL_TEST_FUNCTIONS:-1}" = 0 ] || deploy_functions
     # The binary is downloaded while the old router still serves, so the restart only drains and starts.

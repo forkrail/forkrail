@@ -311,6 +311,16 @@ impl Images {
 
     /// Have the optimizer make an image, and keep it in memory.
     pub async fn optimize(&self, job: Job) -> Result<Arc<Optimized>, Failure> {
+        self.make(job, true).await
+    }
+
+    /// Have the optimizer make an image that is kept elsewhere (Files' `optimizeImage`): not in
+    /// memory.
+    pub async fn make_once(&self, job: Job) -> Result<Arc<Optimized>, Failure> {
+        self.make(job, false).await
+    }
+
+    async fn make(&self, job: Job, remember: bool) -> Result<Arc<Optimized>, Failure> {
         let store = job.store.clone();
         let event = event(&job);
         let started = Instant::now();
@@ -393,7 +403,9 @@ impl Images {
             created: answer.created,
         });
         tracing::debug!(key = store, ms = started.elapsed().as_millis() as u64, bytes = made.bytes.len(), "image optimized");
-        self.memory.lock().unwrap().put(store, made.clone(), made.bytes.len());
+        if remember {
+            self.memory.lock().unwrap().put(store, made.clone(), made.bytes.len());
+        }
         Ok(made)
     }
 }

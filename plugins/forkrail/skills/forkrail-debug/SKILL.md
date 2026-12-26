@@ -26,4 +26,5 @@ description: Find out why a Forkrail build failed or why a deployed app returns 
 ## When it isn't the code
 
 - **Paused:** the app shows a paused page because a spend budget or plan limit was reached. Only the person can change that, in the dashboard.
+- **403 on a path like `/.env`, `/.git/...`, `/backup.zip` or `/phpinfo.php`:** a default firewall rule denied it (`get_firewall` lists them and which are on). They guard files no app should serve. If the app really serves that path, tell the person: they turn the rule off (`set_default_rules` with `rule`, only when they ask) or add a bypass rule for that path in the dashboard.
 - **`sign_in` or `role` errors:** the person signs in again (`login`), or their role in the team doesn't allow it (a developer deploys previews only). Tell them.

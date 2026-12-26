@@ -55,10 +55,32 @@ pub enum Meter {
     /// CloudFront's real-time log lines as the router reads them off the install's Kinesis stream
     /// (`edge_stream.rs`): CloudFront's charge for writing a line and Kinesis's for taking it.
     EdgeLogLines,
+    /// Queues' requests to SQS (`queue.rs`): each started 64 KB of a request's payload counts as
+    /// one, as SQS bills them.
+    QueueRequests,
+    /// Queues' operations as the app sees them (Vercel's count: each started 4 KiB of a message
+    /// sent or delivered, acknowledgements, lease changes): what Usage shows; the cost is in the
+    /// other meters.
+    QueueOperations,
+    /// DynamoDB on demand: write units (1 KB each) and read units (4 KB each), for queues'
+    /// idempotency keys and workflows' runs.
+    TableWrites,
+    TableReads,
+    /// EventBridge Scheduler's one-time schedules: messages and runs due later than SQS can hold
+    /// them back.
+    SchedulerRuns,
+    /// Workflows' events as Vercel counts them (`workflow.rs`): what Usage shows; the cost is in
+    /// the table's meters.
+    WorkflowEvents,
+    /// Workflows' bytes written (events, steps, hooks, streams): for Usage too.
+    WorkflowBytes,
+    /// What a finished run kept in the table, in MB-hours from each item's first write until it
+    /// goes (DynamoDB's storage).
+    WorkflowStorageMbH,
 }
 
 impl Meter {
-    pub const ALL: [Meter; 16] = [
+    pub const ALL: [Meter; 24] = [
         Meter::FnMbMs,
         Meter::FnX86MbMs,
         Meter::FnRequests,
@@ -75,6 +97,14 @@ impl Meter {
         Meter::EdgeOriginBytes,
         Meter::EdgeFunctions,
         Meter::EdgeLogLines,
+        Meter::QueueRequests,
+        Meter::QueueOperations,
+        Meter::TableWrites,
+        Meter::TableReads,
+        Meter::SchedulerRuns,
+        Meter::WorkflowEvents,
+        Meter::WorkflowBytes,
+        Meter::WorkflowStorageMbH,
     ];
 
     /// Its name in the ledger's rows.
@@ -96,6 +126,14 @@ impl Meter {
             Meter::EdgeOriginBytes => "edge_origin_bytes",
             Meter::EdgeFunctions => "edge_functions",
             Meter::EdgeLogLines => "edge_log_lines",
+            Meter::QueueRequests => "queue_requests",
+            Meter::QueueOperations => "queue_operations",
+            Meter::TableWrites => "table_writes",
+            Meter::TableReads => "table_reads",
+            Meter::SchedulerRuns => "scheduler_runs",
+            Meter::WorkflowEvents => "workflow_events",
+            Meter::WorkflowBytes => "workflow_bytes",
+            Meter::WorkflowStorageMbH => "workflow_storage_mb_h",
         }
     }
 }
@@ -148,6 +186,10 @@ pub fn egress_gb(region: &str) -> f64 {
 pub const SAME_REGION_PUBLIC_GB: f64 = 0.01;
 /// Out of us-east-1 or us-west-1 to another region, per GB.
 pub const INTER_REGION_GB: f64 = 0.02;
+/// SQS standard queues, per request (64 KB of payload), past the free million a month.
+pub const SQS_REQUEST: f64 = 0.40 / 1e6;
+/// EventBridge Scheduler, per run, past the free 14 million a month.
+pub const SCHEDULER_RUN: f64 = 1.00 / 1e6;
 /// KMS, per request.
 pub const KMS_REQUEST: f64 = 0.03 / 10_000.0;
 /// Lambda's scratch disk past the first 512 MB, per GB-second.
@@ -344,6 +386,13 @@ pub fn unit_price(meter: Meter, region: &str, zone: Option<Zone>) -> f64 {
         Meter::EdgeOriginBytes => zone.map_or_else(cloudfront_dearest, cloudfront).2 / GB,
         Meter::EdgeFunctions => CLOUDFRONT_FUNCTION,
         Meter::EdgeLogLines => CLOUDFRONT_LOG_LINE + KINESIS_PUT_UNIT,
+        Meter::QueueRequests => SQS_REQUEST,
+        Meter::QueueOperations => 0.0,
+        Meter::TableWrites => DYNAMODB_WRITE_UNIT,
+        Meter::TableReads => DYNAMODB_READ_UNIT,
+        Meter::SchedulerRuns => SCHEDULER_RUN,
+        Meter::WorkflowEvents | Meter::WorkflowBytes => 0.0,
+        Meter::WorkflowStorageMbH => DYNAMODB_GB_MONTH / 1000.0 / 730.0,
     }
 }
 

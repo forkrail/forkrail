@@ -546,6 +546,7 @@ pub fn write(beacon: &Beacon, visitor: u64, agent: Agent, place: &Place) {
         total_ms = place.total_ms,
         "web event"
     );
+    crate::drains::web_event(beacon, visitor, &agent, place);
 }
 
 #[cfg(test)]

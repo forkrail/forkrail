@@ -43,9 +43,11 @@ LEASE_KEY=state/spend/edge-stream.json
 YES="${YES:-0}"
 TAG_KEY=Project
 TAG_VALUE=forkrail
-# The fields the router reads, as crates/router/src/edge_stream.rs FIELDS has them. CloudFront
-# writes them in its own documented order whatever order they are given in.
-FIELDS=(timestamp sc-status sc-bytes cs-protocol cs-host cs-bytes x-edge-location x-edge-response-result-type x-edge-result-type x-edge-detailed-result-type c-country origin-fbl)
+# The fields the router reads, as crates/router/src/edge_stream.rs FIELDS_TTFB has them (with
+# time-to-first-byte, for the dashboard's CDN page; routers from 0.3.0 read lines with or without
+# it, so upgrade them before setting this). CloudFront writes them in its own documented order
+# whatever order they are given in.
+FIELDS=(timestamp time-to-first-byte sc-status sc-bytes cs-protocol cs-host cs-bytes x-edge-location x-edge-response-result-type x-edge-result-type x-edge-detailed-result-type c-country origin-fbl)
 
 WORK="$(mktemp -d)"
 chmod 700 "$WORK"

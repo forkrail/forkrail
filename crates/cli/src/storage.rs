@@ -12,8 +12,9 @@
 //! their files) and deletes it when told to.
 //!
 //! Static files (`static/` in every region's bucket) are named by content alone and shared between
-//! projects and deployments: a file, a manifest, a routing program, a table of bulk redirects or
-//! a firewall configuration goes only when nothing names it any more. `forkrail sweep` (of the whole
+//! projects and deployments: a file, a manifest, a routing program, a table of bulk redirects, a
+//! firewall configuration, image settings or a Next.js build's config for the router goes only when
+//! nothing names it any more. `forkrail sweep` (of the whole
 //! install) works that out from every kept deployment, the routing table and every kept version of
 //! projects' redirects, rules and firewalls, and leaves `static/` alone while a deployment is being
 //! made: a deploy skips uploading files the bucket already has.
@@ -451,6 +452,11 @@ enum StaticKind {
     Rules,
     Redirects,
     Firewall,
+    /// Image Optimization settings (`static/images/<id>.json`).
+    Images,
+    /// A Next.js build's config for the router (`static/next/<id>.json`). A deployment's cache seed
+    /// (`static/next-seed/<deployment>/`) isn't one: it's that deployment's own, gone with it.
+    Next,
 }
 
 impl StaticKind {
@@ -461,6 +467,8 @@ impl StaticKind {
             StaticKind::Rules => "routing programs",
             StaticKind::Redirects => "bulk redirects",
             StaticKind::Firewall => "firewall configurations",
+            StaticKind::Images => "image settings",
+            StaticKind::Next => "Next.js router configs",
         }
     }
 }
@@ -478,6 +486,10 @@ fn static_kind(key: &str) -> Option<(StaticKind, &str)> {
         (StaticKind::Rules, id)
     } else if let Some(id) = rest.strip_prefix("firewall/").and_then(|r| r.strip_suffix(".json")) {
         (StaticKind::Firewall, id)
+    } else if let Some(id) = rest.strip_prefix("images/").and_then(|r| r.strip_suffix(".json")) {
+        (StaticKind::Images, id)
+    } else if let Some(id) = rest.strip_prefix("next/").and_then(|r| r.strip_suffix(".json")) {
+        (StaticKind::Next, id)
     } else if let Some(id) = rest.strip_prefix("redirects/") {
         (StaticKind::Redirects, id)
     } else {
@@ -489,8 +501,8 @@ fn static_kind(key: &str) -> Option<(StaticKind, &str)> {
 /// Everything under `static/` that something names, by kind and id.
 type StaticUse = BTreeSet<(StaticKind, String)>;
 
-/// What under `static/` is in use: kept deployments' manifests and programs (and the bulk
-/// redirects a program names), the routing table's, the firewalls', every kept version of a
+/// What under `static/` is in use: kept deployments' manifests, programs (and the bulk redirects a
+/// program names), image settings and Next.js configs, the routing table's, the firewalls', every kept version of a
 /// project's redirects, rules and firewall, and every file a manifest in use lists. A manifest or
 /// program that something names but can't be read stops the sweep: what it uses is then unknown.
 async fn static_in_use(ctx: &Ctx, records: &[DeploymentRecord]) -> Result<StaticUse> {
@@ -500,11 +512,15 @@ async fn static_in_use(ctx: &Ctx, records: &[DeploymentRecord]) -> Result<Static
     for r in records {
         manifests.extend(r.static_files.clone());
         programs.extend(r.rules.clone());
+        used.extend(r.images.iter().map(|id| (StaticKind::Images, id.clone())));
+        used.extend(r.next_router.iter().map(|n| (StaticKind::Next, n.config.clone())));
     }
     let routes: Routes = ctx.store.get_value(ROUTES_KEY).await?.unwrap_or_default();
     for d in routes.deployments.values() {
         manifests.extend(d.static_files.clone());
         programs.extend(d.rules.clone());
+        used.extend(d.images.iter().map(|id| (StaticKind::Images, id.clone())));
+        used.extend(d.next.iter().map(|n| (StaticKind::Next, n.config.clone())));
     }
     used.extend(routes.firewall.iter().map(|id| (StaticKind::Firewall, id.clone())));
     for p in routes.projects.values() {
@@ -664,10 +680,19 @@ mod tests {
             object(&format!("static/firewall/{m}.json"), 9_000),
             object("static/notes.txt", 9_000),
             object(&format!("static/rules/{a}.json"), 9_000),
+            object(&forkrail_common::next::config_key(&a), 9_000),
+            object(&forkrail_common::next::config_key(&b), 9_000),
+            object(&forkrail_common::next::config_key(&m), 30),
+            object(&forkrail_common::statics::images_key(&a), 9_000),
+            object(&forkrail_common::statics::images_key(&b), 9_000),
+            // A deployment's cache seed is its own, and goes with it (nextseed.rs).
+            object("static/next-seed/shop-1a2b3c4d/index.json", 9_000),
         ];
-        let used: StaticUse = [(StaticKind::File, a.clone()), (StaticKind::Manifest, m.clone()), (StaticKind::Rules, a.clone())].into();
+        let used: StaticUse =
+            [(StaticKind::File, a.clone()), (StaticKind::Manifest, m.clone()), (StaticKind::Rules, a.clone()), (StaticKind::Next, a.clone()), (StaticKind::Images, a.clone())].into();
         let left: Vec<String> = static_leftovers(&stored, &used, now).iter().map(|o| o.key.clone()).collect();
-        assert_eq!(left, [format!("static/{b}"), format!("static/{b}.gz"), format!("static/firewall/{m}.json")]);
+        let unused = [format!("static/{b}"), format!("static/{b}.gz"), format!("static/firewall/{m}.json"), format!("static/next/{b}.json"), format!("static/images/{b}.json")];
+        assert_eq!(left, unused);
         assert_eq!(static_kind(&format!("static/redirects/{a}")), Some((StaticKind::Redirects, a.as_str())));
         assert_eq!(static_kind("static/manifests/short.json"), None);
         assert_eq!((size(512 << 10), size(3 << 20), size(5 << 30)), ("512 KB".to_owned(), "3.0 MB".to_owned(), "5.00 GB".to_owned()));

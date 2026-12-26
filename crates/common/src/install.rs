@@ -308,6 +308,17 @@ impl Install {
         format!("https://sqs.{}.{domain}/{}/{}", self.home_region, self.account, crate::schedules::QUEUE)
     }
 
+    /// The line apps' queue messages wait on (`crate::queue::LINE`), in the home region.
+    pub fn queue_url(&self) -> String {
+        let domain = if self.partition == "aws-cn" { "amazonaws.com.cn" } else { "amazonaws.com" };
+        format!("https://sqs.{}.{domain}/{}/{}", self.home_region, self.account, crate::queue::LINE)
+    }
+
+    /// The bucket that holds large queue messages and those given up on (deploy/install/queues.yaml).
+    pub fn queue_bucket(&self) -> String {
+        format!("{}-{}-{}", crate::queue::LINE, self.account, self.home_region)
+    }
+
     /// The queue events go to (`EVENTS_QUEUE`), in the home region.
     pub fn events_queue_url(&self) -> String {
         let domain = if self.partition == "aws-cn" { "amazonaws.com.cn" } else { "amazonaws.com" };

@@ -328,28 +328,40 @@ fn tail(lines: &VecDeque<(Stream, String)>) -> Vec<String> {
     kept[kept.len().saturating_sub(TAIL_LINES)..].iter().map(|l| (*l).to_owned()).collect()
 }
 
+/// The host in a deployment's URL.
+fn host_of(url: &str) -> &str {
+    url.split_once("://").map_or(url, |(_, rest)| rest).split('/').next().unwrap_or("")
+}
+
+/// Whether a production deployment with `urls`, as its record lists its hosts, went live as it was
+/// published: production's domain is among them. It isn't with `--skip-domain`, "Auto-assign custom
+/// domains" off, or the dashboard's while forkrail was upgraded (install/upgrade.rs `dashboard_taken`).
+pub fn went_live(project: &str, urls: &[String]) -> bool {
+    let production = format!("{project}.");
+    urls.iter().skip(1).any(|url| host_of(url).starts_with(&production))
+}
+
 /// A deployment's URLs as the terminal names them, the one people visit first: production's own
-/// domain for a production deployment that has it, else the deployment's own address. A host is
-/// told by its name: `<project>.<base>` is production's, `<project>-git-<branch>.<base>` a branch's,
-/// and the first is the deployment's own (`deploy::hosts_for`).
+/// domain for a production deployment that has it, else the deployment's own address, which is only
+/// "Ready" for a production one that didn't go live. A host is told by its name: `<project>.<base>`
+/// is production's, `<project>-git-<branch>.<base>` a branch's, and the first is the deployment's own
+/// (`deploy::hosts_for`).
 fn name_urls(project: &str, target: Option<Target>, urls: &[String]) -> Vec<(&'static str, String)> {
-    let host = |url: &str| url.split_once("://").map_or(url, |(_, rest)| rest).split('/').next().unwrap_or("").to_owned();
     let production = format!("{project}.");
     let branch = format!("{project}{}", crate::deploy::BRANCH_INFIX);
     let mut named: Vec<(&'static str, String)> = urls
         .iter()
         .enumerate()
         .map(|(i, url)| {
-            let host = host(url);
+            let host = host_of(url);
             let what = if i > 0 && host.starts_with(&production) {
                 "Production"
             } else if i > 0 && host.starts_with(&branch) {
                 "Branch"
             } else {
                 match target {
-                    Some(Target::Production) => "Production",
                     Some(Target::Preview) => "Preview",
-                    None => "Ready",
+                    Some(Target::Production) | None => "Ready",
                 }
             };
             (what, url.clone())
@@ -529,8 +541,9 @@ mod tests {
         let branch = "https://shop-git-feature-logs.example.com".to_owned();
         assert_eq!(name_urls("shop", Some(Target::Production), &[own.clone(), live.clone()]), [("Production", live.clone()), ("Deployment", own.clone())]);
         // --skip-domain: production's domain stays where it was.
-        assert_eq!(name_urls("shop", Some(Target::Production), std::slice::from_ref(&own)), [("Production", own.clone())]);
+        assert_eq!(name_urls("shop", Some(Target::Production), std::slice::from_ref(&own)), [("Ready", own.clone())]);
         assert_eq!(name_urls("shop", Some(Target::Preview), &[own.clone(), branch.clone()]), [("Preview", own.clone()), ("Branch", branch)]);
+        assert!(went_live("shop", &[own.clone(), live]) && !went_live("shop", std::slice::from_ref(&own)));
         assert_eq!(name_urls("shop", None, std::slice::from_ref(&own)), [("Ready", own)]);
         // A project whose name starts another's isn't taken for it.
         let other = "https://shop-api-ffff0000.example.com".to_owned();

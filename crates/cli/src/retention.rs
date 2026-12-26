@@ -344,6 +344,8 @@ pub enum Exception {
     ActiveBranch,
     /// Among the 10 newest that failed or were canceled.
     NewestFailed,
+    /// Workflow runs still wait on it: they go on where they started.
+    WorkflowRuns,
 }
 
 impl Exception {
@@ -359,6 +361,7 @@ impl Exception {
             Exception::CustomDomain => "a preview with a custom domain",
             Exception::ActiveBranch => "the latest preview of a branch that still exists",
             Exception::NewestFailed => "among the 10 newest that failed or were canceled",
+            Exception::WorkflowRuns => "workflow runs are waiting on it",
         }
     }
 }
@@ -387,6 +390,8 @@ pub struct Decision {
 pub struct Facts<'a> {
     pub routes: &'a Routes,
     pub base_domain: &'a str,
+    /// Deployments workflow runs still wait on (`crate::workflows::waiting_on`).
+    pub waiting: &'a BTreeSet<String>,
 }
 
 /// When a deployment was made, Unix seconds; one without a date counts as the oldest.
@@ -439,6 +444,9 @@ pub fn plan(p: &Project, facts: &Facts, periods: &Periods, now: u64) -> Vec<Deci
     }
     if let Some(id) = &p.production {
         add(id, Exception::Production, &mut keep);
+    }
+    for d in p.deployments.iter().filter(|d| facts.waiting.contains(&d.id)) {
+        add(&d.id, Exception::WorkflowRuns, &mut keep);
     }
     // What the routing table points at it, besides its own address.
     let production_host = format!("{}.{}", p.name, facts.base_domain);
@@ -544,16 +552,18 @@ pub async fn view(ctx: &Ctx, project: &str, proposed: Option<&PolicyChange>) -> 
     let install = install_policy(ctx).await?.default;
     let routes = ctx.store.get_value::<Routes>(ROUTES_KEY).await?.unwrap_or_default();
     let settings = ctx.store.settings().await?;
-    Ok(view_of(&p, &install, &routes, &settings.base_domain, proposed, now()))
+    // A view without them only says less; the sweep never deletes without them.
+    let waiting = crate::workflows::waiting_on(ctx, project).await.unwrap_or_default();
+    Ok(view_of(&p, &install, &routes, &settings.base_domain, &waiting, proposed, now()))
 }
 
-fn view_of(p: &Project, install: &Policy, routes: &Routes, base_domain: &str, proposed: Option<&PolicyChange>, now: u64) -> ProjectView {
+fn view_of(p: &Project, install: &Policy, routes: &Routes, base_domain: &str, waiting: &BTreeSet<String>, proposed: Option<&PolicyChange>, now: u64) -> ProjectView {
     let own = match proposed {
         Some(change) => p.retention.changed(change),
         None => p.retention.clone(),
     };
     let periods = own.over(install).periods();
-    let deployments = plan(p, &Facts { routes, base_domain }, &periods, now);
+    let deployments = plan(p, &Facts { routes, base_domain, waiting }, &periods, now);
     let mut deleted = p.deleted.clone();
     deleted.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
     ProjectView { project: p.name.clone(), own, install: install.clone(), periods, deployments, deleted, proposed: proposed.is_some() }
@@ -678,7 +688,8 @@ async fn sweep_with(ctx: &Ctx, project: &str, install: &Policy, base_domain: &st
     let routes = ctx.store.get_value::<Routes>(ROUTES_KEY).await?.unwrap_or_default();
     let now = now();
     let periods = p.retention.over(install).periods();
-    let first = plan(&p, &Facts { routes: &routes, base_domain }, &periods, now);
+    let waiting = crate::workflows::waiting_on(ctx, project).await?;
+    let first = plan(&p, &Facts { routes: &routes, base_domain, waiting: &waiting }, &periods, now);
     let doomed: Vec<String> = first.iter().filter(|d| d.delete).map(|d| d.id.clone()).collect();
     let due: Vec<String> = p.deleted.iter().filter(|t| t.until_secs() <= now).map(|t| t.id.clone()).collect();
     let mut out = Swept { project: project.to_owned(), dry_run, ..Default::default() };
@@ -692,7 +703,7 @@ async fn sweep_with(ctx: &Ctx, project: &str, install: &Policy, base_domain: &st
         // production, or newer, meanwhile goes.
         let ids = doomed.clone();
         out.deleted = trash_with(ctx, project, &ids, |fresh| {
-            let still: Vec<Decision> = plan(fresh, &Facts { routes: &routes, base_domain }, &fresh.retention.over(install).periods(), now);
+            let still: Vec<Decision> = plan(fresh, &Facts { routes: &routes, base_domain, waiting: &waiting }, &fresh.retention.over(install).periods(), now);
             let again: BTreeSet<&str> = still.iter().filter(|d| d.delete).map(|d| d.id.as_str()).collect();
             // All or none: the ids asked for must all still go, else this write is skipped.
             ids.iter().all(|id| again.contains(id.as_str())).then(|| Removal {
@@ -1139,7 +1150,8 @@ async fn install_view(ctx: &Ctx, change: Option<&PolicyChange>, reset: bool) -> 
         let now = now();
         for key in ctx.store.list(forkrail_common::install::PROJECTS_PREFIX).await? {
             let Some(p) = ctx.store.get_value::<Project>(&key).await? else { continue };
-            let decisions = plan(&p, &Facts { routes: &routes, base_domain: &settings.base_domain }, &p.retention.over(&default).periods(), now);
+            let waiting = crate::workflows::waiting_on(ctx, &p.name).await.unwrap_or_default();
+            let decisions = plan(&p, &Facts { routes: &routes, base_domain: &settings.base_domain, waiting: &waiting }, &p.retention.over(&default).periods(), now);
             view.projects.push(ProjectDoomed {
                 project: p.name.clone(),
                 own: !p.retention.is_empty(),
@@ -1281,7 +1293,7 @@ mod tests {
     }
 
     fn decide(p: &Project, routes: &Routes) -> BTreeMap<String, Decision> {
-        plan(p, &Facts { routes, base_domain: BASE }, &Policy::default().periods(), NOW).into_iter().map(|d| (d.id.clone(), d)).collect()
+        plan(p, &Facts { routes, base_domain: BASE, waiting: &BTreeSet::new() }, &Policy::default().periods(), NOW).into_iter().map(|d| (d.id.clone(), d)).collect()
     }
 
     fn doomed(p: &Project, routes: &Routes) -> BTreeSet<String> {
@@ -1476,6 +1488,18 @@ mod tests {
     }
 
     #[test]
+    fn a_deployment_workflow_runs_wait_on_stays() {
+        let mut list = old("pv", Target::Preview, Status::Ready, 30);
+        list.push(summary("b", Target::Preview, Status::Building, 0));
+        let p = project(list);
+        let routes = Routes::default();
+        let waiting: BTreeSet<String> = ["pv29".to_owned(), "elsewhere".to_owned()].into();
+        let d: BTreeMap<String, Decision> = plan(&p, &Facts { routes: &routes, base_domain: BASE, waiting: &waiting }, &Policy::default().periods(), NOW).into_iter().map(|d| (d.id.clone(), d)).collect();
+        assert!(!d["pv29"].delete && d["pv29"].kept_by == [Exception::WorkflowRuns], "{:?}", d["pv29"]);
+        assert!(d["pv28"].delete);
+    }
+
+    #[test]
     fn periods_are_per_state() {
         let mut list = vec![
             summary("c", Target::Preview, Status::Canceled, 8),
@@ -1492,7 +1516,7 @@ mod tests {
         let routes = Routes::default();
         let week = |c, e, v, r| Policy { canceled: c, errored: e, preview: v, production: r }.periods();
         let gone = |periods: Periods| -> BTreeSet<String> {
-            plan(&p, &Facts { routes: &routes, base_domain: BASE }, &periods, NOW).into_iter().filter(|d| d.delete && d.id.len() == 1).map(|d| d.id).collect()
+            plan(&p, &Facts { routes: &routes, base_domain: BASE, waiting: &BTreeSet::new() }, &periods, NOW).into_iter().filter(|d| d.delete && d.id.len() == 1).map(|d| d.id).collect()
         };
         let w = Some(Period::Days(7));
         assert_eq!(gone(week(w, None, None, None)), ["c".to_string()].into());
@@ -1628,10 +1652,10 @@ mod tests {
     fn a_view_marks_a_proposal() {
         let p = project(old("pv", Target::Preview, Status::Ready, 25));
         let routes = Routes::default();
-        let saved = view_of(&p, &Policy::default(), &routes, BASE, None, NOW);
+        let saved = view_of(&p, &Policy::default(), &routes, BASE, &BTreeSet::new(), None, NOW);
         assert_eq!(saved.doomed().len(), 5);
         let change = PolicyChange { preview: Some(Some(Period::Unlimited)), ..Default::default() };
-        let proposed = view_of(&p, &Policy::default(), &routes, BASE, Some(&change), NOW);
+        let proposed = view_of(&p, &Policy::default(), &routes, BASE, &BTreeSet::new(), Some(&change), NOW);
         assert!(proposed.proposed);
         assert!(proposed.doomed().is_empty());
     }

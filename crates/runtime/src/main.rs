@@ -19,11 +19,14 @@ mod modulepack;
 mod net;
 mod nextcache;
 mod ownhosts;
+mod edgeconfig;
 mod purge;
+mod queue;
 mod rolekeys;
 mod app;
 mod tls;
 mod userenv;
+mod websocket;
 mod worker;
 
 use std::sync::{Arc, OnceLock};
@@ -39,7 +42,7 @@ use crate::app::Supervisor;
 use crate::worker::App;
 
 /// Lambda's maximum function timeout, used as the deadline in local mode.
-const LOCAL_TIMEOUT: Duration = Duration::from_secs(900);
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(1800);
 
 static ENV_ID: OnceLock<String> = OnceLock::new();
 static INVOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -96,7 +99,9 @@ async fn run(cache: Option<livecache::Asked>) -> Result<(), Error> {
     // Before the app starts, which is told where the listeners are.
     egress::start();
     purge::start();
+    queue::start();
     nextcache::start();
+    edgeconfig::start();
     let supervisor = app::Config::from_env().map(|config| Arc::new(Supervisor::new(config)));
     if let Some(supervisor) = &supervisor {
         // Start the app during init, so the first invocation finds it ready. If it fails,

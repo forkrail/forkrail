@@ -127,6 +127,9 @@ pub struct Spec {
     pub bulk_redirects: Option<String>,
     /// `crons` and `schedules`: requests made to the production deployment on a cron expression.
     pub schedules: Vec<Schedule>,
+    /// `functions`' queue triggers (`experimentalTriggers`): routes the deployment's queue messages
+    /// are posted to (`forkrail_common::queue`).
+    pub queues: Vec<forkrail_common::queue::Consumer>,
     /// The backend preset that found the entry, if one did.
     pub backend: Option<Backend>,
     /// The version of its language the function runs (Python, Node), and its Lambda runtime. None
@@ -211,7 +214,7 @@ const BACKEND_KEYS: [&str; 6] = ["builds", "functions", "fluid", "framework", "i
 /// Per-file functions beside a site: a site's keys, and the functions' settings.
 const FUNCTIONS_KEYS: [&str; 6] = ["functions", "fluid", "framework", "buildCommand", "installCommand", "outputDirectory"];
 const STATIC_KEYS: [&str; 4] = ["framework", "buildCommand", "installCommand", "outputDirectory"];
-const FUNCTION_KEYS: [&str; 2] = ["memory", "maxDuration"];
+const FUNCTION_KEYS: [&str; 3] = ["memory", "maxDuration", "experimentalTriggers"];
 /// Keys of projects with a function: schedules.
 const SCHEDULE_KEYS: [&str; 2] = ["crons", "schedules"];
 /// Keys of Vercel's that a later part of forkrail brings, and what to tell the user meanwhile.
@@ -488,8 +491,33 @@ pub fn read_as(dir: &Path, preset: Option<&str>) -> Result<Spec> {
     if let Some(top) = spec.config.as_ref().and_then(Value::as_object) {
         spec.bulk_redirects = bulk_path(top)?;
         spec.schedules = schedules(top)?;
+        spec.queues = queues(top)?;
     }
     Ok(spec)
+}
+
+/// `functions`' queue triggers: `{ "app/api/queue/route.ts": { "experimentalTriggers": [{ "type":
+/// "queue/v2beta", "topic": … }] } }`, each a consumer at the route its file serves, named as
+/// Vercel names it (`forkrail_common::queue`). A file with triggers must be one file, not a
+/// pattern: its name is the consumer group's.
+pub fn queues(top: &Map<String, Value>) -> Result<Vec<forkrail_common::queue::Consumer>> {
+    use forkrail_common::queue;
+    let mut out = Vec::new();
+    let Some(functions) = top.get("functions").and_then(Value::as_object) else { return Ok(out) };
+    for (file, settings) in functions {
+        let Some(triggers) = settings.get("experimentalTriggers") else { continue };
+        if file.contains(['*', '?', '[', '{']) {
+            bail!("functions.{file}.experimentalTriggers: triggers go on one file, not a pattern (its name is the consumer's)");
+        }
+        let file = file.trim_start_matches("./");
+        let (found, skipped) = queue::consumers_of(triggers, file, &queue::path_of_file(file)).map_err(|e| anyhow::anyhow!("functions.{e}"))?;
+        if let Some(kind) = skipped.first() {
+            bail!("functions.{file}.experimentalTriggers: `{kind}` triggers aren't run; forkrail runs `{}` (Vercel Queues)", queue::TRIGGER_TYPE);
+        }
+        out.extend(found);
+    }
+    queue::check(&out).map_err(anyhow::Error::msg)?;
+    Ok(out)
 }
 
 /// `crons` (`[{ "path", "schedule" }]`, GET, UTC) and `schedules` (`{ name: { "schedule", "path",
@@ -859,7 +887,7 @@ fn functions_spec(dir: &Path, backend: Backend, mut site: Framework, config: Opt
                 let Some(value) = value.as_object().filter(|v| !v.is_empty()) else { bail!("functions.{pattern} must be an object with at least one setting") };
                 for (key, v) in value {
                     match key.as_str() {
-                        "memory" | "maxDuration" | "includeFiles" | "excludeFiles" | "runtime" => {}
+                        "memory" | "maxDuration" | "includeFiles" | "excludeFiles" | "runtime" | "experimentalTriggers" => {}
                         "architecture" if v == "arm64" => {}
                         "architecture" => bail!("functions.{pattern}.architecture: forkrail runs functions on arm64"),
                         _ => bail!("functions.{pattern}.{key} isn't supported yet"),
@@ -971,6 +999,7 @@ fn functions_spec(dir: &Path, backend: Backend, mut site: Framework, config: Opt
         public: None,
         bulk_redirects: None,
         schedules: Vec::new(),
+        queues: Vec::new(),
         backend: Some(backend),
         version: None,
         functions: settings,
@@ -1028,6 +1057,7 @@ fn backend_spec(dir: &Path, backend: Backend, config: Option<Value>) -> Result<S
         public,
         bulk_redirects: None,
         schedules: Vec::new(),
+        queues: Vec::new(),
         backend: Some(backend),
         version: None,
         functions: Vec::new(),
@@ -1158,6 +1188,7 @@ fn framework_spec(framework: Framework, config: Option<Value>) -> Result<Spec> {
         public: None,
         bulk_redirects: None,
         schedules: Vec::new(),
+        queues: Vec::new(),
         backend: None,
         version: None,
         functions: Vec::new(),
@@ -1215,6 +1246,7 @@ fn static_spec(framework: Framework, config: Option<Value>) -> Result<Spec> {
         public: None,
         bulk_redirects: None,
         schedules: Vec::new(),
+        queues: Vec::new(),
         backend: None,
         version: None,
         functions: Vec::new(),
@@ -1240,6 +1272,7 @@ pub fn detect(exists: impl Fn(&str) -> bool) -> Result<Spec> {
                 public: None,
                 bulk_redirects: None,
                 schedules: Vec::new(),
+                queues: Vec::new(),
                 backend: None,
                 version: None,
                 functions: Vec::new(),
@@ -1254,6 +1287,7 @@ pub fn parse(text: &str, exists: impl Fn(&str) -> bool) -> Result<Spec> {
     let mut spec = parse_config(serde_json::from_str(text).context("not valid JSON")?, exists)?;
     if let Some(top) = spec.config.as_ref().and_then(Value::as_object) {
         spec.schedules = schedules(top)?;
+        spec.queues = queues(top)?;
     }
     Ok(spec)
 }
@@ -1288,7 +1322,7 @@ fn parse_config(config: Value, exists: impl Fn(&str) -> bool) -> Result<Spec> {
             entry.rsplit_once('.').map_or(entry.as_str(), |(stem, _)| stem)
         ));
     }
-    Ok(Spec { entry, language, memory_mb, max_duration_s, concurrent, warnings, config: Some(config), framework: None, ignore_command, routing, public: None, bulk_redirects: None, schedules: Vec::new(), backend: None, version: None, functions: Vec::new(), floor: None })
+    Ok(Spec { entry, language, memory_mb, max_duration_s, concurrent, warnings, config: Some(config), framework: None, ignore_command, routing, public: None, bulk_redirects: None, schedules: Vec::new(), queues: Vec::new(), backend: None, version: None, functions: Vec::new(), floor: None })
 }
 
 /// The memory, maxDuration and `fluid` a `vercel.json` that was accepted when a deployment was built
@@ -1398,6 +1432,28 @@ mod tests {
             std::fs::write(path, text).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn queue_triggers() {
+        let top: Map<String, Value> = serde_json::from_str(
+            r#"{"functions": {
+                "app/api/orders/route.ts": {"experimentalTriggers": [{"type": "queue/v2beta", "topic": "orders", "maxConcurrency": 3}]},
+                "api/**/*.ts": {"memory": 1024}
+            }}"#,
+        )
+        .unwrap();
+        let q = queues(&top).unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!((q[0].path.as_str(), q[0].group.as_str(), q[0].file.as_str(), q[0].max_concurrency), ("/api/orders", "app_Sapi_Sorders_Sroute_Dts", "app/api/orders/route.ts", Some(3)));
+        let pattern: Map<String, Value> = serde_json::from_str(r#"{"functions": {"api/*.ts": {"experimentalTriggers": [{"type": "queue/v2beta", "topic": "a"}]}}}"#).unwrap();
+        assert!(queues(&pattern).unwrap_err().to_string().contains("not a pattern"));
+        let other: Map<String, Value> = serde_json::from_str(r#"{"functions": {"api/a.ts": {"experimentalTriggers": [{"type": "queue/v1beta", "topic": "a"}]}}}"#).unwrap();
+        assert!(queues(&other).unwrap_err().to_string().contains("queue/v1beta"));
+        // A single-function API takes the key too.
+        let spec = parse(r#"{"functions": {"api/main.py": {"experimentalTriggers": [{"type": "queue/v2beta", "topic": "t"}]}}}"#, |_| true).unwrap();
+        assert_eq!(spec.queues.len(), 1);
+        assert_eq!(spec.queues[0].path, "/api/main.py");
     }
 
     #[test]

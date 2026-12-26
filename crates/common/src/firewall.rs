@@ -88,11 +88,14 @@ pub struct Config {
     /// The hosted plan's managed rulesets; empty in the open-source install, and kept as written.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub managed_rules: BTreeMap<String, serde_json::Value>,
+    /// Groups of the custom rules, like folders (`crate::rule_groups`); the routers ignore them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<crate::rule_groups::RuleGroup>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { firewall_enabled: true, rules: Vec::new(), ips: Vec::new(), lists: BTreeMap::new(), managed_rules: BTreeMap::new() }
+        Self { firewall_enabled: true, rules: Vec::new(), ips: Vec::new(), lists: BTreeMap::new(), managed_rules: BTreeMap::new(), groups: Vec::new() }
     }
 }
 
@@ -116,6 +119,9 @@ pub struct Rule {
     pub active: bool,
     pub condition_group: Vec<Group>,
     pub action: RuleAction,
+    /// The id of the group it's in, if any (`crate::rule_groups`); the routers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -857,11 +863,13 @@ fn valid_list_name(name: &str) -> bool {
 impl Config {
     /// Check it as the routers will run it.
     pub fn validate(&self) -> Result<(), String> {
+        crate::rule_groups::validate(self)?;
         Firewall::new(self).map(|_| ())
     }
 
     /// Give every rule, IP block and system bypass without an id one.
     pub fn assign_ids(&mut self) {
+        crate::rule_groups::assign_ids(&mut self.groups);
         for r in &mut self.rules {
             if r.id.is_empty() {
                 r.id = format!("rule_{}", crate::random_hex(6));
@@ -1033,19 +1041,29 @@ impl Firewall {
     /// - A rate limit and a log: no. A limit counts what reaches the routers, and an answer
     ///   given from a kept copy never does.
     pub fn tells_visitors_apart(&self, req: &Request) -> bool {
+        self.apart(req, false) == Apart::Yes
+    }
+
+    /// [`Firewall::tells_visitors_apart`], for a configuration that rules run after unless its
+    /// bypass skips them (the default rules after a project's own: the router's
+    /// `default_rules.rs`). `some_skip`: whether some visitors of the URL already skip
+    /// this configuration's rules while others don't (a bypass before it). When it tells no one
+    /// apart, it says which visitors of the URL go on to the rules after it.
+    pub fn apart(&self, req: &Request, some_skip: bool) -> Apart {
         let on_host = |which: fn(IpAction) -> bool| self.ips.entries.iter().any(|(_, scope, action)| which(*action) && scope.covers(req.host));
         if on_host(|a| matches!(a, IpAction::Deny | IpAction::Challenge)) {
-            return true;
+            return Apart::Yes;
         }
+        // Whether some visitors skip the rules from here on while others don't.
+        let mut some_skip = some_skip || on_host(|a| matches!(a, IpAction::Bypass));
+        let goes_on = |some_skip: bool| Apart::No(if some_skip { Next::Some } else { Next::Everyone });
         if !self.enabled {
-            return false;
+            return goes_on(some_skip);
         }
         if self.rules.iter().any(|rule| matches!(rule.then, Then::Deny(Some(_)) | Then::Challenge(Some(_)))) {
-            return true;
+            return Apart::Yes;
         }
         let facts = Facts::default();
-        // Whether some visitors skip the rules from here on while others don't.
-        let mut some_skip = on_host(|a| matches!(a, IpAction::Bypass));
         for rule in &self.rules {
             // Of the groups this URL can reach: whether one holds for every visitor, and whether
             // one holds for some only.
@@ -1071,19 +1089,19 @@ impl Firewall {
             match &rule.then {
                 Then::Log | Then::RateLimit(_) => {}
                 // Everyone skips what follows: nothing after it tells anyone apart.
-                Then::Bypass if everyone => return false,
+                Then::Bypass if everyone => return Apart::No(Next::Nobody),
                 Then::Bypass => some_skip = true,
-                Then::Challenge(_) => return true,
+                Then::Challenge(_) => return Apart::Yes,
                 Then::Deny(_) | Then::Redirect(..) => {
                     if some || some_skip {
-                        return true;
+                        return Apart::Yes;
                     }
                     // Every visitor is answered here, this one too.
-                    return false;
+                    return Apart::No(Next::Nobody);
                 }
             }
         }
-        false
+        goes_on(some_skip)
     }
 
     /// Judge `req`, counting it for rate limits in `limiter`.
@@ -1158,6 +1176,27 @@ impl Firewall {
             None => Verdict::allow(),
         }
     }
+}
+
+/// What a configuration comes to for every visitor asking for one URL
+/// ([`Firewall::apart`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Apart {
+    /// Another visitor of the URL could be answered differently.
+    Yes,
+    /// Every visitor is answered alike here; which of them go on to rules after it.
+    No(Next),
+}
+
+/// Which visitors of one URL a configuration leaves to the rules after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// Every one.
+    Everyone,
+    /// Some skip them (a bypass only some visitors get) and the others don't.
+    Some,
+    /// None: every one is answered here, or every one skips them.
+    Nobody,
 }
 
 impl Field {

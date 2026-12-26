@@ -57,7 +57,7 @@ LogsDirectory=forkrail
 # Large tables of bulk redirects, kept on disk and mapped rather than held in memory (statics.rs),
 # the verified crawlers' published ranges (bots.rs), pages (cache/disk.rs), and each deployment's
 # busiest hours, for keep-warm's auto across restarts (keepwarm.rs).
-StateDirectory=forkrail/redirects forkrail/bots forkrail/pages forkrail/keepwarm
+StateDirectory=forkrail/redirects forkrail/bots forkrail/pages forkrail/keepwarm forkrail/edge-config
 EnvironmentFile=/etc/forkrail/router.env
 # The binary push staged goes in place; without one (after a reboot, say), the latest build comes from S3.
 ExecStartPre=+/bin/sh -c 'if [ -f /opt/forkrail/forkrail-router.new ]; then mv -f /opt/forkrail/forkrail-router.new /opt/forkrail/forkrail-router; else /usr/bin/aws s3 --region @STATE_REGION@ cp --quiet s3://@BUCKET@/forkrail-router /opt/forkrail/forkrail-router; fi; chmod 755 /opt/forkrail/forkrail-router'

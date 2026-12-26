@@ -257,6 +257,7 @@ mod tests {
             egress: Vec::new(),
             rules: None,
             schedules: Vec::new(),
+            queues: Vec::new(),
             images: None,
             created: age_s.map(|a| NOW - a),
             skew_id: None,

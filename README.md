@@ -57,13 +57,18 @@ It's built for production from the start: routers in every region you choose wit
 | **The frameworks you use** | Next.js, SvelteKit, Astro, Nuxt, TanStack Start, React Router, Remix, Vite and static sites. FastAPI, Django, Flask, Express, Hono, Go and Rust APIs. |
 | **Fast cold starts** | Node APIs ship only the npm files they read, and production deployments get a code cache made at deploy, so a cold start loads and compiles less. |
 | **Concurrent compute** | One function instance serves many requests at once, so ten requests in flight are billed as one function, not ten. |
+| **WebSockets** | Functions take WebSocket connections as on Vercel: `ws`, Socket.IO, Hono, `upgradeWebSocket()` and FastAPI work unchanged. |
 | **Domains** | Add a domain and its certificate is issued and renewed for you. Redirects, wildcards and per-branch domains. |
 | **Logs** | Every request with everything your app printed for it. Search, filter and follow it live. |
 | **Observability** | Errors, durations and cold starts per route, the outside APIs your apps call, and how the cache is doing. |
 | **Web Analytics** | Cookieless page views and custom events. Apps that already use `@vercel/analytics` need no change. |
-| **Firewall** | Custom rules, rate limits, bot challenges, IP blocks and an attack mode. Vercel firewall rules import as they are. |
+| **Drains** | Send a project's logs or Web Analytics events to your own HTTPS endpoint within seconds, in Vercel's drain format and signed the same way, so existing receivers work unchanged. |
+| **Firewall** | Custom rules, rate limits, bot challenges, IP blocks and an attack mode. New projects start with rules that stop scans for secrets and server files. Vercel firewall rules import as they are. |
+| **Files and Edge Config** | File storage on your own S3 for apps that use `@vercel/blob`, and feature flags read from memory with `@vercel/edge-config`. Both packages work unchanged. |
+| **Databases** | Postgres, Redis and SQLite made in your own Neon, Supabase, Prisma, Upstash or Turso account, or any database you already run. Connect one and a project gets the env vars Vercel's integrations write. |
 | **Spend limits** | One monthly budget for the team and one per project. Owners hear at 50%, 75% and 100%, and a project at its limit pauses until you resume it. |
 | **Upgrades** | Upgrade from the dashboard or with `forkrail upgrade` while your apps keep serving, and go back with one click. Only releases signed with forkrail's key are taken. |
+| **Queues and workflows** | Vercel Queues and the Workflow SDK run as they are, with the messages and runs kept in your account. The dashboard shows each one, and can send a message again or cancel a run. |
 | **Everything else** | Cron jobs from `vercel.json`, encrypted environment variables per environment and branch, password-protected previews, and GitHub sign-in for your team. |
 
 ## Quickstart
@@ -115,7 +120,7 @@ forkrail rollback my-app    # back to the previous production deployment
 
 As with `vercel`, no command means deploy: `forkrail` is `forkrail deploy`, and `forkrail ~/code/other-app` deploys that folder.
 
-[docs/deploying.md](docs/deploying.md) covers domains, environment variables, logs, cron jobs, the firewall and spend limits.
+[docs/deploying.md](docs/deploying.md) covers domains, environment variables, logs, cron jobs, queues and workflows, the firewall and spend limits.
 
 ## Screenshots
 
@@ -138,9 +143,8 @@ As with `vercel`, no command means deploy: `forkrail` is `forkrail deploy`, and 
 
 ```mermaid
 flowchart LR
-  visitors([Visitors]) --> ga[Global Accelerator<br/>two static addresses]
-  ga --> r1[Router<br/>region A]
-  ga --> r2[Router<br/>region B]
+  visitors([Visitors]) --> r1[Router]
+  visitors -.-> r2[Router in another region<br/>optional]
   r1 <-->|HTTP/2 tunnel| f1[Your functions<br/>on Lambda]
   r2 <-->|HTTP/2 tunnel| f2[Your functions<br/>on Lambda]
   r1 --> s3[(Static files<br/>S3, private)]
@@ -149,7 +153,7 @@ flowchart LR
   dash[Dashboard] --> control[Control] --> f1
 ```
 
-- **Routers** are a single Rust program on small Graviton instances, one or more per region, behind AWS Global Accelerator. They terminate TLS, issue certificates, apply each project's routing rules, cache responses, run the firewall and write the request logs.
+- **Routers** are a single Rust program on small Graviton instances: one to start with, and more regions behind AWS Global Accelerator if you add them. They terminate TLS, issue certificates, apply each project's routing rules, cache responses, run the firewall and write the request logs.
 - **Functions** are your app, packaged as AWS Lambda functions. Each deployment is its own Lambda version, so rollbacks are instant and idle deployments cost nothing. A worker connects back to its router over HTTP/2 and takes requests over that link, which is how one worker serves many requests at once.
 - **Builds** run in a builder function in your account, with the same Linux, Node and Python your functions run on.
 - **The dashboard** is itself a forkrail project. Changes it makes (promote, roll back, settings) go through a control function that checks who asked.
@@ -157,7 +161,7 @@ flowchart LR
 
 ## What it costs
 
-The software is free and open source. In your AWS account, the parts that are always on (the routers, the database and the logs) start at roughly $130 a month, depending on how many regions you run. Everything else is usage at AWS's own prices, and the dashboard shows it item by item. Spend limits keep it within the budget you set.
+The software is free and open source. In your AWS account, the parts that are always on (the router, the log server, disks and addresses) cost about $55 a month. Routers in more regions add to that. Everything else is usage at AWS's own prices, and the dashboard shows it item by item. Spend limits keep it within the budget you set.
 
 ## What's in this repository
 

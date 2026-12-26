@@ -136,6 +136,9 @@ sed -n 's/^ *"\([a-z_]*\)": "\([^"]*\)",\{0,1\}$/\1 \2/p' "$DIR/manifest.json" |
     [ -e "$DIR/$file" ] || die "$DIR has no $file"
     ln -s "$DIR/$file" "$stage/forkrail-release-$version/$file"
   done
+# The folder's own time is the manifest's, so the same DIR packs to the same SHA-256 every time:
+# after a --dry-run, publishing finds its CLIs built already.
+touch -r "$DIR/manifest.json" "$stage/forkrail-release-$version"
 tar --no-xattrs -C "$stage" -chf "$OUT/forkrail-release-$version.tar" "forkrail-release-$version"
 sum "$OUT/forkrail-release-$version.tar"
 log "packed: $(tar -tf "$OUT/forkrail-release-$version.tar" | grep -c .) entries, $(du -h "$OUT/forkrail-release-$version.tar" | cut -f1)"

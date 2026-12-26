@@ -1,11 +1,16 @@
 //! Types and helpers shared by the router, the Lambda worker runtime and the CLI.
 
 pub mod codecache;
+pub mod default_rules;
 pub mod domains;
+pub mod drains;
+pub mod edge_config;
+pub mod files;
 #[cfg(feature = "envfile")]
 pub mod envfile;
 #[cfg(feature = "rules")]
 pub mod firewall;
+pub mod gather;
 #[cfg(feature = "images")]
 pub mod images;
 pub mod install;
@@ -16,13 +21,17 @@ pub mod next;
 pub mod nextcache;
 pub mod protection;
 pub mod purge;
+pub mod queue;
 pub mod regions;
 pub mod routes;
+#[cfg(feature = "rules")]
+pub mod rule_groups;
 #[cfg(feature = "rules")]
 pub mod rules;
 pub mod schedules;
 pub mod statics;
 pub mod unknown;
+pub mod websocket;
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -242,6 +251,16 @@ pub struct Preface {
     /// The worker's app is a Next.js server whose caches are the router's (`nextcache`): the router
     /// opens the cache stream on its tunnel. Older runtimes don't send the flag.
     pub cache: bool,
+    /// The worker keeps Edge Config stores for its app (`edge_config`): the router names the
+    /// versions in force on each request. Older runtimes don't send the flag.
+    pub config: bool,
+    /// The worker takes WebSockets (`websocket`): one extended CONNECT stream per socket. Older
+    /// runtimes don't send the flag, and their deployments' upgrade requests go to the app as
+    /// plain requests, as before.
+    pub sockets: bool,
+    /// How long the invocation has until Lambda's deadline, in ms, as the tunnel came up. Older
+    /// runtimes don't send it.
+    pub left_ms: Option<u64>,
 }
 
 /// Preface feature flag: the worker streams the app's output.
@@ -250,6 +269,12 @@ const FEATURE_LOGS: &str = "logs";
 const FEATURE_ENV: &str = "env=";
 /// Preface feature flag: the worker's app uses the router as Next.js's shared cache.
 const FEATURE_CACHE: &str = "cache";
+/// Preface feature flag: the worker keeps Edge Config stores for its app.
+const FEATURE_CONFIG: &str = "config";
+/// Preface feature flag: the worker takes WebSockets.
+const FEATURE_SOCKETS: &str = "ws";
+/// Preface feature `left=N`: ms until the invocation's deadline.
+const FEATURE_LEFT: &str = "left=";
 
 /// The router opens one long-lived `GET` on this path to each worker that announced `logs`, with
 /// [`LOGS_TOKEN_HEADER`] set to the worker's single-use token, so a public request for the same path
@@ -304,6 +329,14 @@ pub const ROUTE_HEADER: &str = "x-forkrail-route";
 /// h2 counts an oversized block as one stream's error before it counts it as a CONTINUATION flood,
 /// which ends the whole connection (every request in flight on the worker).
 pub const TUNNEL_MAX_HEADER_LIST: u32 = 1 << 20;
+
+/// HTTP/2 connection window on the runtime's end of a worker's tunnel (the router's has its own,
+/// `tunnel::windows`). h2 lets a connection hold unread
+/// small DATA frames worth half its window (each under 256 bytes counted as 256), then ends the
+/// connection with every stream on it (`too_many_data_frames`). Many sockets each sending one
+/// small message at once came to more than hyper's default 1 MB allows: tested 2026-12-22, 10,000
+/// sockets on one connection, all answered at 16 MB, the connection ended at the default.
+pub const TUNNEL_CONNECTION_WINDOW: u32 = 16 << 20;
 
 /// Sent with a request to a deployment of several functions in one (Vercel's `api/*.go` and
 /// `api/*.rs` files): the function path its routes reached (`/api/users`, `/api/[id]`), which the
@@ -386,7 +419,7 @@ pub async fn send_preface<S>(io: &mut S, preface: &Preface) -> std::io::Result<(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Preface { worker_id, token, limit_kb, rss_kb, logs, env_invocations, cache } = preface;
+    let Preface { worker_id, token, limit_kb, rss_kb, logs, env_invocations, cache, sockets, left_ms, config } = preface;
     let mut features: Vec<String> = Vec::new();
     if *logs {
         features.push(FEATURE_LOGS.into());
@@ -396,6 +429,15 @@ where
     }
     if *cache {
         features.push(FEATURE_CACHE.into());
+    }
+    if *config {
+        features.push(FEATURE_CONFIG.into());
+    }
+    if *sockets {
+        features.push(FEATURE_SOCKETS.into());
+    }
+    if let Some(ms) = left_ms {
+        features.push(format!("{FEATURE_LEFT}{ms}"));
     }
     let features = if features.is_empty() { String::new() } else { format!(" {}", features.join(",")) };
     let line = format!("{PREFACE_PREFIX} {worker_id} {token} {limit_kb} {rss_kb}{features}\n");
@@ -428,6 +470,14 @@ pub enum Hello {
     /// Next.js's shared cache (`nextcache`), from a worker whose tunnel is gone: frames both ways
     /// after the ack. `PurgeHello` has the two fields it needs.
     Cache(PurgeHello),
+    /// An Edge Config store's version, for a live worker's app (`edge_config`): one
+    /// `edge_config::Fetch` line after the ack, answered with an `edge_config::Reply` line and the
+    /// items. `PurgeHello` has the two fields it needs.
+    Config(PurgeHello),
+    /// A queue call from a live worker's app (`queue`): after the ack, one HTTP/1.1 exchange of the
+    /// queue service's API, answered for the worker's project and deployment. `PurgeHello` has the
+    /// two fields it needs.
+    Queue(PurgeHello),
 }
 
 /// A purge from a worker's app (`@vercel/functions`' `invalidateByTag` and the rest): the runtime
@@ -479,6 +529,14 @@ where
             [id, token] if !id.is_empty() && !token.is_empty() => Ok(Hello::Cache(PurgeHello { worker_id: (*id).to_owned(), token: (*token).to_owned() })),
             _ => Err(std::io::Error::other("malformed cache request")),
         },
+        Some((edge_config::DIAL_PREFIX, rest)) => match rest.split(' ').collect::<Vec<_>>().as_slice() {
+            [id, token] if !id.is_empty() && !token.is_empty() => Ok(Hello::Config(PurgeHello { worker_id: (*id).to_owned(), token: (*token).to_owned() })),
+            _ => Err(std::io::Error::other("malformed edge config request")),
+        },
+        Some((queue::DIAL_PREFIX, rest)) => match rest.split(' ').collect::<Vec<_>>().as_slice() {
+            [id, token] if !id.is_empty() && !token.is_empty() => Ok(Hello::Queue(PurgeHello { worker_id: (*id).to_owned(), token: (*token).to_owned() })),
+            _ => Err(std::io::Error::other("malformed queue request")),
+        },
         _ => parse_preface(&line).map(Hello::Worker),
     }
 }
@@ -511,6 +569,38 @@ where
     io.read_exact(&mut ack).await.map_err(|_| std::io::Error::other("router refused the purge"))?;
     if ack != PREFACE_ACK {
         return Err(std::io::Error::other("router refused the purge"));
+    }
+    Ok(())
+}
+
+/// Worker side: ask for an Edge Config store as `hello`'s worker, and wait for the router to take it.
+pub async fn send_config<S>(io: &mut S, hello: &PurgeHello) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let PurgeHello { worker_id, token } = hello;
+    io.write_all(format!("{} {worker_id} {token}\n", edge_config::DIAL_PREFIX).as_bytes()).await?;
+    io.flush().await?;
+    let mut ack = [0u8; 3];
+    io.read_exact(&mut ack).await.map_err(|_| std::io::Error::other("router refused the edge config request"))?;
+    if ack != PREFACE_ACK {
+        return Err(std::io::Error::other("router refused the edge config request"));
+    }
+    Ok(())
+}
+
+/// Worker side: open a queue call as `hello`'s worker, and wait for the router to take it.
+pub async fn send_queue<S>(io: &mut S, hello: &PurgeHello) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let PurgeHello { worker_id, token } = hello;
+    io.write_all(format!("{} {worker_id} {token}\n", queue::DIAL_PREFIX).as_bytes()).await?;
+    io.flush().await?;
+    let mut ack = [0u8; 3];
+    io.read_exact(&mut ack).await.map_err(|_| std::io::Error::other("router refused the queue call"))?;
+    if ack != PREFACE_ACK {
+        return Err(std::io::Error::other("router refused the queue call"));
     }
     Ok(())
 }
@@ -597,6 +687,9 @@ fn parse_preface(line: &str) -> std::io::Result<Preface> {
             logs: features.split(',').any(|f| f == FEATURE_LOGS),
             env_invocations: features.split(',').find_map(|f| f.strip_prefix(FEATURE_ENV)?.parse().ok()),
             cache: features.split(',').any(|f| f == FEATURE_CACHE),
+            config: features.split(',').any(|f| f == FEATURE_CONFIG),
+            sockets: features.split(',').any(|f| f == FEATURE_SOCKETS),
+            left_ms: features.split(',').find_map(|f| f.strip_prefix(FEATURE_LEFT)?.parse().ok()),
         }),
         _ => Err(std::io::Error::other("malformed preface")),
     }
@@ -791,9 +884,38 @@ mod tests {
             ack_preface(&mut router).await.unwrap();
             got
         });
-        let sent = Preface { worker_id: "w1".into(), token: "tok".into(), limit_kb: 1_811_456, rss_kb: 4_096, logs: true, env_invocations: Some(3), cache: false };
+        let sent = Preface { worker_id: "w1".into(), token: "tok".into(), limit_kb: 1_811_456, rss_kb: 4_096, logs: true, env_invocations: Some(3), cache: false, sockets: true, left_ms: Some(1_794_000), config: true };
         send_preface(&mut worker, &sent).await.unwrap();
         assert_eq!(router_side.await.unwrap(), sent);
+    }
+
+    #[tokio::test]
+    async fn config_hello_round_trip() {
+        let (mut worker, mut router) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move {
+            let got = read_hello(&mut router).await.unwrap();
+            ack_preface(&mut router).await.unwrap();
+            got
+        });
+        let hello = PurgeHello { worker_id: "d1.ab".into(), token: "tok".into() };
+        send_config(&mut worker, &hello).await.unwrap();
+        assert_eq!(task.await.unwrap(), Hello::Config(hello));
+    }
+
+    #[tokio::test]
+    async fn queue_hello_round_trip() {
+        let (mut worker, mut router) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move {
+            let got = read_hello(&mut router).await.unwrap();
+            ack_preface(&mut router).await.unwrap();
+            got
+        });
+        let hello = PurgeHello { worker_id: "d1.ab".into(), token: "tok".into() };
+        send_queue(&mut worker, &hello).await.unwrap();
+        assert_eq!(task.await.unwrap(), Hello::Queue(hello));
+        let (mut worker, mut router) = tokio::io::duplex(1024);
+        worker.write_all(b"FORKRAIL-QUEUE/1 w1\n").await.unwrap();
+        assert!(read_hello(&mut router).await.is_err());
     }
 
     #[tokio::test]

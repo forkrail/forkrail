@@ -68,7 +68,7 @@ const RAN_HEADER: &str = "x-forkrail-ran";
 const REFUSED_HEADER: &str = "x-forkrail-run-refused";
 /// On every answer to a request it was sent, refusals included: a router from before this, which
 /// doesn't run requests for others, answers one with a 404 of its own and without it.
-const ANSWER_HEADER: &str = "x-forkrail-run-answer";
+pub const ANSWER_HEADER: &str = "x-forkrail-run-answer";
 /// The worker id a pool leases the link to `region` under.
 const ID_PREFIX: &str = "relay:";
 /// Back-off between attempts to open a link that's down.
@@ -79,6 +79,15 @@ const CHECK_EVERY: Duration = Duration::from_millis(500);
 /// A router that doesn't run requests for others (one not yet released, while the other region's
 /// is) isn't asked again for this long.
 const OLD_WAIT: Duration = Duration::from_secs(60);
+/// The link's windows for what comes back: every project's responses share the connection's, so one
+/// stream's is small beside it (16 MB a second at 60 ms, us-east-1 to us-west-1).
+const STREAM_WINDOW: u32 = 1 << 20;
+const CONNECTION_WINDOW: u32 = 64 << 20;
+/// Responses that may be left unread on the link whatever their visitors do, over all projects and
+/// of one (`buffers::Unread`): each holds a stream's window, and a quarter of the connection's
+/// stays free of them.
+pub const LEFT_UNREAD: usize = 48;
+pub const LEFT_UNREAD_OF_ONE: usize = 12;
 
 /// Each region's link, as the pools of deployments that run there hold it (`slot`).
 static SLOTS: OnceLock<Mutex<HashMap<String, Arc<Slot>>>> = OnceLock::new();
@@ -170,7 +179,7 @@ async fn keep(link: Arc<Link>, region: String, addr: String, slot: Arc<Slot>, mu
     let mut said_down = false;
     loop {
         let connected = tokio::select! {
-            connected = link.connect_as::<ProxyBody>(&addr) => connected,
+            connected = link.connect_as::<ProxyBody>(&addr, STREAM_WINDOW, CONNECTION_WINDOW) => connected,
             _ = stop.changed() => return,
         };
         match connected {
@@ -344,7 +353,8 @@ pub fn running() -> usize {
 pub fn counted(mut response: Response<ResponseBody>) -> Response<ResponseBody> {
     response.headers_mut().insert(ANSWER_HEADER, HeaderValue::from_static("1"));
     RUNNING.fetch_add(1, Ordering::Relaxed);
-    response.map(|inner| Counted { inner }.boxed())
+    // Its small pieces go together: the other router may leave them unread for a slow visitor.
+    response.map(|inner| Counted { inner: forkrail_common::gather::Gather::sending(inner).boxed() }.boxed())
 }
 
 struct Counted {

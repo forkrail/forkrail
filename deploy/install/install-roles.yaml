@@ -129,6 +129,17 @@ Resources:
               - Effect: Allow
                 Action: [s3:PutObject, s3:DeleteObject]
                 Resource: !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/state/insights/salts/*
+              # Files (crates/router/src/files.rs): the stores' files, which the routers alone
+              # serve, write and delete for apps (with the stores' tokens), and their expiry
+              # markers, all under files/. Multipart uploads are PutObject's; one cut short is
+              # aborted.
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:AbortMultipartUpload]
+                Resource: !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/files/*
+              # What the image optimizer made for a store (optimizeImage), once it's in the store.
+              - Effect: Allow
+                Action: s3:DeleteObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}/images/files.*
               - Effect: Allow
                 Action: cloudwatch:PutMetricData
                 Resource: "*"
@@ -142,8 +153,11 @@ Resources:
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/challenge-key
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/peer-key
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/cloudfront-secret
-              # Its five secrets (the CloudFront one only where an install has one), decrypted through SSM with the install key, and no other parameter of
-              # the account: AmazonSSMManagedInstanceCore (for Run Command) allows ssm:GetParameter on all.
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/files/token-key
+              # Its six secrets (the CloudFront one only where an install has one; the Files token
+              # key, which makes and checks Files' tokens), decrypted through SSM with the install
+              # key, and no other parameter of the account: AmazonSSMManagedInstanceCore (for Run
+              # Command) allows ssm:GetParameter on all.
               - Sid: OwnSecrets
                 Effect: Allow
                 Action: kms:Decrypt
@@ -158,6 +172,17 @@ Resources:
                       - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/challenge-key
                       - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/peer-key
                       - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/cloudfront-secret
+                      - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/files/token-key
+              # Drains' signing secrets and custom headers (crates/router/src/drains.rs), which control
+              # seals with the install key bound to their drain: opened directly, not through SSM,
+              # and only under that binding, so no SSM parameter's ciphertext opens here.
+              - Sid: OpenDrainSecrets
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: !Sub arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*
+                Condition:
+                  ForAnyValue:StringEquals: { "kms:ResourceAliases": alias/forkrail-install }
+                  StringEquals: { "kms:EncryptionContext:forkrail": drain-secret }
               - Sid: NoOtherParameters
                 Effect: Deny
                 Action: [ssm:GetParameter, ssm:GetParameters, ssm:GetParametersByPath, ssm:GetParameterHistory]
@@ -167,6 +192,7 @@ Resources:
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/challenge-key
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/peer-key
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/router/cloudfront-secret
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forkrail/files/token-key
               - Effect: Allow
                 Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
                 Resource: !Sub arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:forkrail-schedules

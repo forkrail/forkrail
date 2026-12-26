@@ -94,7 +94,7 @@ pub enum FirewallCommand {
         version: Option<String>,
         /// The configuration as JSON (Vercel's shape).
         #[arg(long)]
-        json: bool,
+        raw: bool,
     },
     /// Custom rules.
     Rule {
@@ -193,9 +193,14 @@ pub enum FirewallCommand {
     Pause,
     /// Turn the system mitigations back on.
     Resume,
-    /// The system mitigations' limits on each address, for the whole install. Without options,
-    /// shows them; changing them is an owner's, and applies at once on every router.
+    /// The system mitigations' limits on each address, for the whole install, or with --project
+    /// that project's own, counted for it alone. Without options, shows them; changing the
+    /// install's is an owner's, a project's a member's. Applies at once on every router.
     Limits {
+        /// A project's own limits, in place of the install's for its hosts (up to 4,096
+        /// connections and 200,000 requests). Those it leaves unset stay the install's.
+        #[arg(long)]
+        project: Option<String>,
         /// Connections open at once from one address (16 to 65,536; default 256).
         #[arg(long)]
         connections: Option<u32>,
@@ -206,9 +211,25 @@ pub enum FirewallCommand {
         /// How long a block lasts: 90s, 10m, 1h (a minute to a day; default 10m).
         #[arg(long)]
         block: Option<String>,
-        /// Every limit back to the routers' own first.
+        /// Every limit back to the routers' own first (a project's: back to the install's).
         #[arg(long)]
         reset: bool,
+        /// The limits as JSON.
+        #[arg(long)]
+        raw: bool,
+    },
+    /// A project's default rules: requests for files no app should serve (/.env, /.git, backups,
+    /// …), denied after the project's own rules, which can let a path through with a bypass. New
+    /// projects have them on; a project from before them has them off until it turns them on.
+    /// Changes apply at once.
+    Defaults {
+        #[command(subcommand)]
+        command: DefaultsCommand,
+    },
+    /// Groups of a project's custom rules, as the dashboard shows them. Drafts until `publish`.
+    Group {
+        #[command(subcommand)]
+        command: GroupCommand,
     },
     /// Replace the whole configuration with a JSON file (Vercel's export reads as it is). A draft
     /// until `publish`.
@@ -232,7 +253,7 @@ pub enum RuleCommand {
         #[arg(long)]
         description: Option<String>,
         /// The first condition of the first group.
-        #[arg(long = "if", value_name = "CONDITION", required_unless_present = "json")]
+        #[arg(long = "if", value_name = "CONDITION", required_unless_present = "raw")]
         first: Option<String>,
         /// Another condition in the same group (all must hold). Comes after the condition it joins.
         #[arg(long = "and", value_name = "CONDITION")]
@@ -240,7 +261,7 @@ pub enum RuleCommand {
         /// The first condition of another group (any group may hold).
         #[arg(long = "or", value_name = "CONDITION")]
         or: Vec<String>,
-        #[arg(long, value_enum, required_unless_present = "json")]
+        #[arg(long, value_enum, required_unless_present = "raw")]
         then: Option<Then>,
         /// With deny, challenge, or a rate limit: once a client is refused, hold its address to that
         /// answer this long (1m-1h).
@@ -272,8 +293,8 @@ pub enum RuleCommand {
         #[arg(long)]
         off: bool,
         /// The rule as JSON instead (Vercel's shape); the other options are ignored.
-        #[arg(long, conflicts_with_all = ["first", "then"])]
-        json: Option<String>,
+        #[arg(long, value_name = "JSON", conflicts_with_all = ["first", "then"])]
+        raw: Option<String>,
     },
     /// Remove a rule (by id or name).
     Rm {
@@ -322,6 +343,68 @@ pub enum IpCommand {
         #[command(flatten)]
         scope: Scope,
         ip: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum DefaultsCommand {
+    /// Each default rule, and whether it runs for the project.
+    Ls {
+        project: String,
+        /// The rules as JSON.
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Turn the default rules on, with the choices made before; with RULE, that one rule.
+    On {
+        project: String,
+        /// A rule's id, as `ls` shows it.
+        rule: Option<String>,
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Turn the default rules off; with RULE, that one rule only.
+    Off {
+        project: String,
+        rule: Option<String>,
+        #[arg(long)]
+        raw: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum GroupCommand {
+    /// The groups and the rules in each: the draft if there is one, else what's live.
+    Ls {
+        project: String,
+        #[arg(long)]
+        raw: bool,
+    },
+    /// A new group, empty: put rules in it with `forkrail firewall group put`.
+    Add {
+        project: String,
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Rename a group (by id or name); --description changes what it says too.
+    Rename {
+        project: String,
+        group: String,
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Remove a group. Its rules stay where they are, in no group.
+    Rm { project: String, group: String },
+    /// Put a rule (by id or name) in a group, after the group's last rule; --none takes it out.
+    Put {
+        project: String,
+        rule: String,
+        #[arg(required_unless_present = "none")]
+        group: Option<String>,
+        #[arg(long, conflicts_with = "group")]
+        none: bool,
     },
 }
 
@@ -479,8 +562,17 @@ fn print_mitigations(v: &Value) {
 
 fn print_limits(l: &Value) {
     let n = |k: &str| l[k].as_u64().unwrap_or(0);
-    let default = |k: &str| if l[k] == l["defaults"][k] { " (default)" } else { "" };
-    println!("per address, over every project{}:", if l["custom"].as_bool() == Some(true) { "" } else { ", the routers' own" });
+    let project = l["project"].as_str();
+    let custom = l["custom"].as_bool() == Some(true);
+    let default = |k: &str| match (l[k] == l["defaults"][k], project) {
+        (false, _) => "",
+        (true, Some(_)) => " (the install's)",
+        (true, None) => " (default)",
+    };
+    match project {
+        Some(p) => println!("per address, for {p} alone{}:", if custom { "" } else { ", as the install's" }),
+        None => println!("per address, over every project{}:", if custom { "" } else { ", the routers' own" }),
+    }
     println!("  {} open connections{}", n("connections"), default("connections"));
     println!("  {} requests in {} s{}", n("requests"), n("window_s"), default("requests"));
     let block = n("block_s");
@@ -593,6 +685,7 @@ fn print_diff(changes: &Value) {
             Some("ip") => "IP block",
             Some("system_bypass") => "system bypass",
             Some("list") => "list",
+            Some("group") => "group",
             _ => "custom rules",
         };
         let label = c["label"].as_str().unwrap_or("");
@@ -607,11 +700,85 @@ fn print_diff(changes: &Value) {
     }
 }
 
+/// The op that turns a project's default rules, or its `rule`, on or off. Ids are taken as the
+/// logs show them too (`default_env_files`).
+fn defaults_op(rule: Option<String>, on: bool) -> Value {
+    match rule {
+        Some(id) => {
+            let id = id.trim();
+            json!({"op": "default_rule", "id": id.strip_prefix(forkrail_common::default_rules::LOG_PREFIX).unwrap_or(id), "on": on})
+        }
+        None => json!({"op": "default_rules", "on": on}),
+    }
+}
+
+fn print_defaults(project: &str, v: &Value) {
+    let on = v["on"].as_bool() == Some(true);
+    println!("{project}: default rules {}", if on { "on" } else { "off" });
+    if let Some(by) = v["changed_by"].as_str() {
+        println!("  last changed by {by} at {}", v["changed_at"].as_str().unwrap_or("?"));
+    }
+    for r in v["rules"].as_array().cloned().unwrap_or_default() {
+        let state = if r["on"].as_bool() == Some(true) { "on" } else { "off" };
+        let as_it_comes = if !on || r["on"] == r["default"] { "" } else { " (changed)" };
+        let examples: Vec<&str> = r["examples"].as_array().map(|e| e.iter().filter_map(Value::as_str).take(3).collect()).unwrap_or_default();
+        println!("  {state:<3}  {:<18} {}{as_it_comes}: {}", r["id"].as_str().unwrap_or(""), r["name"].as_str().unwrap_or(""), examples.join(", "));
+    }
+    if !on {
+        println!("turn them on with `forkrail firewall defaults on {project}`");
+    }
+}
+
+/// A configuration's groups, each with its rules' ids in order, as `group ls --raw` answers.
+fn group_list(config: &Value) -> Value {
+    let rules = config["rules"].as_array().cloned().unwrap_or_default();
+    let groups: Vec<Value> = config["groups"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|g| {
+            let ids: Vec<Value> = rules.iter().filter(|r| r["group"] == g["id"]).map(|r| r["id"].clone()).collect();
+            json!({"id": g["id"], "name": g["name"], "description": g["description"].as_str().unwrap_or_default(), "rules": ids})
+        })
+        .collect();
+    let loose: Vec<Value> = rules.iter().filter(|r| r["group"].as_str().is_none()).map(|r| r["id"].clone()).collect();
+    json!({"groups": groups, "ungrouped": loose})
+}
+
+fn print_groups(config: &Value, list: &Value) {
+    let rules = config["rules"].as_array().cloned().unwrap_or_default();
+    let position = |id: &Value| rules.iter().position(|r| &r["id"] == id).map_or(0, |i| i + 1);
+    let name = |id: &Value| rules.iter().find(|r| &r["id"] == id).and_then(|r| r["name"].as_str()).unwrap_or("").to_owned();
+    let groups = list["groups"].as_array().cloned().unwrap_or_default();
+    if groups.is_empty() {
+        println!("no groups");
+    }
+    for g in groups {
+        let about = g["description"].as_str().filter(|d| !d.is_empty()).map(|d| format!(": {d}")).unwrap_or_default();
+        println!("{} [{}]{about}", g["name"].as_str().unwrap_or(""), g["id"].as_str().unwrap_or(""));
+        let ids = g["rules"].as_array().cloned().unwrap_or_default();
+        if ids.is_empty() {
+            println!("       no rules");
+        }
+        for id in ids {
+            println!("  {:>3}. {} [{}]", position(&id), name(&id), id.as_str().unwrap_or(""));
+        }
+    }
+    let loose = list["ungrouped"].as_array().cloned().unwrap_or_default();
+    if !loose.is_empty() {
+        println!("in no group:");
+        for id in loose {
+            println!("  {:>3}. {} [{}]", position(&id), name(&id), id.as_str().unwrap_or(""));
+        }
+    }
+}
+
 pub async fn run(via: Via<'_>, command: FirewallCommand) -> Result<()> {
     match command {
-        FirewallCommand::Show { scope, version, json } => {
+        FirewallCommand::Show { scope, version, raw } => {
             let answer = send(&via, &scope, json!({"op": "get", "version": version})).await?;
-            if json {
+            if raw {
                 println!("{}", serde_json::to_string_pretty(&answer["config"])?);
                 return Ok(());
             }
@@ -623,17 +790,17 @@ pub async fn run(via: Via<'_>, command: FirewallCommand) -> Result<()> {
             print_config(&answer["config"]);
         }
         FirewallCommand::Rule { command } => match command {
-            RuleCommand::Add { scope, name, description, first, and, or, then, hold, requests, window, keys, algo, over, location, permanent, off, json: raw } => {
+            RuleCommand::Add { scope, name, description, first, and, or, then, hold, requests, window, keys, algo, over, location, permanent, off, raw } => {
                 let rule = match raw {
                     Some(text) => {
-                        let mut v: Value = serde_json::from_str(&text).context("--json isn't JSON")?;
+                        let mut v: Value = serde_json::from_str(&text).context("--raw isn't JSON")?;
                         if v.get("name").is_none() {
                             v["name"] = json!(name);
                         }
                         v
                     }
                     None => {
-                        let (Some(first), Some(then)) = (first, then) else { bail!("give --if and --then, or --json") };
+                        let (Some(first), Some(then)) = (first, then) else { bail!("give --if and --then, or --raw") };
                         let mut mitigate = json!({"action": match then {
                             Then::Deny => "deny",
                             Then::Challenge => "challenge",
@@ -762,13 +929,70 @@ pub async fn run(via: Via<'_>, command: FirewallCommand) -> Result<()> {
         FirewallCommand::Mitigations { scope } => print_mitigations(&send(&via, &scope, json!({"op": "mitigations"})).await?),
         FirewallCommand::Pause => print_mitigations(&send(&via, &Scope { project: None, install: true }, json!({"op": "pause"})).await?),
         FirewallCommand::Resume => print_mitigations(&send(&via, &Scope { project: None, install: true }, json!({"op": "resume"})).await?),
-        FirewallCommand::Limits { connections, requests, block, reset } => {
-            let install = Scope { project: None, install: true };
+        FirewallCommand::Limits { project, connections, requests, block, reset, raw } => {
+            let scope = Scope { install: project.is_none(), project };
             let block_s = block.as_deref().map(seconds).transpose()?;
             let change = connections.is_some() || requests.is_some() || block_s.is_some() || reset;
             let request = if change { json!({"op": "limits", "connections": connections, "requests": requests, "block_s": block_s, "reset": reset}) } else { json!({"op": "mitigations"}) };
-            print_limits(&send(&via, &install, request).await?["limits"]);
+            let limits = send(&via, &scope, request).await?["limits"].take();
+            if raw {
+                println!("{}", serde_json::to_string_pretty(&limits)?);
+            } else {
+                print_limits(&limits);
+            }
         }
+        FirewallCommand::Defaults { command } => {
+            let (project, op, raw) = match command {
+                DefaultsCommand::Ls { project, raw } => (project, json!({"op": "mitigations"}), raw),
+                DefaultsCommand::On { project, rule, raw } => (project, defaults_op(rule, true), raw),
+                DefaultsCommand::Off { project, rule, raw } => (project, defaults_op(rule, false), raw),
+            };
+            let scope = Scope { project: Some(project), install: false };
+            let view = send(&via, &scope, op).await?["default_rules"].take();
+            if raw {
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            } else {
+                print_defaults(&scope.label(), &view);
+            }
+        }
+        FirewallCommand::Group { command } => match command {
+            GroupCommand::Ls { project, raw } => {
+                let scope = Scope { project: Some(project), install: false };
+                let answer = send(&via, &scope, json!({"op": "get"})).await?;
+                let groups = group_list(&answer["config"]);
+                if raw {
+                    println!("{}", serde_json::to_string_pretty(&groups)?);
+                } else {
+                    print_groups(&answer["config"], &groups);
+                }
+            }
+            GroupCommand::Add { project, name, description } => {
+                let scope = Scope { project: Some(project), install: false };
+                change(&via, &scope, json!([{"action": "groups.insert", "value": {"name": name, "description": description.unwrap_or_default()}}])).await?
+            }
+            GroupCommand::Rename { project, group, name, description } => {
+                let scope = Scope { project: Some(project), install: false };
+                // What it says stays, unless given anew.
+                let description = match description {
+                    Some(d) => d,
+                    None => {
+                        let config = send(&via, &scope, json!({"op": "get"})).await?["config"].take();
+                        let found = config["groups"].as_array().and_then(|g| g.iter().find(|x| x["id"] == group.as_str()).or_else(|| g.iter().find(|x| x["name"] == group.as_str())).cloned());
+                        found.with_context(|| format!("there's no group {group}"))?["description"].as_str().unwrap_or_default().to_owned()
+                    }
+                };
+                change(&via, &scope, json!([{"action": "groups.update", "id": group, "value": {"name": name, "description": description}}])).await?
+            }
+            GroupCommand::Rm { project, group } => {
+                let scope = Scope { project: Some(project), install: false };
+                change(&via, &scope, json!([{"action": "groups.remove", "id": group}])).await?
+            }
+            GroupCommand::Put { project, rule, group, none } => {
+                let scope = Scope { project: Some(project), install: false };
+                let to = if none { Value::Null } else { json!(group) };
+                change(&via, &scope, json!([{"action": "rules.group", "id": rule, "value": to}])).await?
+            }
+        },
         FirewallCommand::Import { scope, file } => {
             let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
             let mut config: Value = serde_json::from_str(&text).with_context(|| format!("{} isn't JSON", file.display()))?;
@@ -797,6 +1021,42 @@ mod tests {
         assert_eq!(parse_condition("ua re ^python requests").unwrap()["value"], "^python requests");
         assert!(parse_condition("path").is_err());
         assert!(parse_condition("path eq").is_err());
+    }
+
+    #[test]
+    fn default_rules_ops_take_either_id() {
+        assert_eq!(defaults_op(Some("default_env_files".into()), false), json!({"op": "default_rule", "id": "env_files", "on": false}));
+        assert_eq!(defaults_op(Some("script_files".into()), true)["id"], "script_files");
+        assert_eq!(defaults_op(None, true), json!({"op": "default_rules", "on": true}));
+        // Every op the CLI makes is one the install takes.
+        for op in [defaults_op(None, false), defaults_op(Some("env_files".into()), true)] {
+            serde_json::from_value::<FirewallOp>(op).unwrap();
+        }
+    }
+
+    #[test]
+    fn groups_list_their_rules_in_order() {
+        let config = json!({"groups": [{"id": "group_1", "name": "Bots", "description": ""}, {"id": "group_2", "name": "Empty"}], "rules": [{"id": "a", "name": "A", "group": "group_1"}, {"id": "b", "name": "B"}, {"id": "c", "name": "C", "group": "group_1"}]});
+        let list = group_list(&config);
+        assert_eq!(list["groups"][0]["rules"], json!(["a", "c"]));
+        assert_eq!(list["groups"][1]["rules"], json!([]));
+        assert_eq!(list["ungrouped"], json!(["b"]));
+    }
+
+    #[test]
+    fn the_commands_parse() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: FirewallCommand,
+        }
+        let parse = |args: &[&str]| Cli::try_parse_from(std::iter::once("firewall").chain(args.iter().copied())).map(|c| c.command);
+        assert!(matches!(parse(&["defaults", "on", "web", "env_files"]).unwrap(), FirewallCommand::Defaults { command: DefaultsCommand::On { rule: Some(_), .. } }));
+        assert!(matches!(parse(&["defaults", "off", "web"]).unwrap(), FirewallCommand::Defaults { command: DefaultsCommand::Off { rule: None, .. } }));
+        assert!(matches!(parse(&["group", "put", "web", "rule_1", "--none"]).unwrap(), FirewallCommand::Group { command: GroupCommand::Put { none: true, group: None, .. } }));
+        assert!(parse(&["group", "put", "web", "rule_1"]).is_err(), "a group, or --none");
+        assert!(matches!(parse(&["limits", "--project", "api", "--requests", "50000"]).unwrap(), FirewallCommand::Limits { project: Some(_), requests: Some(50_000), .. }));
     }
 
     #[test]

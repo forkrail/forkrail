@@ -34,6 +34,16 @@ use crate::project_routing::{KEEP_VERSIONS, Version, Versions, split_url};
 use crate::state::{Project, ROUTES_KEY, now_rfc3339};
 use crate::statics;
 
+// A project's own limits on each address, in place of the install's (firewall_limits.rs).
+#[path = "firewall_limits.rs"]
+pub mod limits;
+// A project's default rules, from its first deployment (firewall_defaults.rs).
+#[path = "firewall_defaults.rs"]
+pub mod default_rules;
+// Groups of a project's custom rules, like folders (rule_groups.rs).
+#[path = "rule_groups.rs"]
+pub mod rule_groups;
+
 /// The install's versions are kept under this name, which no project can have.
 const INSTALL: &str = "_install";
 
@@ -132,6 +142,10 @@ pub enum FirewallOp {
         #[serde(default)]
         reset: bool,
     },
+    /// Turn a project's default rules on (the list as it comes) or off (firewall_defaults.rs).
+    DefaultRules { on: bool },
+    /// Turn one of a project's default rules on or off; they must be on.
+    DefaultRule { id: String, on: bool },
 }
 
 impl FirewallOp {
@@ -154,6 +168,8 @@ impl FirewallOp {
             FirewallOp::Pause => "pause",
             FirewallOp::Resume => "resume",
             FirewallOp::Limits { .. } => "limits",
+            FirewallOp::DefaultRules { .. } => "default_rules",
+            FirewallOp::DefaultRule { .. } => "default_rule",
         }
     }
 
@@ -192,6 +208,7 @@ async fn read_config(ctx: &Ctx, version: Option<&Version>) -> Result<Config> {
 
 /// Store `config` as a new staged version; `base` is the version the change started from.
 async fn stage(ctx: &Ctx, scope: Option<&str>, mut config: Config, base: Option<String>, actor: Option<&str>, note: String) -> Result<Value> {
+    forkrail_common::rule_groups::tidy(&mut config); // a group's rules side by side
     config.assign_ids();
     config.validate().map_err(anyhow::Error::msg)?;
     let bytes = serde_json::to_vec(&config)?;
@@ -314,7 +331,9 @@ pub async fn run(ctx: &Ctx, scope: Option<&str>, op: FirewallOp, actor: Option<&
         | FirewallOp::SystemBypassRemove { .. }
         | FirewallOp::Pause
         | FirewallOp::Resume
-        | FirewallOp::Limits { .. }) => mitigations(ctx, scope, op, actor).await,
+        | FirewallOp::Limits { .. }
+        | FirewallOp::DefaultRules { .. }
+        | FirewallOp::DefaultRule { .. }) => mitigations(ctx, scope, op, actor).await,
         FirewallOp::Versions => Ok(describe(&v)),
         FirewallOp::Get { version } => {
             let picked = v.pick(version.as_deref())?;
@@ -370,6 +389,11 @@ pub async fn run(ctx: &Ctx, scope: Option<&str>, op: FirewallOp, actor: Option<&
         }
         FirewallOp::Test { url, method, headers, ip, country, asn, environment, version } => {
             let config = read_config(ctx, v.pick(version.as_deref())?).await?;
+            // And the project's default rules after its own, as the routers run them.
+            let config = match scope {
+                Some(p) => default_rules::with_defaults(&ctx.store.get_value::<Routes>(ROUTES_KEY).await?.unwrap_or_default(), p, is_new(ctx, p).await?, config),
+                None => config,
+            };
             test(&config, &url, method.as_deref().unwrap_or("GET"), &headers, ip.as_deref(), country.as_deref(), asn, environment.as_deref())
         }
     }
@@ -377,6 +401,9 @@ pub async fn run(ctx: &Ctx, scope: Option<&str>, op: FirewallOp, actor: Option<&
 
 /// Apply one change; a few words saying what it did.
 pub fn apply(config: &mut Config, change: Change) -> Result<String> {
+    if let Some(note) = rule_groups::apply(config, &change) {
+        return note; // groups of rules (rule_groups.rs)
+    }
     let id = || change.id.clone().filter(|i| !i.is_empty()).with_context(|| format!("{} needs the id of what it changes", change.action));
     fn find<T>(list: &[T], id: &str, key: fn(&T) -> (&str, &str), what: &str) -> Result<usize> {
         list.iter().position(|x| key(x).0 == id).or_else(|| list.iter().position(|x| key(x).1 == id)).with_context(|| format!("there's no {what} {id}"))
@@ -404,6 +431,7 @@ pub fn apply(config: &mut Config, change: Change) -> Result<String> {
             let at = find(&config.rules, &id()?, rule_key, "rule")?;
             let mut rule: Rule = serde_json::from_value(change.value).context("not a rule")?;
             rule.id = config.rules[at].id.clone();
+            rule.group = config.rules[at].group.clone(); // its group changes with rules.group alone
             let note = format!("changed rule {:?}", rule.name);
             config.rules[at] = rule;
             note
@@ -492,6 +520,8 @@ pub fn diff(a: &Config, b: &Config) -> Value {
     }
     entries("rule", &a.rules, &b.rules, |r| r.id.as_str(), |r| r.name.clone(), &mut out);
     entries("ip", &a.ips, &b.ips, |r| r.id.as_str(), |r| format!("{} on {}", r.ip, r.hostname), &mut out);
+    entries("group", &a.groups, &b.groups, |g| g.id.as_str(), |g| g.name.clone(), &mut out);
+    rule_groups::annotate(a, b, &mut out); // the groups a rule moves between
     for (name, list) in &b.lists {
         match a.lists.get(name) {
             None => out.push(json!({"kind": "list", "change": "added", "id": name, "label": format!("{name} ({} addresses)", list.len())})),
@@ -513,6 +543,11 @@ const PAUSE_S: u64 = 24 * 3600;
 /// The ops that change the routing table at once: attack mode, system bypasses, the pause.
 async fn mitigations(ctx: &Ctx, scope: Option<&str>, op: FirewallOp, actor: Option<&str>) -> Result<Value> {
     let now = crate::state::now_ms() / 1000;
+    // Whether the project has no deployment ready yet: its default rules come with its first.
+    let new = match scope {
+        Some(p) => is_new(ctx, p).await?,
+        None => false,
+    };
     let show = |routes: &Routes| -> Value {
         let m = match scope {
             Some(p) => routes.projects.get(p).map(|r| r.mitigations.clone()).unwrap_or_default(),
@@ -527,7 +562,8 @@ async fn mitigations(ctx: &Ctx, scope: Option<&str>, op: FirewallOp, actor: Opti
             "changed_by": m.changed_by,
             "changed_at": m.changed_at,
             "system_bypass": m.system_bypass,
-            "limits": limits_view(routes.mitigations.limits),
+            "limits": match scope { Some(p) => limits::view(routes, p), None => limits_view(routes.mitigations.limits) },
+            "default_rules": scope.map(|p| default_rules::view(routes, p, new)),
         })
     };
     if let FirewallOp::Mitigations = op {
@@ -536,11 +572,18 @@ async fn mitigations(ctx: &Ctx, scope: Option<&str>, op: FirewallOp, actor: Opti
     }
     let routes = crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
-            change_mitigations(&mut routes, scope, &op, actor, now)?;
+            change_mitigations(&mut routes, scope, &op, actor, now, new)?;
             Ok(routes)
         })
         .await?;
     Ok(show(&routes))
+}
+
+/// Whether `project` has no deployment ready yet, so its default rules come with its first (as
+/// skew protection's default does).
+async fn is_new(ctx: &Ctx, project: &str) -> Result<bool> {
+    let record = ctx.store.get_value::<Project>(&project_key(project)).await?;
+    Ok(crate::skew::is_new(record.as_ref()))
 }
 
 /// The system mitigations' limits in force: each one the install sets, else the routers' own.
@@ -557,14 +600,23 @@ fn limits_view(set: Option<ShieldLimits>) -> Value {
 }
 
 /// Change the routing table's attack mode, system bypasses, pause or limits, as `op` says.
-fn change_mitigations(routes: &mut Routes, scope: Option<&str>, op: &FirewallOp, actor: Option<&str>, now: u64) -> Result<()> {
+/// `new`: the project has no deployment ready yet (`is_new`).
+fn change_mitigations(routes: &mut Routes, scope: Option<&str>, op: &FirewallOp, actor: Option<&str>, now: u64, new: bool) -> Result<()> {
     match (op, scope) {
         (FirewallOp::AttackMode { .. }, None) => bail!("attack mode is a project's: name one"),
         (FirewallOp::Pause | FirewallOp::Resume, Some(_)) => bail!("the system mitigations are paused for the whole install: use --install"),
-        (FirewallOp::Limits { .. }, Some(_)) => bail!("the system mitigations' limits are the whole install's: use --install"),
         _ => {}
     }
     let actor = actor.map(str::to_owned);
+    // A project's default rules (firewall_defaults.rs).
+    match (op, scope) {
+        (FirewallOp::DefaultRules { .. } | FirewallOp::DefaultRule { .. }, None) => bail!("default rules are a project's: name one"),
+        (FirewallOp::DefaultRules { on }, Some(p)) => return default_rules::set_all(routes, p, *on, actor, now_rfc3339()),
+        (FirewallOp::DefaultRule { id, on }, Some(p)) => return default_rules::set(routes, p, id, *on, new, actor, now_rfc3339()),
+        // A project's own limits on each address, in place of the install's (firewall_limits.rs).
+        (FirewallOp::Limits { connections, requests, block_s, reset }, Some(p)) => return limits::set(routes, p, limits::changed(routes, p, *connections, *requests, *block_s, *reset)),
+        _ => {}
+    }
     let hosts_ok = |routes: &Routes, domain: &str| -> bool {
         let Some(project) = scope else { return true };
         if domain == "*" {
@@ -764,41 +816,54 @@ mod tests {
         .unwrap();
         let now = 1_800_000_000;
         let op = |v: Value| -> FirewallOp { serde_json::from_value(v).unwrap() };
-        change_mitigations(&mut routes, Some("api"), &op(json!({"op": "attack_mode", "duration": "6h"})), Some("ana"), now).unwrap();
+        change_mitigations(&mut routes, Some("api"), &op(json!({"op": "attack_mode", "duration": "6h"})), Some("ana"), now, false).unwrap();
         let m = &routes.projects["api"].mitigations;
         assert_eq!((m.attack_mode_until, m.changed_by.as_deref()), (Some(now + 6 * 3600), Some("ana")));
-        assert!(change_mitigations(&mut routes, Some("api"), &op(json!({"op": "attack_mode", "duration": "2h"})), None, now).unwrap_err().to_string().contains("1h, 6h or 24h"));
-        assert!(change_mitigations(&mut routes, None, &op(json!({"op": "attack_mode"})), None, now).is_err());
-        change_mitigations(&mut routes, Some("api"), &op(json!({"op": "attack_mode", "off": true})), None, now).unwrap();
+        assert!(change_mitigations(&mut routes, Some("api"), &op(json!({"op": "attack_mode", "duration": "2h"})), None, now, false).unwrap_err().to_string().contains("1h, 6h or 24h"));
+        assert!(change_mitigations(&mut routes, None, &op(json!({"op": "attack_mode"})), None, now, false).is_err());
+        change_mitigations(&mut routes, Some("api"), &op(json!({"op": "attack_mode", "off": true})), None, now, false).unwrap();
         assert!(!routes.projects.contains_key("api"), "an empty section goes");
 
         // A project's bypass: its own hosts only; ranges written as ranges; no twins.
-        change_mitigations(&mut routes, Some("api"), &op(json!({"op": "system_bypass_add", "source_ip": "192.0.2.77/24", "domain": "API.example.com", "note": "partner"})), None, now).unwrap();
+        change_mitigations(&mut routes, Some("api"), &op(json!({"op": "system_bypass_add", "source_ip": "192.0.2.77/24", "domain": "API.example.com", "note": "partner"})), None, now, false).unwrap();
         let b = &routes.projects["api"].mitigations.system_bypass[0];
         assert_eq!((b.source_ip.as_str(), b.domain.as_str()), ("192.0.2.0/24", "api.example.com"));
-        assert!(change_mitigations(&mut routes, Some("api"), &op(json!({"op": "system_bypass_add", "source_ip": "192.0.2.0/24", "domain": "api.example.com"})), None, now).is_err());
-        assert!(change_mitigations(&mut routes, Some("api"), &op(json!({"op": "system_bypass_add", "source_ip": "192.0.2.1", "domain": "other.test"})), None, now).unwrap_err().to_string().contains("isn't one of api's hosts"));
-        change_mitigations(&mut routes, Some("api"), &op(json!({"op": "system_bypass_add", "source_ip": "2001:db8::1"})), None, now).unwrap();
-        change_mitigations(&mut routes, Some("api"), &op(json!({"op": "system_bypass_remove", "id": "192.0.2.0/24"})), None, now).unwrap();
+        assert!(change_mitigations(&mut routes, Some("api"), &op(json!({"op": "system_bypass_add", "source_ip": "192.0.2.0/24", "domain": "api.example.com"})), None, now, false).is_err());
+        assert!(change_mitigations(&mut routes, Some("api"), &op(json!({"op": "system_bypass_add", "source_ip": "192.0.2.1", "domain": "other.test"})), None, now, false).unwrap_err().to_string().contains("isn't one of api's hosts"));
+        change_mitigations(&mut routes, Some("api"), &op(json!({"op": "system_bypass_add", "source_ip": "2001:db8::1"})), None, now, false).unwrap();
+        change_mitigations(&mut routes, Some("api"), &op(json!({"op": "system_bypass_remove", "id": "192.0.2.0/24"})), None, now, false).unwrap();
         assert_eq!(routes.projects["api"].mitigations.system_bypass.len(), 1);
-        assert!(change_mitigations(&mut routes, Some("api"), &op(json!({"op": "system_bypass_remove", "id": "198.51.100.1"})), None, now).is_err());
+        assert!(change_mitigations(&mut routes, Some("api"), &op(json!({"op": "system_bypass_remove", "id": "198.51.100.1"})), None, now, false).is_err());
         // The install's: any host; the pause is the install's only.
-        change_mitigations(&mut routes, None, &op(json!({"op": "system_bypass_add", "source_ip": "198.51.100.0/24", "domain": "*.anything.test"})), None, now).unwrap();
-        change_mitigations(&mut routes, None, &op(json!({"op": "pause"})), Some("owner"), now).unwrap();
+        change_mitigations(&mut routes, None, &op(json!({"op": "system_bypass_add", "source_ip": "198.51.100.0/24", "domain": "*.anything.test"})), None, now, false).unwrap();
+        change_mitigations(&mut routes, None, &op(json!({"op": "pause"})), Some("owner"), now, false).unwrap();
         assert_eq!(routes.mitigations.paused_until, Some(now + 24 * 3600));
-        assert!(change_mitigations(&mut routes, Some("api"), &op(json!({"op": "pause"})), None, now).is_err());
-        change_mitigations(&mut routes, None, &op(json!({"op": "resume"})), None, now).unwrap();
+        assert!(change_mitigations(&mut routes, Some("api"), &op(json!({"op": "pause"})), None, now, false).is_err());
+        change_mitigations(&mut routes, None, &op(json!({"op": "resume"})), None, now, false).unwrap();
         assert_eq!(routes.mitigations.paused_until, None);
-        assert!(change_mitigations(&mut routes, None, &op(json!({"op": "system_bypass_add", "source_ip": "nope"})), None, now).is_err());
+        assert!(change_mitigations(&mut routes, None, &op(json!({"op": "system_bypass_add", "source_ip": "nope"})), None, now, false).is_err());
         // The limits: the install's, in range, a default not kept, reset to the routers' own.
-        change_mitigations(&mut routes, None, &op(json!({"op": "limits", "connections": 1024, "requests": 5000})), Some("owner"), now).unwrap();
+        change_mitigations(&mut routes, None, &op(json!({"op": "limits", "connections": 1024, "requests": 5000})), Some("owner"), now, false).unwrap();
         assert_eq!(routes.mitigations.limits, Some(ShieldLimits { connections: Some(1024), ..ShieldLimits::default() }));
-        change_mitigations(&mut routes, None, &op(json!({"op": "limits", "block_s": 120})), None, now).unwrap();
+        change_mitigations(&mut routes, None, &op(json!({"op": "limits", "block_s": 120})), None, now, false).unwrap();
         assert_eq!(routes.mitigations.limits.unwrap().connections, Some(1024));
-        assert!(change_mitigations(&mut routes, None, &op(json!({"op": "limits", "requests": 10})), None, now).unwrap_err().to_string().contains("from 100"));
-        assert!(change_mitigations(&mut routes, Some("api"), &op(json!({"op": "limits", "connections": 512})), None, now).unwrap_err().to_string().contains("--install"));
+        assert!(change_mitigations(&mut routes, None, &op(json!({"op": "limits", "requests": 10})), None, now, false).unwrap_err().to_string().contains("from 100"));
+        // A project sets its own, within the most a project may, and the install's stay as they are.
+        change_mitigations(&mut routes, Some("api"), &op(json!({"op": "limits", "connections": 512, "requests": 50000})), None, now, false).unwrap();
+        assert_eq!(routes.projects["api"].shield, Some(ShieldLimits { connections: Some(512), requests: Some(50_000), block_s: None }), "the block time the install's");
+        assert_eq!(routes.projects["api"].mitigations.limits, None);
+        assert_eq!(routes.mitigations.limits.unwrap().connections, Some(1024));
+        assert!(change_mitigations(&mut routes, Some("api"), &op(json!({"op": "limits", "requests": 900000})), None, now, false).unwrap_err().to_string().contains("at most 200000"));
+        change_mitigations(&mut routes, Some("api"), &op(json!({"op": "limits", "reset": true})), None, now, false).unwrap();
+        assert_eq!(routes.projects["api"].shield, None, "the install's again");
+        // Default rules are a project's; one alone only once they're on.
+        assert!(change_mitigations(&mut routes, None, &op(json!({"op": "default_rules", "on": true})), None, now, false).is_err());
+        assert!(change_mitigations(&mut routes, Some("api"), &op(json!({"op": "default_rule", "id": "env_files", "on": false})), None, now, false).is_err());
+        change_mitigations(&mut routes, Some("api"), &op(json!({"op": "default_rules", "on": true})), Some("ana"), now, false).unwrap();
+        change_mitigations(&mut routes, Some("api"), &op(json!({"op": "default_rule", "id": "env_files", "on": false})), Some("ana"), now, false).unwrap();
+        assert!(routes.projects["api"].default_rules.as_ref().unwrap().off.contains("env_files"));
         assert_eq!(limits_view(routes.mitigations.limits)["requests"], 5000);
-        change_mitigations(&mut routes, None, &op(json!({"op": "limits", "reset": true})), None, now).unwrap();
+        change_mitigations(&mut routes, None, &op(json!({"op": "limits", "reset": true})), None, now, false).unwrap();
         assert_eq!(routes.mitigations.limits, None);
         assert_eq!(limits_view(None)["custom"], false);
     }

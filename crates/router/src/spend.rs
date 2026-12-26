@@ -182,6 +182,15 @@ impl Ledger {
         Invocation { ledger: Arc::downgrade(self), id }
     }
 
+    /// `bytes` this router sent out to the internet itself for `owner` (a drain's deliveries), with
+    /// their packets' headers: EC2's data transfer out, never through an accelerator.
+    pub fn sent_out(&self, owner: &Owner, bytes: u64) {
+        if bytes > 0 {
+            let wire = prices::on_wire(bytes);
+            self.add_priced(owner, Meter::EgressBytes, None, wire, prices::direct_egress(&owner.region, wire));
+        }
+    }
+
     /// One S3 request this router made for the install itself (its routing table, certificates,
     /// manifests and files): in the router's region, where its buckets are.
     pub fn s3(&self, meter: Meter) {
@@ -272,6 +281,13 @@ impl Ledger {
     pub fn edge_request(&self, owner: &Owner, zone: Option<Zone>, bytes_in: u64, bytes_out: u64) {
         self.add(owner, Meter::EdgeRequests, zone, 1);
         self.add(owner, Meter::EdgeFunctions, None, 1);
+        self.add(owner, Meter::EdgeBytes, zone, bytes_out);
+        self.add(owner, Meter::EdgeOriginBytes, zone, bytes_in);
+    }
+
+    /// Bytes a request through CloudFront carried so far, before its end is charged with
+    /// `edge_request`: an open WebSocket's, every half minute.
+    pub fn edge_bytes(&self, owner: &Owner, zone: Option<Zone>, bytes_in: u64, bytes_out: u64) {
         self.add(owner, Meter::EdgeBytes, zone, bytes_out);
         self.add(owner, Meter::EdgeOriginBytes, zone, bytes_in);
     }

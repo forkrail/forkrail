@@ -7,6 +7,7 @@ use forkrail_common::{
     PROFILE_REQUEST_HEADER, Preface, RSS_HEADER, RSS_PEAK_HEADER, RSS_START_HEADER, TrackedBody, WorkerReport,
     send_preface,
 };
+use http_body_util::BodyExt;
 use hyper::Response;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::server::conn::http2;
@@ -18,7 +19,7 @@ use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
 
 use crate::app::UserApp;
-use crate::{cpu, echo, egress, env_id, logs, mem, next_invocation, nextcache, tls};
+use crate::{cpu, echo, edgeconfig, egress, env_id, logs, mem, next_invocation, nextcache, tls};
 
 /// Stop taking new work this long before Lambda's hard deadline.
 const DEADLINE_MARGIN: Duration = Duration::from_secs(5);
@@ -44,6 +45,7 @@ fn cron_authorization() -> Option<HeaderValue> {
         .clone()
 }
 const ENV_HEADER: HeaderName = HeaderName::from_static("x-forkrail-env");
+const EDGE_CONFIG_HEADER: HeaderName = HeaderName::from_static(forkrail_common::edge_config::HEADER);
 
 /// Compares secrets without stopping at the first difference.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -65,15 +67,29 @@ impl App {
     }
 }
 
-/// Resolves once nothing has been in flight for `after`, and no `waitUntil` work is running: a
-/// worker busy only with that isn't idle, and the router keeps it too.
-async fn idle(inflight: &Inflight, after: Duration) {
+/// Resolves once nothing has been in flight for `after`, no socket is open, and no `waitUntil`
+/// work is running: a worker busy only with sockets or that isn't idle, and the router keeps it too.
+async fn idle(inflight: &Inflight, sockets: &Inflight, after: Duration) {
     loop {
         inflight.wait_idle(after).await;
+        if sockets.count() > 0 {
+            sockets.wait_idle(Duration::ZERO).await;
+            continue;
+        }
         if crate::app::background() == 0 {
             return;
         }
         crate::app::background_settled().await;
+    }
+}
+
+/// The Edge Config versions the router says are in force: in this environment before the app sees
+/// the request or the socket, which never sees the header (`edgeconfig.rs`).
+async fn bring_edge_config<B>(req: &mut hyper::Request<B>, app: &App) {
+    if let Some(value) = req.headers_mut().remove(EDGE_CONFIG_HEADER)
+        && matches!(app, App::User(_))
+    {
+        edgeconfig::ensure(&value).await;
     }
 }
 
@@ -102,6 +118,11 @@ pub async fn run(payload: InvokePayload, deadline: SystemTime, app: App) -> Resu
         env_invocations: Some(env_invocations),
         // A Next.js app's caches are the router's (`nextcache.rs`).
         cache: nextcache::enabled(),
+        // The app's Edge Config stores are kept here (`edgeconfig.rs`).
+        config: matches!(app, App::User(_)) && edgeconfig::enabled(),
+        // WebSockets, each an extended CONNECT stream (`websocket.rs`).
+        sockets: true,
+        left_ms: Some(deadline.duration_since(SystemTime::now()).unwrap_or_default().as_millis() as u64),
     };
     send_preface(&mut stream, &preface).await?;
     // The app's egress connections go out as this worker until the invocation ends.
@@ -110,7 +131,10 @@ pub async fn run(payload: InvokePayload, deadline: SystemTime, app: App) -> Resu
     info!(worker = %payload.worker_id, env = env_id(), env_invocations, connect_ms, "tunnel up");
 
     let app = Arc::new(app);
-    let inflight = Arc::new(Inflight::new(Arc::new(Notify::new())));
+    let changed = Arc::new(Notify::new());
+    let inflight = Arc::new(Inflight::new(changed.clone()));
+    // Open WebSockets: not requests, but the invocation isn't idle while there are some.
+    let sockets = Arc::new(Inflight::new(changed));
     let served = Arc::new(AtomicU64::new(0));
     // Requests reset the peak counters, so the invocation's own peak is kept here.
     let peak = Arc::new(AtomicU64::new(0));
@@ -130,9 +154,9 @@ pub async fn run(payload: InvokePayload, deadline: SystemTime, app: App) -> Resu
 
     // Roles flip here: we dialed out, but we are the HTTP/2 server.
     let service = {
-        let (app, inflight, served, peak) = (app.clone(), inflight.clone(), served.clone(), peak.clone());
+        let (app, inflight, served, peak, sockets) = (app.clone(), inflight.clone(), served.clone(), peak.clone(), sockets.clone());
         service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-            let (app, inflight, served, peak) = (app.clone(), inflight.clone(), served.clone(), peak.clone());
+            let (app, inflight, served, peak, sockets) = (app.clone(), inflight.clone(), served.clone(), peak.clone(), sockets.clone());
             let (worker_header, env_header) = (worker_header.clone(), env_header.clone());
             let (closing, token) = (closing.clone(), token.clone());
             async move {
@@ -151,6 +175,18 @@ pub async fn run(payload: InvokePayload, deadline: SystemTime, app: App) -> Resu
                     let body = TrackedBody::new(nextcache::attach(req.into_body(), closing), None);
                     return Ok::<_, Error>(Response::new(body));
                 }
+                // A WebSocket (`websocket.rs`): open until either side ends it, counted apart.
+                if crate::websocket::asked(&req) {
+                    let guard = sockets.enter();
+                    bring_edge_config(&mut req, &app).await;
+                    let mut response = match &*app {
+                        App::Echo => crate::websocket::echo(req, guard),
+                        App::User(app) => app.upgrade(req, guard, closing).await?,
+                    };
+                    response.headers_mut().insert(WORKER_HEADER, worker_header);
+                    response.headers_mut().insert(ENV_HEADER, env_header);
+                    return Ok::<_, Error>(response.map(|body| TrackedBody::new(body, None)));
+                }
                 // Counts the request as in flight until its response body finishes.
                 let guard = inflight.enter();
                 let request_no = served.fetch_add(1, Ordering::Relaxed) + 1;
@@ -168,6 +204,7 @@ pub async fn run(payload: InvokePayload, deadline: SystemTime, app: App) -> Resu
                         None => req.headers_mut().remove(hyper::header::AUTHORIZATION),
                     };
                 }
+                bring_edge_config(&mut req, &app).await;
                 let profile = req.headers_mut().remove(PROFILE_REQUEST_HEADER).is_some() && alone;
                 let busy_start = Instant::now();
                 let cpu_start = if alone { cpu::cpu_us() } else { 0 };
@@ -207,15 +244,20 @@ pub async fn run(payload: InvokePayload, deadline: SystemTime, app: App) -> Resu
                         headers.insert(PROFILE_HEADER, value);
                     }
                 }
+                // Its small pieces go together: the router may leave them unread for a slow visitor.
+                let body = forkrail_common::gather::Gather::sending(body).boxed();
                 Ok::<_, Error>(Response::from_parts(parts, TrackedBody::new(body, Some(guard))))
             }
         })
     };
     let mut conn = Box::pin(
         http2::Builder::new(TokioExecutor::new())
-            // Two more, for the log stream and the cache stream.
-            .max_concurrent_streams(payload.max_inflight + 2)
+            // Two more, for the log stream and the cache stream, and the sockets beside them.
+            .max_concurrent_streams(payload.max_inflight + 2 + forkrail_common::websocket::MAX_PER_WORKER as u32)
             .max_header_list_size(forkrail_common::TUNNEL_MAX_HEADER_LIST)
+            .enable_connect_protocol()
+            // Room for many sockets' small frames at once (`forkrail_common::websocket`).
+            .initial_connection_window_size(forkrail_common::TUNNEL_CONNECTION_WINDOW)
             .serve_connection(TokioIo::new(stream), service),
     );
 
@@ -230,7 +272,7 @@ pub async fn run(payload: InvokePayload, deadline: SystemTime, app: App) -> Resu
             }
             EndReason::RouterClosed
         }
-        _ = idle(&inflight, Duration::from_millis(payload.idle_ms)) => EndReason::Idle,
+        _ = idle(&inflight, &sockets, Duration::from_millis(payload.idle_ms)) => EndReason::Idle,
         _ = tokio::time::sleep(until_deadline) => EndReason::Deadline,
         _ = app.exited() => EndReason::AppExited,
     };

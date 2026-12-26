@@ -69,6 +69,17 @@
 //!   it needs `FORKRAIL_BASE_DOMAIN`) like a visitor's request, sent to a loopback listener of the
 //!   process's own and logged with entry `schedule`. The tester's port takes a message from this
 //!   machine at `POST /_forkrail/schedule-run`, for tests
+//! - `FORKRAIL_QUEUE_URL`: Queues' SQS queue (`forkrail-queue`, see `queue.rs` and
+//!   `deploy/install/queues.yaml`), with `FORKRAIL_QUEUE_BUCKET` (bodies over 192 KB),
+//!   `FORKRAIL_QUEUE_TABLE` (idempotency keys, default `forkrail-queue`) and
+//!   `FORKRAIL_QUEUE_SCHEDULER_ROLE` (the role Scheduler puts messages due later on the queue as);
+//!   `FORKRAIL_QUEUE=memory` keeps all of it in the process instead, for tests. Unset refuses apps'
+//!   queue calls. `FORKRAIL_QUEUE_POLL=0` takes calls but delivers nothing (a router outside the
+//!   queue's region, so `maxConcurrency` is counted in one place); `FORKRAIL_QUEUE_POLLERS` (2)
+//!   long polls at once and `FORKRAIL_QUEUE_INFLIGHT` (1000) deliveries at once, at most
+//! - `FORKRAIL_WORKFLOW_TABLE`: Workflows' DynamoDB table (`forkrail-workflows`, see `workflow.rs`
+//!   and `deploy/install/queues.yaml`), in this router's region or `FORKRAIL_WORKFLOW_REGION`;
+//!   `FORKRAIL_QUEUE=memory` keeps it in the process. Unset refuses the World's calls
 //! - `FORKRAIL_TUNNEL_LISTEN`: listener workers dial into, default `0.0.0.0:7443`; a comma-separated
 //!   list takes the first that's free, so two routers can run at once during a restart
 //! - `FORKRAIL_TUNNEL_ADDR`: tunnel address as reachable from workers, default `127.0.0.1:7443`;
@@ -114,7 +125,7 @@
 //! - `FORKRAIL_BUFFER_BYTES`: request bodies up to this size are read in full before dispatch, and
 //!   responses are pulled up to this far ahead of the client, default 8 MiB
 //! - `FORKRAIL_BUFFER_TOTAL_BYTES`: what all requests and responses together may hold that way,
-//!   default 512 MiB; past it they wait for room
+//!   default 512 MiB, each project's at most a part of it (`buffers.rs`)
 //! - `FORKRAIL_CPU_TARGET_PCT`: CPU budget per worker, as a percentage of the CPU its memory size
 //!   buys (at most one core): a request joins a busy worker only if the learned CPU shares of its
 //!   requests stay within it, default 0 (off). `tools/tune-memory.py` suggests a value
@@ -211,6 +222,9 @@
 //!   table's, `FORKRAIL_EDGE_STREAM_SAMPLE` the log configuration's rate, default 100): one router
 //!   reads it and counts the requests CloudFront answered without a router (its cache, its
 //!   redirects, its own errors) for each host's project
+//! - Projects' drains (see `drains.rs`): on a router with a base domain whose table is in S3, a
+//!   project's logs and Web Analytics events go to the HTTPS endpoints its drains name, within
+//!   seconds; `FORKRAIL_DRAINS=off` sends nothing
 //! - JA4 (see `ja4.rs`): every HTTPS connection's ClientHello is fingerprinted before rustls reads
 //!   it (`ja4` in the access log, `ja4_digest` conditions, `ja4` rate-limit keys)
 //! - System mitigations (see `shield.rs`), before everything for every project:
@@ -299,13 +313,22 @@
 mod acme;
 mod bots;
 mod budgets;
+mod buffers;
 mod cache;
 mod certs;
 mod challenge;
 mod compress;
+mod default_rules;
+mod drains;
 mod early;
 mod edge_cache;
+mod edge_config;
+mod files;
+mod files_api;
+mod files_bucket;
+mod files_presign;
 mod edge_stream;
+mod ending;
 mod events;
 mod firewall;
 mod front;
@@ -319,11 +342,14 @@ mod loops;
 mod own_host;
 mod pool;
 mod protection;
+mod project_shield;
 mod proxy;
 mod ratelimit;
 mod registry;
 mod relay;
 mod routers;
+mod queue;
+mod queue_line;
 mod schedules;
 mod shield;
 mod sink;
@@ -335,6 +361,7 @@ mod tls;
 mod tunnel;
 mod visitor;
 mod wire;
+mod workflow;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -350,7 +377,7 @@ use forkrail_common::routes::{DEFAULT_MEMORY_MB, economic_idle_ms, normalize_hos
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
-use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::server::graceful::GracefulConnection;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -547,6 +574,16 @@ async fn s3_client() -> aws_sdk_s3::Client {
                 .operation_timeout(Duration::from_secs(10))
                 .build(),
         )
+        .load()
+        .await;
+    aws_sdk_s3::Client::new(&config)
+}
+
+/// Files' bucket client: in the home region, with time for a file of gigabytes to go up or down
+/// (`files_bucket.rs`).
+async fn files_s3_client() -> aws_sdk_s3::Client {
+    let config = in_state_region(aws_config::defaults(BehaviorVersion::latest()))
+        .timeout_config(TimeoutConfig::builder().connect_timeout(Duration::from_secs(3)).operation_timeout(Duration::from_secs(3600)).build())
         .load()
         .await;
     aws_sdk_s3::Client::new(&config)
@@ -901,7 +938,8 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
     edge_server.http1().header_read_timeout(front::IDLE);
     let server = Arc::new(server);
     let edge_server = Arc::new(edge_server);
-    let graceful = GracefulShutdown::new();
+    // Every open connection holds a receiver, and finishes what it carries once told.
+    let (finish, _) = tokio::sync::watch::channel(false);
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
@@ -941,11 +979,12 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
                 Some(spend::ledger().client(wire::hold(&tcp), zone))
             }
         };
-        let watcher = graceful.watcher();
+        let wire = proxy::socket::Wire(std::os::fd::AsRawFd::as_raw_fd(&tcp));
+        let standing = Arc::new(Standing { _admitted: admitted, meter: meter.clone() });
+        let finish = finish.subscribe();
         let server = if edge { edge_server.clone() } else { server.clone() };
         let (proxy, tls) = (proxy.clone(), tls.clone());
         tokio::spawn(async move {
-            let _admitted = admitted;
             match (kind, tls) {
                 (Listener::Tls, Some(tls)) => {
                     // In the connection's task, so a slow handshake never holds up accepting. The
@@ -962,7 +1001,7 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
                         Ok::<_, std::io::Error>((stream, ja4.map(Arc::<str>::from), early))
                     };
                     match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await {
-                        Ok(Ok((stream, ja4, early))) => connection(stream, peer, Listener::Tls, &server, proxy, watcher, ja4, early, meter.clone(), edge).await,
+                        Ok(Ok((stream, ja4, early))) => connection(stream, peer, Listener::Tls, &server, proxy, finish, ja4, early, meter, edge, wire, &standing).await,
                         Ok(Err(e)) => {
                             TLS_FAILED.fetch_add(1, Ordering::Relaxed);
                             debug!(%peer, error = %e, "TLS handshake failed");
@@ -973,28 +1012,64 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
                         }
                     }
                 }
-                (kind, _) => connection(tcp, peer, kind, &server, proxy, watcher, None, None, meter.clone(), false).await,
+                (kind, _) => connection(tcp, peer, kind, &server, proxy, finish, None, None, meter, false, wire, &standing).await,
             }
-            // Its last counts, a failed handshake's included (they're the install's).
-            if let Some(meter) = meter {
-                meter.close(spend::ledger());
-            }
+            // Its last counts, a failed handshake's included (they're the install's), unless a
+            // WebSocket has the connection now: then they're taken when that ends.
+            drop(standing);
         });
     }
     drop(listener);
     let until = tokio::time::Instant::now() + CLOSE_GRACE;
-    while graceful.count() > 0 && tokio::time::Instant::now() < until {
+    while finish.receiver_count() > 0 && tokio::time::Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    graceful.shutdown().await;
+    finish.send_replace(true);
+    finish.closed().await;
 }
 
+/// What an open connection counts as while it's open: one of its address's (`shield.rs`), and bytes
+/// on the spend ledger (`spend.rs`). Both end with its last holder: its own task, or the WebSocket
+/// that took it over, since the HTTP server is done with a connection as soon as it's upgraded.
+pub struct Standing {
+    _admitted: Option<shield::Conn>,
+    meter: Option<Arc<spend::Conn>>,
+}
+
+impl Drop for Standing {
+    fn drop(&mut self) {
+        if let Some(meter) = &self.meter {
+            meter.close(spend::ledger());
+        }
+    }
+}
+
+/// On each request of a connection: its standing, for a WebSocket to hold (`proxy::socket::ask`).
+/// Weak, so nothing else that keeps a request's extensions ever keeps a closed connection counted.
+#[derive(Clone)]
+pub struct StandingOf(pub std::sync::Weak<Standing>);
+
 /// While the router drains, an HTTP/1 response asks the client to close the connection after it.
-fn closing(mut response: hyper::Response<proxy::ResponseBody>, version: hyper::Version) -> hyper::Response<proxy::ResponseBody> {
-    if version <= hyper::Version::HTTP_11 && DRAINING.load(Ordering::Relaxed) {
+/// On HTTP/2 its end goes with its last piece (`ending.rs`).
+fn closing(mut response: hyper::Response<proxy::ResponseBody>, version: hyper::Version, ends: &Arc<ending::Ends>) -> hyper::Response<proxy::ResponseBody> {
+    // Not on a WebSocket's 101: the connection is the socket's from then on (`proxy::socket`).
+    if version <= hyper::Version::HTTP_11 && DRAINING.load(Ordering::Relaxed) && response.status() != hyper::StatusCode::SWITCHING_PROTOCOLS {
         response.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("close"));
     }
-    response
+    ending::with_last(response, version, ends)
+}
+
+/// Run a connection to its end. It takes no more requests, and finishes those it has, once the
+/// router drains (`finish`) or it has sent too many empty frames (`ending.rs`).
+async fn carry<C: GracefulConnection<Error = BoxError>>(conn: C, mut finish: tokio::sync::watch::Receiver<bool>, ends: Arc<ending::Ends>) -> Result<(), BoxError> {
+    let mut conn = std::pin::pin!(conn);
+    tokio::select! {
+        ended = conn.as_mut() => return ended,
+        _ = finish.wait_for(|finish| *finish) => {}
+        _ = ends.worn() => {}
+    }
+    conn.as_mut().graceful_shutdown();
+    conn.await
 }
 
 async fn connection<IO>(
@@ -1003,11 +1078,13 @@ async fn connection<IO>(
     kind: Listener,
     server: &auto::Builder<TokioExecutor>,
     proxy: Arc<Proxy>,
-    watcher: hyper_util::server::graceful::Watcher,
+    finish: tokio::sync::watch::Receiver<bool>,
     ja4: Option<Arc<str>>,
     early: Option<early::Expected>,
     meter: Option<Arc<spend::Conn>>,
     edge: bool,
+    wire: proxy::socket::Wire,
+    standing: &Arc<Standing>,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1015,6 +1092,8 @@ async fn connection<IO>(
     let opened = std::time::Instant::now();
     // How many requests the connection has carried: each request's place on it (`front::ConnSeq`).
     let carried = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let ends = Arc::new(ending::Ends::default());
+    let of_each = ends.clone();
     let result = match kind {
         Listener::Redirect => {
             let meter = meter.clone();
@@ -1024,27 +1103,33 @@ async fn connection<IO>(
                 }
                 let version = req.version();
                 let response = proxy::port80(req, proxy.clone(), peer);
-                async move { Ok::<_, Infallible>(closing(response.await, version)) }
+                let ends = of_each.clone();
+                async move { Ok::<_, Infallible>(closing(response.await, version, &ends)) }
             });
-            watcher.watch(server.serve_connection(io, service).into_owned()).await
+            carry(server.serve_connection(io, service).into_owned(), finish, ends.clone()).await
         }
         Listener::Plain(entry) => {
             let meter = meter.clone();
+            let standing = StandingOf(Arc::downgrade(standing));
             let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                 if let Some(meter) = &meter {
                     req.extensions_mut().insert(meter.clone());
                 }
+                req.extensions_mut().insert(wire);
+                req.extensions_mut().insert(standing.clone());
                 let version = req.version();
                 let response = proxy::handle(req, proxy.clone(), peer, entry);
-                async move { response.await.map(|r| closing(r, version)) }
+                let ends = of_each.clone();
+                async move { response.await.map(|r| closing(r, version, &ends)) }
             });
-            watcher.watch(server.serve_connection(io, service).into_owned()).await
+            carry(server.serve_connection_with_upgrades(io, service).into_owned(), finish, ends.clone()).await
         }
         Listener::Tls => {
             // A worker started at the handshake is kept for the connection's first request until
             // it has its answer (or the connection ends).
             let early = std::sync::Mutex::new(early);
             let meter = meter.clone();
+            let standing = StandingOf(Arc::downgrade(standing));
             let seq = carried.clone();
             let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                 if let Some(ja4) = &ja4 {
@@ -1054,16 +1139,19 @@ async fn connection<IO>(
                 if let Some(meter) = &meter {
                     req.extensions_mut().insert(meter.clone());
                 }
+                req.extensions_mut().insert(wire);
+                req.extensions_mut().insert(standing.clone());
                 let version = req.version();
                 let expected = early.lock().unwrap().take();
                 let response = proxy::handle(req, proxy.clone(), peer, Entry::Https);
+                let ends = of_each.clone();
                 async move {
                     let response = response.await;
                     drop(expected);
-                    response.map(|r| closing(r, version))
+                    response.map(|r| closing(r, version, &ends))
                 }
             });
-            watcher.watch(server.serve_connection(io, service).into_owned()).await
+            carry(server.serve_connection_with_upgrades(io, service).into_owned(), finish, ends.clone()).await
         }
     };
     if edge {
@@ -1072,7 +1160,7 @@ async fn connection<IO>(
         // (too many resets of its own making, too many small DATA frames), and so does the edge
         // when it closes: each end is said, with its reason, so a group of requests cut short
         // (`client_gone`) can be traced to it.
-        info!(%peer, requests = carried.load(Ordering::Relaxed), open_s = opened.elapsed().as_secs(), error = %edge_end(&result), "edge connection ended");
+        info!(%peer, requests = carried.load(Ordering::Relaxed), empty_ends = ends.empty(), open_s = opened.elapsed().as_secs(), error = %edge_end(&result), "edge connection ended");
     } else if let Err(e) = result {
         debug!(%peer, error = %e, "client connection ended");
     }
@@ -1326,6 +1414,20 @@ async fn main() -> Result<(), BoxError> {
             None => warn!("FORKRAIL_EDGE_STREAM is set, but the routing table isn't in S3 (FORKRAIL_ROUTES): the stream's lease is kept beside it, so it isn't read"),
         }
     }
+    // Projects' drains (drains.rs), on a public router whose table is in S3 (unless
+    // `FORKRAIL_DRAINS=off`).
+    if let (Some(bucket), Some(_), false) = (state_bucket(), base_domain.as_ref(), env_or("FORKRAIL_DRAINS", "on") == "off") {
+        let config = in_state_region(aws_config::defaults(BehaviorVersion::latest()))
+            .timeout_config(TimeoutConfig::builder().connect_timeout(Duration::from_secs(3)).operation_timeout(Duration::from_secs(10)).build())
+            .load()
+            .await;
+        let aws = drains::Aws { kms: aws_sdk_kms::Client::new(&config), s3: s3_client().await, bucket: bucket.clone() };
+        let here = registry.here();
+        let router = format!("{here}/{}", forkrail_common::random_hex(6));
+        drains::start(registry.clone(), aws, router.clone(), here.clone())?;
+        let home = std::env::var("FORKRAIL_STATE_REGION").ok().filter(|r| !r.is_empty()).is_none_or(|home| home == here);
+        tokio::spawn(drains::builds(s3_client().await, bucket, router, home));
+    }
 
     let egress = tunnel::parse_egress(&env_or("FORKRAIL_EGRESS_TARGETS", "")).map_err(|e| format!("FORKRAIL_EGRESS_TARGETS: {e}"))?;
     if !egress.is_empty() {
@@ -1402,6 +1504,23 @@ async fn main() -> Result<(), BoxError> {
     tokio::spawn(proxy.salts.clone().tend());
     proxy.challenges = challenges_from_env().await?;
     proxy.images = images_from_env(proxy.statics.clone()).await?;
+    // Edge Config's stores, read from the same bucket as the files (`edge_config.rs`), from the
+    // table as it is now and as it changes.
+    if let Some(statics) = &proxy.statics {
+        edge_config::init(statics.clone());
+        if let Some(stores) = edge_config::get() {
+            stores.set_table(&proxy.registry.current_routes());
+        }
+    }
+    // Files, from the home bucket (`files.rs`): answered on the storage host once the table names
+    // one.
+    if let Some(bucket) = std::env::var("FORKRAIL_FILES_BUCKET").ok().filter(|b| !b.is_empty()).or_else(state_bucket) {
+        let here = proxy.registry.here();
+        let home = std::env::var("FORKRAIL_STATE_REGION").ok().filter(|r| !r.is_empty()).unwrap_or_else(|| here.clone());
+        let ssm = if std::env::var("FORKRAIL_FILES_TOKEN_KEY").is_ok() { None } else { Some(ssm_client().await) };
+        let s3 = files_s3_client().await;
+        files::init(files_bucket::Bucket { s3, bucket, home, here }, ssm, &proxy.registry.current_routes());
+    }
     proxy.firewalls = firewall::Firewalls::with_buckets(env_num("FORKRAIL_RATE_LIMIT_BUCKETS", ratelimit::DEFAULT_BUCKETS as u64)? as usize);
     tokio::spawn(proxy.firewalls.counters.clone().sweep_every(ratelimit::SWEEP_EVERY));
     let defaults = shield::Settings::default();
@@ -1452,6 +1571,24 @@ async fn main() -> Result<(), BoxError> {
     let schedule_listener = TcpListener::bind("127.0.0.1:0").await?;
     let runs = schedules::Runs::new(schedule_listener.local_addr()?, proxy.registry.clone());
     proxy.schedules = Some(runs.clone());
+    // Queues' deliveries come back in through the same listener (`queue.rs`).
+    let queues = match queue_line::from_env().await? {
+        Some(line) => {
+            let inflight = env_num("FORKRAIL_QUEUE_INFLIGHT", queue::DEFAULT_INFLIGHT as u64)? as usize;
+            let here = proxy.registry.here();
+            let queues = queue::Queues::new(proxy.registry.clone(), schedule_listener.local_addr()?, line, proxy.challenger.derive(b"forkrail-queue"), &here, inflight);
+            queue::init(queues.clone());
+            Some(queues)
+        }
+        None => {
+            info!("FORKRAIL_QUEUE_URL unset: apps' queue calls are refused");
+            None
+        }
+    };
+    match workflow::Workflows::from_env(&proxy.registry.here()).await {
+        Some(store) => workflow::init(workflow::Workflows::new(store, &proxy.registry.here(), spend::ledger().clone())),
+        None => info!("FORKRAIL_WORKFLOW_TABLE unset: workflows' calls are refused"),
+    }
     let proxy = Arc::new(proxy);
     if let Some(cache) = proxy.cache.clone() {
         start_pages(&proxy, cache, directory.subscribe());
@@ -1468,6 +1605,21 @@ async fn main() -> Result<(), BoxError> {
             tokio::spawn(runs.clone().poll(client, queue, stop.clone()));
         }
         None => info!("FORKRAIL_SCHEDULE_QUEUE unset: schedules run only from the tester's port"),
+    }
+    if let Some(queues) = queues {
+        match env_or("FORKRAIL_QUEUE_POLL", "1") != "0" {
+            true => {
+                if base_domain.is_none() {
+                    warn!("queues without FORKRAIL_BASE_DOMAIN: no delivery can find its deployment");
+                }
+                let pollers = env_num("FORKRAIL_QUEUE_POLLERS", 2)?.max(1);
+                for _ in 0..pollers {
+                    tokio::spawn(queues.clone().poll(stop.clone()));
+                }
+                tokio::spawn(queues.clone().tend(stop.clone()));
+            }
+            false => info!("FORKRAIL_QUEUE_POLL=0: this router takes apps' queue calls and delivers none"),
+        }
     }
 
     // HTTPS starts once there's a certificate; the first issuance can take a minute. The router
@@ -1548,12 +1700,18 @@ async fn main() -> Result<(), BoxError> {
     info!("shutting down: draining in-flight requests");
     DRAINING.store(true, Ordering::Relaxed);
     let _ = stop_tx.send(true);
+    // Open WebSockets close over the next seconds, in random order (`proxy::socket`).
+    proxy::socket::close_all();
     let drained = async {
         for server in servers {
             let _ = server.await;
         }
         // And the requests other routers sent to run here, which refuse new ones meanwhile.
         while relay::running() > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // And the WebSockets, closed by now or soon.
+        while proxy::socket::count() > 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };

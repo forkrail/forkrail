@@ -15,7 +15,7 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use forkrail_common::install::lock_key;
+use forkrail_common::install::{DASHBOARD_PROJECT, lock_key};
 use forkrail_common::routes::{DEFAULT_MAX_DURATION_S, DEFAULT_MEMORY_MB, Deployment, Routes};
 use serde::{Deserialize, Serialize};
 
@@ -428,10 +428,24 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
     }
     let published = async {
         let fresh = fresh?;
+        // Its first deployment ready: the project gets the default firewall rules with it.
+        let first = crate::skew::is_new(fresh.as_ref());
         // Deleted while this waited for its lock (project.rs `delete` holds it): nothing of it may
         // come back, its env values least of all.
         if dest.current.is_some() && fresh.is_none() {
             bail!("{project} was deleted while deployment {id} waited to publish; nothing was published");
+        }
+        // The dashboard's, building or publishing as an upgrade began: production is the
+        // upgrade's, and this one keeps its own address (install/upgrade.rs `dashboard_taken`).
+        // Read under the lock, which going back waits for: whichever is later sees the other.
+        let mut live = live;
+        if live && project == DASHBOARD_PROJECT {
+            let recorded = ctx.store.get_value::<DeploymentRecord>(&state::deployment_key(id)).await?;
+            let asked = recorded.and_then(|r| state::parse_rfc3339_ms(&r.created)).unwrap_or_else(|| state::now_ms().saturating_sub(started.elapsed().as_millis() as u64));
+            if let Some(why) = crate::install::upgrade::dashboard_taken(ctx, project, asked).await? {
+                log(&format!("{why}: production is left as it is"));
+                live = false;
+            }
         }
         let (version, replicas, got) = match (&cfg, &package_key, &code_sha256) {
             (Some(cfg), Some(package_key), Some(code_sha256)) => {
@@ -513,11 +527,13 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
             redeploy_of: opts.redeploy_of.clone(),
             kept_source: kept_source.clone(),
             builder: None,
+            closing: None,
             upload: None,
             github_deployment: None,
             pinned: Some(Pinned { memory_mb: build.memory_mb, max_duration_s: build.max_duration_s, concurrent: build.concurrent, floor: build.floor, regions: build.regions.clone() }),
             importer: build.importer.clone(),
             schedules: build.schedules.clone(),
+            queues: build.queues.clone(),
             functions: build.functions.clone(),
             deploy_hook: None,
             skew_protection: build.skew_protection,
@@ -574,6 +590,7 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
             rules: record.rules.clone(),
             images: record.images.clone(),
             schedules: if has_function { record.schedules.clone() } else { Vec::new() },
+            queues: if has_function { record.queues.clone() } else { Vec::new() },
             // For skew protection's maximum age, counted from creation as on Vercel: for a build
             // in the builder, when it was asked for.
             created: state::parse_rfc3339(&record.created),
@@ -595,6 +612,7 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
                 let mut routes = routes.unwrap_or_default();
                 routes.deployments.insert(id.clone(), entry.clone());
                 crate::skew::default_after_build(&mut routes, project, build.skew_protection);
+                crate::firewall::default_rules::at_first_deployment(&mut routes, project, first);
                 for host in &record.hosts {
                     // Never a host that serves another project (no project's name allows it; a
                     // table edited by hand might).
@@ -630,11 +648,11 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
                 Ok(p)
             })
             .await?;
-        Ok::<_, anyhow::Error>((version, replicas, record, routes))
+        Ok::<_, anyhow::Error>((version, replicas, record, routes, live))
     }
     .await;
     lock.release(ctx).await;
-    let (version, replicas, record, routes) = published?;
+    let (version, replicas, record, routes, live) = published?;
     crate::events::deployment(ctx, crate::events::DEPLOYMENT_SUCCEEDED, &record).await;
     if live {
         crate::events::deployment(ctx, crate::events::DEPLOYMENT_PROMOTED, &record).await;

@@ -501,6 +501,8 @@ pub struct Imported {
     pub crons: Vec<Cron>,
     /// `config.json`'s schedules (path targets only: the import refuses the others).
     pub schedules: Option<serde_json::Map<String, Value>>,
+    /// Its functions' queue consumers (`experimentalTriggers`), each at its function's path.
+    pub queues: Vec<forkrail_common::queue::Consumer>,
     /// The framework, as the output names it (`sveltekit`), for the record.
     pub framework: Option<String>,
     /// Image Optimization's settings (`config.json`'s `images`), as written.
@@ -567,6 +569,7 @@ pub fn import(project: &Path, output: Output, vercel_json: &serde_json::Map<Stri
         }
     }
     let mut env: BTreeMap<String, String> = BTreeMap::new();
+    let mut queues: Vec<forkrail_common::queue::Consumer> = Vec::new();
     // Functions a route runs as Routing Middleware (`middlewarePath`): not paths anyone can ask for
     // (seen on Vercel: a middleware function's own path is a 404), only the router calls them.
     let middleware = middleware_functions(config.routes.as_deref().unwrap_or_default());
@@ -590,9 +593,15 @@ pub fn import(project: &Path, output: Output, vercel_json: &serde_json::Map<Stri
         if f.config.aws_lambda_handler.is_some() {
             bail!("{framework}'s function {} is written for AWS Lambda's own handler signature (`awsLambdaHandler`), which forkrail doesn't run yet", f.path);
         }
-        // Functions Vercel runs on an event (Vercel Queues, Vercel Schedules), not by a request.
-        if f.config.other.get("experimentalTriggers").is_some_and(|t| t.as_array().is_none_or(|t| !t.is_empty())) {
-            bail!("{framework}'s function {} runs on Vercel's triggers (`experimentalTriggers`: Vercel Queues or Schedules), which forkrail doesn't run yet", f.path);
+        // Functions Vercel runs on an event: queue messages are posted to the function's own path
+        // (`forkrail_common::queue`); other triggers (Vercel Schedules sent to a function) aren't run.
+        if let Some(triggers) = f.config.other.get("experimentalTriggers") {
+            let file = f.path.trim_start_matches('/');
+            let (found, skipped) = forkrail_common::queue::consumers_of(triggers, file, &f.path).map_err(|e| anyhow::anyhow!("{framework}'s function {e}"))?;
+            if let Some(kind) = skipped.first() {
+                bail!("{framework}'s function {} runs on a `{kind}` trigger, which forkrail doesn't run yet: it runs `{}` triggers (Vercel Queues)", f.path, forkrail_common::queue::TRIGGER_TYPE);
+            }
+            queues.extend(found);
         }
         if f.config.should_add_sourcemap_support {
             warnings.push(format!("{}: source maps in stack traces aren't added", f.path));
@@ -729,6 +738,7 @@ pub fn import(project: &Path, output: Output, vercel_json: &serde_json::Map<Stri
         floor,
         crons: config.crons.clone(),
         schedules: config.schedules.clone(),
+        queues,
         images: config.images.clone(),
         framework: framework_slug,
         static_dir: output.static_dir(),
@@ -1125,6 +1135,30 @@ mod tests {
         let i = import(&root, read(&root).unwrap(), &serde_json::Map::new(), "boa").unwrap();
         assert_eq!(i.outline.functions.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["/hello"]);
         assert_eq!(i.outline.middleware, vec![MiddlewareOutline { function: "/_middleware".into(), entry: None, matcher: Some(vec!["/about".into(), "/(.*)".into()]), edge: true }]);
+    }
+
+    #[test]
+    fn queue_triggers_import() {
+        // The Workflow SDK's Build Output (`@workflow/builders`): its flow function takes the
+        // workflow topics as the consumer `default`.
+        let root = temp();
+        write(&root, "config.json", r#"{"version": 3}"#);
+        write(
+            &root,
+            ".well-known/workflow/v1/flow.func/.vc-config.json".replace(".well", "functions/.well").as_str(),
+            r#"{"runtime": "nodejs24.x", "handler": "index.mjs", "maxDuration": "max", "experimentalTriggers": [{"type": "queue/v2beta", "topic": "__wkf_workflow_*", "consumer": "default", "retryAfterSeconds": 5, "initialDelaySeconds": 0}]}"#,
+        );
+        write(&root, "functions/.well-known/workflow/v1/flow.func/index.mjs", "");
+        write(&root, "functions/api/jobs.func/.vc-config.json", r#"{"runtime": "nodejs24.x", "handler": "index.js", "experimentalTriggers": [{"type": "queue/v2beta", "topic": "jobs"}]}"#);
+        write(&root, "functions/api/jobs.func/index.js", "");
+        let i = import(&root, read(&root).unwrap(), &serde_json::Map::new(), "boa").unwrap();
+        let mut got: Vec<(&str, &str, &str)> = i.queues.iter().map(|c| (c.path.as_str(), c.group.as_str(), c.topic.as_str())).collect();
+        got.sort();
+        assert_eq!(got, [("/.well-known/workflow/v1/flow", "default", "__wkf_workflow_*"), ("/api/jobs", "api_Sjobs", "jobs")]);
+        // Another kind of trigger isn't run.
+        write(&root, "functions/api/jobs.func/.vc-config.json", r#"{"runtime": "nodejs24.x", "handler": "index.js", "experimentalTriggers": [{"type": "schedule/v1beta", "topic": "x"}]}"#);
+        let err = import(&root, read(&root).unwrap(), &serde_json::Map::new(), "boa").unwrap_err().to_string();
+        assert!(err.contains("schedule/v1beta") && err.contains("queue/v2beta"), "{err}");
     }
 
     #[test]

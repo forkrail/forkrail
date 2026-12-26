@@ -1865,7 +1865,7 @@ dependencies = [
 
 [[package]]
 name = "forkrail-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -1977,9 +1977,12 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "aws-config",
+ "aws-sdk-dynamodb",
  "aws-sdk-kinesis",
+ "aws-sdk-kms",
  "aws-sdk-lambda",
  "aws-sdk-s3",
+ "aws-sdk-scheduler",
  "aws-sdk-sqs",
  "aws-sdk-ssm",
  "base64 0.22.1",

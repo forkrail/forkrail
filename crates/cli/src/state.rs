@@ -527,6 +527,15 @@ impl Status {
     }
 }
 
+/// A remote build's end in one run's hands (`DeploymentRecord::closing`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Closing {
+    /// The control function's request, which Lambda keeps when it runs one again.
+    pub by: String,
+    /// Until when (Unix seconds): one that died in the middle is forgotten then.
+    pub until: u64,
+}
+
 /// Why a deployment ended in `error`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failure {
@@ -707,6 +716,10 @@ pub struct DeploymentRecord {
     /// where it was deployed from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder: Option<String>,
+    /// Who is ending its remote build now, publishing it if it was built (remote.rs `claim`): the
+    /// build's end may be reported twice at once. Gone once it's ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing: Option<Closing>,
     /// The source a remote build was made from, at `uploads/<project>/<sha256>.zip`: what a rebuild
     /// starts from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -726,6 +739,9 @@ pub struct DeploymentRecord {
     /// Its schedules (`crons` and `schedules`), run while it's production.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<forkrail_common::schedules::Schedule>,
+    /// Its queue consumers, which a router delivers its queue messages to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queues: Vec<forkrail_common::queue::Consumer>,
     /// The deploy hook that made it, for `via: hook`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy_hook: Option<HookRef>,

@@ -34,7 +34,7 @@ use super::{DEFAULT_REGION, NEVER_ENV, aws, checks, find, stacks};
 ///    the builder, the guard, the retention and the schedules stacks point at;
 /// 3. the roles everything above ran as, and the stacks of the keys (which keep their keys).
 const STACK_WAVES: &[&[&str]] = &[
-    &["install-router", "install-analytics", "upgrade", "guard", "screenshot", "image", "builder", "retention", "schedules", "web", "state", "notify", "registry", "install-fetch"],
+    &["install-router", "install-analytics", "upgrade", "guard", "screenshot", "image", "builder", "retention", "schedules", "queues", "web", "state", "notify", "registry", "install-fetch"],
     &["install-network", "control"],
     &["install-roles", "install-secrets", "secrets"],
 ];
@@ -188,6 +188,9 @@ pub async fn remove(config: &SdkConfig, caller: &checks::Caller, record: &Record
         // The stacks. The bucket is emptied before them: some resources (the image optimizer's)
         // write into it.
         left.note(&format!("the bucket {bucket}"), try_twice("emptying the bucket", &region, || empty_bucket(config, &bucket)).await);
+        // The queues stack's own bucket (queues.yaml): its messages' bodies and those given up on.
+        let queue_bucket = format!("{}-{}-{region}", forkrail_common::queue::LINE, caller.account);
+        left.note(&format!("the bucket {queue_bucket}"), try_twice("emptying the queues' bucket", &region, || empty_bucket(config, &queue_bucket)).await);
         (left.say)(format!("  …  deleting forkrail's {} stacks, side by side where they don't need each other (a few minutes)", STACK_WAVES.iter().map(|w| w.len()).sum::<usize>()));
         for wave in STACK_WAVES {
             let deletes = wave.iter().map(|name| {
@@ -430,8 +433,8 @@ async fn schedule_groups(config: &SdkConfig) -> Result<(), String> {
     let groups = scheduler.list_schedule_groups().name_prefix("forkrail-").send().await.map_err(|e| aws_text(&e))?;
     for group in groups.schedule_groups() {
         let Some(name) = group.name() else { continue };
-        // The retention stack's own group goes with its stack.
-        if name == "forkrail-retention" {
+        // The retention and queues stacks' own groups go with their stacks.
+        if name == "forkrail-retention" || name == forkrail_common::queue::LINE {
             continue;
         }
         match scheduler.delete_schedule_group().name(name).send().await {
@@ -627,15 +630,17 @@ mod tests {
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), count, "a stack is in two waves");
-        assert_eq!(count, 19);
+        assert_eq!(count, 20);
         for name in &all {
             assert!(super::super::stacks::template(name).is_some(), "no template {name}");
         }
         let wave = |name: &str| STACK_WAVES.iter().position(|w| w.contains(&name)).unwrap();
         assert!(wave("install-network") > wave("install-router") && wave("install-network") > wave("install-analytics"));
-        for user in ["builder", "guard", "retention", "schedules", "upgrade"] {
+        for user in ["builder", "guard", "retention", "schedules", "upgrade", "queues"] {
             assert!(wave("control") > wave(user));
         }
+        // Queues' policies are on the routers' role.
+        assert!(wave("install-roles") > wave("queues"));
         assert!(STACK_WAVES[..2].iter().all(|w| !w.contains(&"install-roles")));
     }
 }

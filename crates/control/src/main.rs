@@ -27,7 +27,8 @@
 //! It also listens on the builds topic (`forkrail-builds`), where Lambda reports how each of the
 //! builder's invocations ended: it publishes what was built, or records why not
 //! (forkrail_cli::remote::finished). Those notices are checked against the deployment's record, since
-//! the code a build runs can publish to the topic too.
+//! the code a build runs can publish to the topic too. One that never comes is made up for: it
+//! looks at every build under way once a minute (forkrail_cli::buildcheck).
 //!
 //! The dashboard says who is asking and with what role, and checks the role itself. A request that
 //! names a role is checked against it here too (`permitted`): a developer's stays within previews
@@ -40,7 +41,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use aws_config::BehaviorVersion;
 use forkrail_cli::deploy::{self, Ctx, PreviewEnv, PreviewEnvDiffers, Redeploy, Redeployed};
 use forkrail_cli::project::{self, Change};
@@ -57,7 +58,13 @@ use forkrail_cli::firewall::{self, FirewallOp};
 use forkrail_cli::retention::{self, RetentionOp};
 use forkrail_cli::project_routing::{self, RedirectsOp, RoutesOp};
 use forkrail_cli::deploy_hooks::{self, DeployHooksOp};
-use forkrail_cli::{remote, source, templates};
+use forkrail_cli::databases::{self, DbOp};
+use forkrail_cli::queues::{self, QueuesOp};
+use forkrail_cli::workflows::{self, WorkflowsOp};
+use forkrail_cli::drains::{self, DrainsOp};
+use forkrail_cli::edge_config::{self, EdgeConfigOp};
+use forkrail_cli::files::{self, FilesOp};
+use forkrail_cli::{buildcheck, remote, source, templates};
 use forkrail_common::install::BUILDS_TOPIC;
 use forkrail_cli::state::{EnvTarget, GitCommit, Target, Via};
 use forkrail_cli::env as env_vars;
@@ -331,6 +338,21 @@ enum Request {
         #[serde(flatten)]
         op: SpendOp,
     },
+    /// A project's queue messages given up on (queues.rs): list, send again.
+    Queues {
+        #[serde(flatten)]
+        op: QueuesOp,
+    },
+    /// A project's workflow run (workflows.rs): cancel it, run it again.
+    Workflows {
+        #[serde(flatten)]
+        op: WorkflowsOp,
+    },
+    /// A project's drains (drains.rs): list, make, change, test, delete.
+    Drains {
+        #[serde(flatten)]
+        op: DrainsOp,
+    },
     /// A project's firewall, or the install's without `project` (firewall.rs): look, change
     /// (staged), diff, publish, restore, discard, test.
     Firewall {
@@ -360,6 +382,22 @@ enum Request {
     Retention {
         #[serde(flatten)]
         op: RetentionOp,
+    },
+    /// Databases at providers, in the install's own accounts there (databases.rs): link an
+    /// account, make one, connect it to projects, look, delete.
+    Databases {
+        #[serde(flatten)]
+        op: DbOp,
+    },
+    /// Edge Config stores (edge_config.rs): make, change, look, read tokens, connect to projects.
+    EdgeConfig {
+        #[serde(flatten)]
+        op: EdgeConfigOp,
+    },
+    /// Files stores (files.rs): make, connect to projects, tokens, look into, delete.
+    Files {
+        #[serde(flatten)]
+        op: FilesOp,
     },
     /// Whether the function answers, and for which install.
     Ping,
@@ -417,10 +455,14 @@ async fn main() -> Result<(), Error> {
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
         // The audit line goes to stderr here, so stdout is the answer alone.
         ONCE.store(true, std::sync::atomic::Ordering::Relaxed);
-        println!("{}", handle(ctx, serde_json::from_str(&text)?).await);
+        println!("{}", handle(ctx, serde_json::from_str(&text)?, "once").await);
         return Ok(());
     }
-    lambda_runtime::run(service_fn(move |event: LambdaEvent<Value>| async move { Ok::<Value, Error>(handle(ctx, event.payload).await) })).await
+    lambda_runtime::run(service_fn(move |event: LambdaEvent<Value>| async move {
+        // Lambda runs a request again under the same id.
+        Ok::<Value, Error>(handle(ctx, event.payload, &event.context.request_id).await)
+    }))
+    .await
 }
 
 /// Answering one request from a terminal (`--once`), not Lambda.
@@ -494,12 +536,26 @@ async fn spend_paused(ctx: &Ctx, records: &[Value], started: Instant) -> Value {
     json!({"batchItemFailures": failed})
 }
 
-/// Rounds of taking production deployments' code caches (the CLI's codecache.rs), due now or to be
-/// held back once more. None comes back to be tried again: the next round makes up for one that
-/// failed, and a deployment does without.
-async fn code_caches(ctx: &Ctx, records: &[Value], started: Instant) -> Value {
+/// What control sends itself for later, in one queue: looks at builds under way (the CLI's
+/// buildcheck.rs), and rounds of taking production deployments' code caches (its codecache.rs), due
+/// now or to be held back once more. No round comes back to be tried again: the next makes up for
+/// one that failed, and a deployment does without. A look does when the build's next one couldn't
+/// be sent.
+async fn sent_for_later(ctx: &Ctx, records: &[Value], request: &str, started: Instant) -> Value {
+    let mut failed = Vec::new();
     for record in records {
         let message = record.get("body").and_then(Value::as_str).unwrap_or_default();
+        if let Some(id) = buildcheck::build_of(message) {
+            match buildcheck::take(ctx, message, request).await {
+                Ok(None) => {}
+                Ok(Some(outcome)) => build_ended(ctx, &id, Some("check"), outcome, started).await,
+                Err(e) => {
+                    log("build_check", None, &json!({"id": id}), Err(&format!("{e:#}")), started);
+                    failed.push(json!({"itemIdentifier": record.get("messageId")}));
+                }
+            }
+            continue;
+        }
         let about = serde_json::from_str::<Value>(message).unwrap_or_default();
         match forkrail_cli::codecache::take(ctx, message).await {
             Ok(None) => {}
@@ -510,21 +566,23 @@ async fn code_caches(ctx: &Ctx, records: &[Value], started: Instant) -> Value {
             Err(e) => log("code_cache", None, &about, Err(&format!("{e:#}")), started),
         }
     }
-    json!({"batchItemFailures": []})
+    json!({"batchItemFailures": failed})
 }
 
-async fn handle(ctx: &Ctx, payload: Value) -> Value {
+/// Answer one invocation; `request` is its id.
+async fn handle(ctx: &Ctx, payload: Value, request: &str) -> Value {
     let started = Instant::now();
     if let Some(records) = payload.get("Records").and_then(Value::as_array) {
-        // SQS: the routers' spend pauses (FORKRAIL_SPEND_QUEUE), code caches' rounds; SNS: builds' ends.
+        // SQS: the routers' spend pauses (FORKRAIL_SPEND_QUEUE), what control sent itself for
+        // later; SNS: builds' ends.
         let first = |key: &str| records.first().and_then(|r| r.get(key)).and_then(Value::as_str);
         if first("eventSource") == Some("aws:sqs") {
             if first("eventSourceARN").and_then(|arn| arn.rsplit(':').next()) == Some(forkrail_common::codecache::QUEUE) {
-                return code_caches(ctx, records, started).await;
+                return sent_for_later(ctx, records, request, started).await;
             }
             return spend_paused(ctx, records, started).await;
         }
-        return builds_ended(ctx, records, started).await;
+        return builds_ended(ctx, records, request, started).await;
     }
     let action = payload.get("action").and_then(Value::as_str).unwrap_or("").to_owned();
     let invocation = match serde_json::from_value::<Invocation>(payload) {
@@ -630,8 +688,21 @@ async fn run(ctx: &Ctx, request: Request, actor: Option<&str>, via: Via) -> Resu
         Request::Cache { op } => purge::run(ctx, op, actor).await?,
         Request::Protection { op } => protection::run(ctx, op).await?,
         Request::Spend { op } => json!(spend::run(ctx, op).await?),
+        Request::Queues { op } => queues::run(ctx, op, actor).await?,
+        Request::Workflows { op } => workflows::ask(ctx, op, actor).await?,
+        Request::Drains { op } => drains::run(ctx, op, actor).await?,
         Request::Firewall { project, op } => firewall::run(ctx, project.as_deref(), op, actor).await?,
-        Request::Retention { op } => retention::run(ctx, op, actor).await?,
+        Request::Retention { op } => {
+            let daily = matches!(op, RetentionOp::Sweep { project: None, dry_run: false });
+            let swept = retention::run(ctx, op, actor).await?;
+            if daily {
+                daily_stores(ctx).await;
+            }
+            swept
+        }
+        Request::Databases { op } => databases::run(ctx, None, op, actor).await?,
+        Request::EdgeConfig { op } => edge_config::run(ctx, None, op, actor).await?,
+        Request::Files { op } => files::run(ctx, None, op, actor).await?,
         Request::SourceList { id } => json!(source::list(ctx, &id).await?),
         Request::SourceFile { id, path } => json!(source::file(ctx, &id, &path).await?),
         Request::GitRepos { query, fresh } => json!(github(ctx).await?.repos(query.as_deref(), fresh).await?),
@@ -690,6 +761,21 @@ async fn run(ctx: &Ctx, request: Request, actor: Option<&str>, via: Via) -> Resu
         Request::Regions => json!({"home_region": ctx.install.home_region, "regions": forkrail_cli::regions::views(ctx).await?, "sets_up": true}),
         Request::Upgrade { op, to, run } => upgrade(ctx, op, to, run, actor).await?,
     })
+}
+
+/// With the daily sweep (deploy/install/retention.yaml): Files' expired files deleted, and
+/// connections left to projects that no longer exist let go of (connections.rs). Neither stops the
+/// sweep; each says what went wrong in the log.
+async fn daily_stores(ctx: &Ctx) {
+    let expired = match files::sweep_expired(ctx).await {
+        Ok((deleted, failed)) => json!({"deleted": deleted, "failed": failed}),
+        Err(e) => json!({"error": format!("{e:#}")}),
+    };
+    let gone = match forkrail_cli::connections::forget_gone(ctx).await {
+        Ok(gone) => json!(gone),
+        Err(e) => json!({"error": format!("{e:#}")}),
+    };
+    println!("{}", json!({"daily": "stores", "expired_files": expired, "disconnected_deleted_projects": gone}));
 }
 
 /// Whether someone with `role` may ask for `request`: the dashboard's own check, made again.
@@ -753,6 +839,25 @@ async fn permitted(ctx: &Ctx, role: Option<&str>, request: &Request) -> Result<(
             allowed_for_project(role, p.role.as_deref(), !p.egress.is_empty())?;
         }
     }
+    // Deleting a database or a store takes its env vars off every project it's connected to: each,
+    // as a disconnect from it would be.
+    let connected = match request {
+        Request::Databases { op: DbOp::Delete { id, .. } } => Some(databases::projects_of(ctx, None, id).await),
+        Request::EdgeConfig { op: EdgeConfigOp::Delete { id } } => Some(edge_config::projects_of(ctx, id).await),
+        Request::Files { op: FilesOp::Delete { id } } => Some(files::projects_of(ctx, id).await),
+        _ => None,
+    };
+    if let Some(connected) = connected
+        && matches!(role, "developer" | "member")
+    {
+        for project in connected.map_err(|e| format!("{e:#}"))? {
+            let record: Option<forkrail_cli::state::Project> =
+                ctx.store.get_value(&forkrail_cli::state::project_key(&project)).await.map_err(|e| format!("{e:#}"))?;
+            if let Some(p) = record {
+                allowed_for_project(role, p.role.as_deref(), !p.egress.is_empty()).map_err(|why| format!("{project} is connected to it: {why}"))?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -801,6 +906,8 @@ fn configures(request: &Request) -> Option<&str> {
         Request::Firewall { project: Some(project), op } if op.changes() => Some(project),
         Request::Protection { op } if op.changes() => op.project(),
         Request::Settings { project, .. } => Some(project),
+        // A drain receives the project's requests, query strings and all: a sign-in's too.
+        Request::Drains { op } if op.changes() => Some(op.project()),
         _ => None,
     }
 }
@@ -814,6 +921,11 @@ fn changes_code(request: &Request) -> Option<&str> {
         | Request::EnvSet { project, .. }
         | Request::EnvRemove { project, .. }
         | Request::GitConnect { project, .. } => Some(project),
+        // Connecting a database or a store writes its env vars on every target, and disconnecting
+        // takes them off.
+        Request::Databases { op } => op.project(),
+        Request::EdgeConfig { op } => op.project(),
+        Request::Files { op } => op.project(),
         _ => None,
     }
 }
@@ -869,8 +981,15 @@ fn allowed(role: &str, request: &Request, target: Option<Target>) -> Result<(), 
         }
         Spend { .. } if role != "owner" => return Err("what the install may spend, and pausing or resuming for it, is an owner's to change".to_owned()),
         Firewall { op, .. } if !op.changes() => return Ok(()),
+        Queues { op } if !op.changes() => return Ok(()),
         DeployHooks { op } if !op.changes() => return Ok(()),
+        Drains { op } if !op.changes() => return Ok(()),
         Retention { op } if !op.changes() => return Ok(()),
+        // A database's connection string reaches production's data, as its env vars do.
+        Databases { op } if op.reads_values() && matches!(role, "viewer" | "developer") => return Err("a database's connection string reaches production's data: it's a member's to read".to_owned()),
+        Databases { op } if !op.changes() => return Ok(()),
+        EdgeConfig { op } if !op.changes() => return Ok(()),
+        Files { op } if !op.changes() => return Ok(()),
         // The install's default and a sweep of every project reach every project: its owners'.
         Retention { op } if op.install_wide() && role != "owner" => return Err("the install's retention policy is an owner's to change or run".to_owned()),
         // Values are a developer's to read, as they are to set.
@@ -916,9 +1035,18 @@ fn allowed(role: &str, request: &Request, target: Option<Target>) -> Result<(), 
                 Protection { .. } => Err("a developer deploys previews: who may open them is a member's to change".to_owned()),
                 Firewall { .. } => Err("a developer deploys previews: the firewall stands in front of production too, so it's a member's to change".to_owned()),
                 Spend { .. } => Err("what the install may spend is an owner's to change".to_owned()),
+                // Production's messages as much as previews'.
+                Queues { .. } => Err("a developer deploys previews: queue messages are production's too, so sending them again is a member's".to_owned()),
+                // Production's runs as much as previews'.
+                Workflows { .. } => Err("a developer deploys previews: workflow runs are production's too, so cancelling or running them again is a member's".to_owned()),
+                Drains { .. } => Err("a developer deploys previews: drains send production's logs too, so they're a member's to change".to_owned()),
                 // A deleted preview back, as one may be deleted; never a production deployment.
                 Retention { op: RetentionOp::Restore { .. } } => production(target != Some(Target::Preview)),
                 Retention { .. } => Err("a developer deploys previews: how long deployments are kept is a member's to change".to_owned()),
+                // A database is production's too, and an account at a provider is the install's.
+                Databases { .. } => Err("a developer deploys previews: databases are production's too, so they're a member's to change".to_owned()),
+                EdgeConfig { .. } => Err("a developer deploys previews: Edge Config is read by production too, so it's a member's to change".to_owned()),
+                Files { .. } => Err("a developer deploys previews: Files stores are production's too, so they're a member's to change".to_owned()),
                 // What GitHub's webhook says happened, or a hook's URL was called: nobody's to ask for.
                 GitPush { .. } | GitBranchDeleted { .. } | GitPullRequest { .. } | DeployHook { .. } => Err(A_MEMBERS.to_owned()),
                 // A hook deploys production from its URL, whoever calls it: a member's to make.
@@ -974,11 +1102,21 @@ fn about(request: &Request) -> Value {
         Request::Cache { op } => json!({"op": op.name(), "project": op.project()}),
         Request::Protection { op } => json!({"op": op.name(), "project": op.project()}),
         Request::Spend { op } => json!({"op": op.name(), "projects": op.projects()}),
+        // Never a message.
+        Request::Queues { op } => json!({"op": op.name(), "project": op.project(), "topic": op.topic()}),
+        Request::Workflows { op } => json!({"op": op.name(), "project": op.project(), "run": op.run()}),
         Request::Firewall { project, op } => json!({"op": op.name(), "project": project}),
+        // Never its secret, headers or address.
+        Request::Drains { op } => json!({"op": op.name(), "project": op.project(), "drain": op.id()}),
         // Never the secret.
         Request::DeployHooks { op } => json!({"op": op.name(), "project": op.project()}),
         Request::DeployHook { project, id, no_cache, .. } => json!({"project": project, "id": id, "no_cache": no_cache}),
         Request::Retention { op } => json!({"op": op.name(), "project": op.project(), "id": match &op { RetentionOp::Restore { id } => Some(id), _ => None }}),
+        // Never a key or a connection string.
+        Request::Databases { op } => json!({"op": op.name(), "id": op.id(), "project": op.project(), "partner": op.partner().map(|p| p.name())}),
+        // Never the items, a token or a file's name.
+        Request::EdgeConfig { op } => json!({"op": op.name(), "id": op.store(), "project": op.project()}),
+        Request::Files { op } => json!({"op": op.name(), "id": op.store(), "project": op.project()}),
         Request::Ping | Request::Regions => json!({}),
         Request::Upgrade { op, to, run } => json!({"op": op, "to": to, "run": run}),
     }
@@ -1017,41 +1155,52 @@ async fn upgrade(ctx: &Ctx, op: UpgradeOp, to: Option<String>, run: Option<Strin
 }
 
 /// Builder invocations' ends, from the builds topic: each published or recorded as failed. A
-/// notice that fails is logged and dropped: retrying wouldn't change it, and the deployment then
-/// reads as failed once its time is up.
-async fn builds_ended(ctx: &Ctx, records: &[Value], started: Instant) -> Value {
+/// notice that fails is logged and dropped: a build that hasn't ended by it is looked at again
+/// (the CLI's buildcheck.rs), and reads as failed once its time is up.
+async fn builds_ended(ctx: &Ctx, records: &[Value], request: &str, started: Instant) -> Value {
     for record in records {
         let topic = record.pointer("/Sns/TopicArn").and_then(Value::as_str).unwrap_or("");
         let id = |n: &Value| n.pointer("/requestPayload/id").and_then(Value::as_str).unwrap_or("?").to_owned();
         let outcome = match record.pointer("/Sns/Message").and_then(Value::as_str) {
-            _ if !topic.ends_with(&format!(":{BUILDS_TOPIC}")) => Err((String::from("?"), format!("not from {BUILDS_TOPIC}: {topic:?}"))),
-            None => Err(("?".into(), "no message".into())),
+            _ if !topic.ends_with(&format!(":{BUILDS_TOPIC}")) => Err(anyhow!("not from {BUILDS_TOPIC}: {topic:?}")),
+            None => Err(anyhow!("no message")),
             Some(text) => match serde_json::from_str::<Value>(text) {
-                Err(e) => Err(("?".into(), format!("the message isn't JSON: {e}"))),
-                // A notice turned away names a deployment it isn't the build of (a build's code
-                // can publish to the topic): nothing is reported for it.
-                Ok(notice) => remote::finished(ctx, &notice)
-                    .await
-                    .map(|done| (id(&notice), done))
-                    .map_err(|e| (if e.is::<remote::Rejected>() { "?".to_owned() } else { id(&notice) }, format!("{e:#}"))),
+                Err(e) => Err(anyhow!("the message isn't JSON: {e}")),
+                Ok(notice) => {
+                    let outcome = remote::finished(ctx, &notice, request).await;
+                    build_ended(ctx, &id(&notice), None, outcome, started).await;
+                    continue;
+                }
             },
         };
-        // A deployment a push made: its commit's status on GitHub says how it ended.
-        let (Ok((id, _)) | Err((id, _))) = &outcome;
-        let status = match id.as_str() {
-            "?" => None,
-            id => match connect::report(ctx, id, || github(ctx)).await {
-                Ok(set) => set,
-                Err(e) => Some(format!("not set: {e:#}")),
-            },
-        };
-        let line = match outcome {
-            Ok((id, done)) => json!({"action": "build_finished", "about": {"id": id, "done": done, "commit_status": status}, "ok": true, "ms": started.elapsed().as_millis() as u64}),
-            Err((id, error)) => json!({"action": "build_finished", "about": {"id": id, "commit_status": status}, "ok": false, "error": error, "ms": started.elapsed().as_millis() as u64}),
-        };
-        println!("{line}");
+        build_ended(ctx, "?", None, outcome, started).await;
     }
     json!({"ok": true})
+}
+
+/// A build's end was handled, or couldn't be: its commit's status, and the log's line. `by` says
+/// what found it when that wasn't Lambda's notice.
+async fn build_ended(ctx: &Ctx, id: &str, by: Option<&str>, outcome: Result<String>, started: Instant) {
+    // A notice turned away names a deployment it isn't the build of (a build's code can publish to
+    // the topic): nothing is reported for it.
+    let id = if outcome.as_ref().is_err_and(|e| e.is::<remote::Rejected>()) { "?" } else { id };
+    // A deployment a push made: its commit's status on GitHub says how it ended.
+    let status = match id {
+        "?" => None,
+        id => match connect::report(ctx, id, || github(ctx)).await {
+            Ok(set) => set,
+            Err(e) => Some(format!("not set: {e:#}")),
+        },
+    };
+    let mut line = json!({"action": "build_finished", "about": {"id": id, "commit_status": status}, "ok": outcome.is_ok(), "ms": started.elapsed().as_millis() as u64});
+    if let Some(by) = by {
+        line["about"]["by"] = json!(by);
+    }
+    match outcome {
+        Ok(done) => line["about"]["done"] = json!(done),
+        Err(e) => line["error"] = json!(format!("{e:#}")),
+    }
+    println!("{line}");
 }
 
 /// One line per invocation, the control function's audit trail (CloudWatch Logs, kept a year).
@@ -1185,6 +1334,39 @@ mod tests {
     }
 
     #[test]
+    fn databases_requests() {
+        let link = parse(json!({"action": "databases", "op": "link", "partner": "neon", "key": "napi_s3cr3ts3cr3ts3cr3t"}));
+        assert!(matches!(&link, Request::Databases { op: DbOp::Link { .. } }));
+        let logged = about(&link).to_string();
+        assert!(logged.contains("link") && logged.contains("neon") && !logged.contains("s3cr3t"), "{logged}");
+        if let Request::Databases { op } = &link {
+            assert!(!format!("{op:?}").contains("s3cr3t"));
+        }
+        let made = parse(json!({"action": "databases", "op": "create", "kind": "postgres", "partner": "url", "name": "crm", "url": "postgres://u:s3cr3t@h/db"}));
+        assert!(!about(&made).to_string().contains("s3cr3t"));
+        // The install's own region unless one is named.
+        assert!(matches!(parse(json!({"action": "databases", "op": "create", "kind": "postgres", "partner": "neon", "name": "shop"})), Request::Databases { op: DbOp::Create { region: None, .. } }));
+        // Anyone sees the list; a connection string, a link and a change are a member's or an owner's.
+        let list = parse(json!({"action": "databases", "op": "list"}));
+        let secret = parse(json!({"action": "databases", "op": "secret", "id": "d0123456789abcde"}));
+        for role in ["owner", "member", "developer", "viewer"] {
+            assert!(allowed(role, &list, None).is_ok(), "{role}");
+        }
+        assert!(allowed("viewer", &secret, None).is_err() && allowed("developer", &secret, None).is_err() && allowed("member", &secret, None).is_ok());
+        assert!(allowed("member", &link, None).is_ok() && allowed("owner", &made, None).is_ok());
+        assert!(allowed("developer", &link, None).is_err() && allowed("viewer", &made, None).is_err());
+        // Connecting writes env vars on the project, and disconnecting takes them off: the
+        // project's own checks apply (one running as forkrail's own role is an owner's).
+        let connect = parse(json!({"action": "databases", "op": "connect", "id": "d0123456789abcde", "project": "shop"}));
+        assert_eq!(changes_code(&connect), Some("shop"));
+        assert_eq!(about(&connect)["project"], "shop");
+        let disconnect = parse(json!({"action": "databases", "op": "disconnect", "id": "d0123456789abcde", "project": "shop"}));
+        assert_eq!(changes_code(&disconnect), Some("shop"));
+        assert_eq!(changes_code(&link), None);
+        assert!(allowed_for_project("member", Some("arn:aws:iam::1:role/forkrail-dashboard"), false).is_err());
+    }
+
+    #[test]
     fn logs_name_env_keys_never_values() {
         let request = parse(json!({"action": "env_set", "project": "p", "values": {"API_KEY": "s3cr3t"}, "targets": ["production"]}));
         let about = about(&request).to_string();
@@ -1214,6 +1396,32 @@ mod tests {
         for role in ["developer", "viewer"] {
             assert!(!may(role, create.clone()) && !may(role, remove.clone()) && !may(role, call.clone()), "{role}");
         }
+    }
+
+    #[test]
+    fn drains_are_anyones_to_see_and_a_members_to_change() {
+        let may = |role: &str, v: Value| allowed(role, &parse(v), None).is_ok();
+        let list = json!({"action": "drains", "op": "list", "project": "p"});
+        let tested = json!({"action": "drains", "op": "tested", "project": "p", "id": "drn_0123456789abcdef", "test": "0123456789abcdef"});
+        let create = json!({"action": "drains", "op": "create", "project": "p", "name": "Axiom", "type": "log", "url": "https://in.example.com/x", "secret": "drain-s3cr3t-0123456789", "headers": [{"name": "Authorization", "value": "Bearer h3ad3r"}]});
+        let test = json!({"action": "drains", "op": "test", "project": "p", "id": "drn_0123456789abcdef"});
+        let update = json!({"action": "drains", "op": "update", "project": "p", "id": "drn_0123456789abcdef", "paused": true});
+        let delete = json!({"action": "drains", "op": "delete", "project": "p", "id": "drn_0123456789abcdef"});
+        for role in ["owner", "member", "developer", "viewer"] {
+            assert!(may(role, list.clone()) && may(role, tested.clone()), "{role}");
+        }
+        for v in [&create, &test, &update, &delete] {
+            for (role, ok) in [("owner", true), ("member", true), ("developer", false), ("viewer", false)] {
+                assert_eq!(may(role, v.clone()), ok, "{role} {v}");
+            }
+            // Projects that run as forkrail's own roles (the dashboard) are their owners' to drain.
+            assert_eq!(configures(&parse(v.clone())), Some("p"), "{v}");
+        }
+        assert_eq!(configures(&parse(list)), None);
+        // The log names the op, the project and the drain: never its secret, headers or address.
+        let said = about(&parse(create)).to_string();
+        assert!(said.contains("create") && !said.contains("s3cr3t") && !said.contains("h3ad3r") && !said.contains("in.example.com"), "{said}");
+        assert!(about(&parse(delete)).to_string().contains("drn_0123456789abcdef"));
     }
 
     #[test]

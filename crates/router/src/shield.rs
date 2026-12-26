@@ -42,7 +42,7 @@ const SHARDS: usize = 32;
 /// Addresses tracked at once (about 50 bytes each).
 const MAX_TRACKED: usize = 500_000;
 /// The request window.
-const WINDOW_S: u64 = 10;
+pub(crate) const WINDOW_S: u64 = 10;
 /// How often finished state is dropped; summaries go out every sixth time.
 pub const TICK: Duration = Duration::from_secs(10);
 /// Refused requests and connections in a minute that make an "attack detected" warning.
@@ -68,7 +68,7 @@ impl Default for Settings {
 
 impl Settings {
     /// These, with each limit the routing table sets in their place.
-    fn with(self, limits: &ShieldLimits) -> Self {
+    pub(crate) fn with(self, limits: &ShieldLimits) -> Self {
         Self {
             connections: limits.connections.unwrap_or(self.connections),
             requests: limits.requests.unwrap_or(self.requests),
@@ -114,11 +114,14 @@ pub struct Policy {
     pub attack_mode: HashMap<String, u64>,
     /// The install's limits, over the router's own.
     limits: ShieldLimits,
+    /// Projects' own limits, for their hosts' requests (project_shield.rs).
+    pub(crate) project_limits: HashMap<String, ShieldLimits>,
 }
 
 impl Policy {
     pub fn from_routes(routes: &Routes) -> Self {
         let mut policy = Policy { paused_until: routes.mitigations.paused_until, limits: routes.mitigations.limits.unwrap_or_default(), ..Policy::default() };
+        policy.project_limits = routes.projects.iter().filter_map(|(p, r)| Some((p.clone(), r.shield.filter(|l| !l.is_empty())?))).collect();
         let sections = std::iter::once((None, &routes.mitigations)).chain(routes.projects.iter().map(|(p, r)| (Some(p.clone()), &r.mitigations)));
         for (project, m) in sections {
             if let (Some(p), Some(until)) = (&project, m.attack_mode_until) {
@@ -179,6 +182,8 @@ pub struct Shield {
     refused_now: AtomicU64,
     blocks_now: AtomicU64,
     alerted_at: AtomicU64,
+    /// Each address's requests to each project with limits of its own.
+    pub(crate) projects: crate::project_shield::Counts,
 }
 
 /// An accepted connection, counted until it's dropped.
@@ -214,6 +219,7 @@ impl Shield {
             refused_now: AtomicU64::new(0),
             blocks_now: AtomicU64::new(0),
             alerted_at: AtomicU64::new(0),
+            projects: Default::default(),
         }
     }
 
@@ -249,7 +255,7 @@ impl Shield {
     fn admit_at(self: &Arc<Self>, ip: IpAddr, now: u64) -> Result<Conn, Refused> {
         let policy = self.policy();
         let exempt = policy.paused(now) || policy.install.contains(ip);
-        let limit = self.settings.read().unwrap().with(&policy.limits).connections;
+        let limit = crate::project_shield::accept_limit(&policy, self.settings.read().unwrap().with(&policy.limits)); // the most a project allows
         let key = key(ip);
         let mut map = self.shard(key).lock().unwrap();
         if !map.contains_key(&key) && map.len() >= self.per_shard {
@@ -285,11 +291,24 @@ impl Shield {
 
     fn request_at(&self, ip: IpAddr, host: &str, project: impl FnOnce() -> Option<String>, now: u64) -> Option<Duration> {
         let policy = self.policy();
-        if policy.paused(now) || policy.bypassed(ip, host, project) {
+        // The request's project, found once: for a bypass and for its own limits.
+        let (mut project, mut found) = (Some(project), None::<Option<String>>);
+        let mut find = || found.get_or_insert_with(|| project.take().and_then(|f| f())).clone();
+        if policy.paused(now) || policy.bypassed(ip, host, &mut find) {
             return None;
         }
         let settings = self.settings.read().unwrap().with(&policy.limits);
         let key = key(ip);
+        // A project with limits of its own (project_shield.rs).
+        if !policy.project_limits.is_empty() {
+            let conns = self.shard(key).lock().unwrap().get(&key).map_or(0, |c| c.conns);
+            if let Some(verdict) = crate::project_shield::request(&self.projects, &policy, settings, key, conns, &mut find, now) {
+                if verdict.is_some() {
+                    self.refused_now.fetch_add(1, Ordering::Relaxed);
+                }
+                return verdict;
+            }
+        }
         let mut map = self.shard(key).lock().unwrap();
         if !map.contains_key(&key) && map.len() >= self.per_shard {
             return None;
@@ -366,6 +385,7 @@ impl Shield {
 
     /// Drop finished state; with `report`, log what each address had refused and reset it.
     fn sweep(&self, now: u64, report: bool) -> Vec<(u128, u32, u32)> {
+        self.projects.sweep(now, report);
         let mut reported = Vec::new();
         for shard in self.shards.iter() {
             let mut map = shard.lock().unwrap();
@@ -409,6 +429,20 @@ impl Shield {
         reported
     }
 
+    /// For project_shield.rs's tests.
+    #[cfg(test)]
+    pub(crate) fn set_policy(&self, policy: Arc<Policy>) {
+        *self.policy.write().unwrap() = policy;
+    }
+    #[cfg(test)]
+    pub(crate) fn request_test(&self, ip: IpAddr, host: &str, project: Option<&str>, now: u64) -> Option<Duration> {
+        self.request_at(ip, host, || project.map(str::to_owned), now)
+    }
+    #[cfg(test)]
+    pub(crate) fn admit_test(self: &Arc<Self>, ip: IpAddr, now: u64) -> Result<Conn, Refused> {
+        self.admit_at(ip, now)
+    }
+
     /// Addresses blocked now, and until when (Unix seconds).
     #[cfg(test)]
     fn blocked(&self, now: u64) -> Vec<(IpAddr, u64)> {
@@ -417,14 +451,14 @@ impl Shield {
 }
 
 /// An address as counted: IPv4 as itself (mapped), IPv6 by its /64.
-fn key(ip: IpAddr) -> u128 {
+pub(crate) fn key(ip: IpAddr) -> u128 {
     match ip.to_canonical() {
         IpAddr::V4(a) => 0xffff_0000_0000 | u128::from(u32::from(a)),
         IpAddr::V6(a) => u128::from(a) & (u128::MAX << 64),
     }
 }
 
-fn from_key(key: u128) -> IpAddr {
+pub(crate) fn from_key(key: u128) -> IpAddr {
     IpAddr::from(std::net::Ipv6Addr::from(key)).to_canonical()
 }
 

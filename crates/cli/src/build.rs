@@ -216,6 +216,10 @@ pub struct Build {
     /// rollback brings back the deployment's own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<forkrail_common::schedules::Schedule>,
+    /// Its queue consumers (`vercel.json`'s and the Build Output's `experimentalTriggers`), kept in
+    /// the deployment's record like its schedules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queues: Vec<forkrail_common::queue::Consumer>,
     /// Its functions in `api/`, by file, when that's what it runs (Vercel's zero-config functions):
     /// for people to read, in the deployment's record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -648,6 +652,9 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
         if framework_schedules > 0 {
             log.info(&format!("schedules from the Build Output: {framework_schedules}"));
         }
+        // The Build Output's queue consumers, after `vercel.json`'s.
+        spec.queues.extend(imported.queues.iter().cloned());
+        forkrail_common::queue::check(&spec.queues).map_err(anyhow::Error::msg)?;
         let path = made.path().join("functions.mjs");
         let dispatcher = match &middleware {
             Some(found) => crate::build_output::with_function(&imported.dispatcher, &found.dispatcher_entry()),
@@ -655,6 +662,16 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
         };
         std::fs::write(&path, dispatcher)?;
         extra.files.push((crate::build_output::DISPATCHER.to_owned(), path));
+    }
+    // A Next.js app's consumers are routes of its one server, so under its base path; the Workflow
+    // SDK's plugin wrote its flow route's trigger beside that route (workflows.rs).
+    let base_path = next.as_ref().map_or(String::new(), |n| n.manifest.base_path.clone());
+    if next.is_some() {
+        for consumer in &mut spec.queues {
+            consumer.path = format!("{base_path}{}", consumer.path);
+        }
+        spec.queues.extend(crate::workflows::next_consumers(dir, &base_path)?);
+        forkrail_common::queue::check(&spec.queues).map_err(anyhow::Error::msg)?;
     }
     let static_only = match &imported {
         Some(imported) => imported.functions.is_empty(),
@@ -667,6 +684,18 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
     };
     if functionless && !spec.schedules.is_empty() {
         bail!("`crons`: a static site has no function for a schedule to call");
+    }
+    if functionless && !spec.queues.is_empty() {
+        bail!("`experimentalTriggers`: a static site has no function for a queue to deliver to");
+    }
+    // The Workflow SDK, where its build wrote no trigger for its flow route (one server, such as
+    // Nitro's `node-server` output): the route's consumer as the SDK's builders write it.
+    if !functionless
+        && let Some(made) = crate::workflows::fallback(crate::vercel_services::workflow_sdk(dir).as_deref(), &spec.queues, &crate::workflows::topic(&env), &base_path)
+    {
+        log.info(&format!("the Workflow SDK ({}): its runs are delivered to {}", made.file, made.path));
+        spec.queues.push(made);
+        forkrail_common::queue::check(&spec.queues).map_err(anyhow::Error::msg)?;
     }
     // Packages that work only on Vercel (vercel_services.rs), in what runs Node here: a
     // framework's functions, Node functions or server, or middleware. Names of env vars only.
@@ -909,6 +938,7 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
         images,
         kept_source,
         schedules: spec.schedules.clone(),
+        queues: spec.queues.clone(),
         functions: match &imported {
             Some(imported) => imported.functions.clone(),
             None => spec.file_functions().map(|f| f.files()).unwrap_or_default(),
@@ -952,6 +982,10 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
     if !build.schedules.is_empty() {
         let names: Vec<&str> = build.schedules.iter().map(|s| s.label()).collect();
         log.info(&format!("schedules: {}", names.join(", ")));
+    }
+    if !build.queues.is_empty() {
+        let names: Vec<String> = build.queues.iter().map(|c| format!("{} → {}", c.topic, c.path)).collect();
+        log.info(&format!("queue consumers: {}", names.join(", ")));
     }
     let mut json = serde_json::to_vec_pretty(&build)?;
     json.push(b'\n');
@@ -1455,9 +1489,10 @@ mod tests {
         build(&server, &with_env, &opts, &dir.path().join("server-out"), &log).unwrap();
         let lines = log.0.into_inner().unwrap();
         let warnings: Vec<&String> = lines.iter().filter(|l| l.starts_with("warning: ")).collect();
-        assert_eq!(warnings.len(), 2, "{lines:#?}");
+        assert_eq!(warnings.len(), 1, "{lines:#?}");
         assert!(warnings[0].starts_with("warning: @vercel/blob: BLOB_STORE_ID without BLOB_READ_WRITE_TOKEN"), "{}", warnings[0]);
-        assert!(warnings[1].starts_with("warning: workflow: ") && warnings[1].contains("WORKFLOW_TARGET_WORLD isn't set for preview"), "{}", warnings[1]);
+        // The Workflow SDK runs here: its flow route takes its queue's messages.
+        assert!(lines.iter().any(|l| l == "the Workflow SDK (workflow): its runs are delivered to /.well-known/workflow/v1/flow"), "{lines:#?}");
         assert!(!lines.iter().any(|l| l.contains("store-value-7f3a")), "a value was logged");
         // A static site runs no code of its own here: nothing to say.
         let site = dir.path().join("site");

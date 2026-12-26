@@ -162,17 +162,79 @@ pub fn file_seconds(value: Option<&str>) -> u64 {
 /// copy CloudFront asked about), no cookie, nothing that keeps it out of shared caches, and no
 /// `Vary` by a header CloudFront doesn't keep copies apart by.
 pub fn may_keep(status: StatusCode, headers: &HeaderMap) -> bool {
-    if !matches!(status.as_u16(), 200 | 206 | 301 | 302 | 304 | 307 | 308 | 404 | 410) || headers.contains_key(SET_COOKIE) {
-        return false;
+    kept_but_for(status, headers).is_none()
+}
+
+/// What keeps an answer the router would let CloudFront keep from being kept as it now is
+/// ([`may_keep`]), in the access log's words: `error` (a status CloudFront isn't to store),
+/// `cookie`, `private` (or `no-store`, `no-cache`), or `visitor` (a `Vary` by a header CloudFront
+/// doesn't keep copies apart by). None: nothing does.
+fn kept_but_for(status: StatusCode, headers: &HeaderMap) -> Option<&'static str> {
+    if !matches!(status.as_u16(), 200 | 206 | 301 | 302 | 304 | 307 | 308 | 404 | 410) {
+        return Some("error");
+    }
+    if headers.contains_key(SET_COOKIE) {
+        return Some("cookie");
     }
     if cache_control(headers).is_some_and(|v| says_private(&v)) {
-        return false;
+        return Some("private");
     }
-    headers.get_all(VARY).iter().all(|value| {
+    let varies = !headers.get_all(VARY).iter().all(|value| {
         value.to_str().is_ok_and(|v| {
             v.split(',').map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty()).all(|n| n == "accept-encoding" || forkrail_common::EDGE_KEY_HEADERS.contains(&n.as_str()))
         })
-    })
+    });
+    varies.then_some("visitor")
+}
+
+/// In an answer's extensions, why the router lets CloudFront keep nothing of an answer it
+/// otherwise would: a `page` Next.js or a prerender made (the routers revalidate those), or an
+/// answer with cache `tags` (a purge by tag reaches the routers' copies only). Only for the
+/// access log: an answer without a [`Keep`] isn't kept either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Why(pub &'static str);
+
+/// What became of an answer to a request through CloudFront, for the access log's `edge`
+/// (`verdict`): set by [`finish`] as the answer leaves, read when the request's line is written,
+/// which for an answer the router passes on from a function is once its body has gone.
+#[derive(Debug, Clone, Default)]
+pub struct Verdict(std::sync::Arc<OnceLock<&'static str>>);
+
+impl Verdict {
+    pub fn get(&self) -> Option<&'static str> {
+        self.0.get().copied()
+    }
+
+    fn set(&self, said: &'static str) {
+        let _ = self.0.set(said);
+    }
+}
+
+/// Whether CloudFront may keep an answer to a GET or a HEAD through it, in the access log's words
+/// (`requests.edge`): `kept`, or why not. With a [`Keep`]: `kept` unless [`kept_but_for`] names
+/// something, or the time it would be kept is none (`no_header`). Without one: what the answer
+/// itself says (a cookie, `private`, an error), else what the router said ([`Why`]), else
+/// `no_header`: nothing told shared caches they may keep it (no `s-maxage` or CDN header, or the
+/// response cache didn't keep it). Empty for a protocol switch.
+pub fn verdict(status: StatusCode, headers: &HeaderMap, keep: Option<Keep>, why: Option<Why>) -> &'static str {
+    if status.is_informational() {
+        return "";
+    }
+    let but = kept_but_for(status, headers);
+    let Some(keep) = keep else {
+        return match but {
+            Some("visitor") | None => why.map_or("no_header", |w| w.0),
+            Some(other) => other,
+        };
+    };
+    if let Some(but) = but {
+        return but;
+    }
+    let seconds = match keep {
+        Keep::For(seconds) => seconds,
+        Keep::File => file_seconds(cache_control(headers).as_deref()),
+    };
+    if seconds > 0 { "kept" } else { "no_header" }
 }
 
 /// On every kept answer: when its time is up and a router answers an error, CloudFront gives
@@ -231,7 +293,12 @@ fn not_kept(status: StatusCode, headers: &mut HeaderMap) {
 /// answer's extensions ([`Keep`]); without one (always, with the switch off), it isn't.
 pub fn finish<B>(response: &mut Response<B>) {
     let keep = response.extensions_mut().remove::<Keep>();
+    let why = response.extensions_mut().remove::<Why>();
     let status = response.status();
+    // What the access log says of it, when the request's line is still to be written.
+    if let Some(slot) = response.extensions_mut().remove::<Verdict>() {
+        slot.set(verdict(status, response.headers(), keep, why));
+    }
     // A protocol switch (a WebSocket's 101) is nothing a cache looks at.
     if status.is_informational() {
         return;
@@ -456,5 +523,46 @@ mod tests {
         // After it: at once again.
         assert_eq!(next(Some((start, false)), start + PURGE_EVERY), Next::Now);
         assert_eq!(next(Some((start, false)), start + Duration::from_secs(600)), Next::Now);
+    }
+
+    /// What the access log says of an answer, as `finish` leaves it: `kept` exactly where
+    /// CloudFront is told it may keep it, and otherwise why not.
+    #[test]
+    fn the_verdict_is_what_finish_did() {
+        let said = |status: u16, pairs: &[(&str, &str)], keep: Option<Keep>, why: Option<Why>| {
+            let mut response = answer(status, pairs, keep);
+            if let Some(why) = why {
+                response.extensions_mut().insert(why);
+            }
+            let slot = Verdict::default();
+            response.extensions_mut().insert(slot.clone());
+            finish(&mut response);
+            assert!(response.extensions().get::<Verdict>().is_none() && response.extensions().get::<Why>().is_none());
+            let kept = response.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("s-maxage"));
+            let said = slot.get().unwrap();
+            assert_eq!(said == "kept", kept, "{status} {pairs:?} {keep:?}: {said}");
+            said
+        };
+        let public = [("cache-control", "public, max-age=60")];
+        assert_eq!(said(200, &public, Some(Keep::For(30)), None), "kept");
+        assert_eq!(said(200, &[], Some(Keep::File), None), "kept");
+        assert_eq!(said(200, &public, Some(Keep::For(0)), None), "no_header");
+        assert_eq!(said(200, &public, None, None), "no_header");
+        assert_eq!(said(200, &public, None, Some(Why("page"))), "page");
+        assert_eq!(said(200, &public, None, Some(Why("tags"))), "tags");
+        assert_eq!(said(200, &[("cache-control", "private, max-age=60")], Some(Keep::For(30)), None), "private");
+        assert_eq!(said(200, &[("cache-control", "no-store")], None, Some(Why("page"))), "private");
+        assert_eq!(said(200, &[("set-cookie", "a=b")], Some(Keep::For(30)), None), "cookie");
+        assert_eq!(said(200, &[("set-cookie", "a=b")], None, None), "cookie");
+        assert_eq!(said(500, &public, Some(Keep::For(30)), None), "error");
+        assert_eq!(said(503, &[], None, None), "error");
+        assert_eq!(said(200, &[("vary", "cookie")], Some(Keep::For(30)), None), "visitor");
+        assert_eq!(said(200, &[("vary", "accept-encoding")], Some(Keep::For(30)), None), "kept");
+        // A WebSocket's switch is nothing a cache looks at.
+        let mut response = answer(101, &[], None);
+        let slot = Verdict::default();
+        response.extensions_mut().insert(slot.clone());
+        finish(&mut response);
+        assert_eq!(slot.get(), Some(""));
     }
 }

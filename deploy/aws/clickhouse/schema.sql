@@ -112,6 +112,16 @@ ALTER TABLE forkrail.requests
 ALTER TABLE forkrail.requests
     ADD COLUMN IF NOT EXISTS schedule_queue_ms Nullable(UInt32);
 
+-- Added 2026-12-22: a queue's delivery (crates/router/src/queue.rs): the message's topic, the
+-- consumer group it went to, its id, and which delivery of it this is (1 the first). Empty for
+-- other requests. Deliveries have entry `queue`; what else happened to messages is in
+-- queue_events.
+ALTER TABLE forkrail.requests
+    ADD COLUMN IF NOT EXISTS queue_topic LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS queue_consumer LowCardinality(String),
+    ADD COLUMN IF NOT EXISTS queue_message String CODEC(ZSTD(1)),
+    ADD COLUMN IF NOT EXISTS queue_delivery Nullable(UInt32);
+
 -- Added 2026-11-14: what the firewall did with a request (crates/router/src/firewall.rs): deny,
 -- challenge, rate_limit, redirect, bypass, log, or held (a persistent block answered), and the
 -- rule or IP block that did it, by id (`attack_mode` for attack mode). Empty when nothing matched.
@@ -149,7 +159,7 @@ ALTER TABLE forkrail.requests
 ALTER TABLE forkrail.requests
     ADD COLUMN IF NOT EXISTS cache LowCardinality(String);
 
--- Added 2026-12-10 (not applied yet): requests that came through the install's CloudFront
+-- Added 2026-12-10: requests that came through the install's CloudFront
 -- distribution (crates/router/src/front.rs): `via` says `cloudfront`, `edge_request` is CloudFront's
 -- id for it (x-amz-cf-id, as its own logs name it), and `conn_seq` which request it was on the
 -- edge's connection to the router (1 = a new connection). Empty and null for everything else.
@@ -157,6 +167,39 @@ ALTER TABLE forkrail.requests
     ADD COLUMN IF NOT EXISTS via LowCardinality(String),
     ADD COLUMN IF NOT EXISTS edge_request String CODEC(ZSTD(1)),
     ADD COLUMN IF NOT EXISTS conn_seq Nullable(UInt32);
+
+-- Added for 0.3.0 (the dashboard's CDN page): what CloudFront may keep of the answer to a request
+-- that came through it (crates/router/src/proxy.rs AccessLog::edge_said): `kept` (it reached a
+-- router, so CloudFront had no fresh copy: an edge miss), or why not: method, off, visitor (the
+-- router looked at the visitor, or the answer varies by them), no_header, private, cookie, error,
+-- page (one the routers revalidate), tags. Empty for requests that didn't come through CloudFront.
+ALTER TABLE forkrail.requests
+    ADD COLUMN IF NOT EXISTS edge LowCardinality(String);
+
+-- Added for 0.3.0 (the dashboard's CDN page): every request of a project's that CloudFront
+-- answered or passed on, from its real-time log stream (crates/router/src/edge_stream.rs `rows`):
+-- where (`location`, the edge location: `IAD89-P1`, its airport code first) and how (`result`,
+-- x-edge-response-result-type: Hit, RefreshHit, Miss, Redirect, Error, ...), the status, the
+-- edge's time to first byte in ms (null before the log configuration had it), the bytes sent, the
+-- viewer's country, and how many requests the line stands for (sampling). Kept 30 days, as the
+-- routers' request lines are. Empty on an install without CloudFront.
+CREATE TABLE IF NOT EXISTS forkrail.edge_requests
+(
+    time DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+    project LowCardinality(String),
+    location LowCardinality(String),
+    result LowCardinality(String),
+    status UInt16,
+    ttfb_ms Nullable(Float32),
+    bytes UInt64 CODEC(T64, ZSTD(1)),
+    country LowCardinality(String),
+    requests UInt32
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(time)
+ORDER BY (project, time)
+TTL toDateTime(time) + INTERVAL 30 DAY
+SETTINGS non_replicated_deduplication_window = 1000, ttl_only_drop_parts = 1;
 
 -- One row per Lambda invocation (a worker), with what the router and the worker knew of it.
 CREATE TABLE IF NOT EXISTS forkrail.invocations
@@ -607,6 +650,44 @@ CREATE TABLE IF NOT EXISTS forkrail.build_logs
 ENGINE = ReplacingMergeTree
 ORDER BY (deployment, seq);
 
+-- Builds' lines are read for drains by when they arrived (`received`), a few seconds at a time
+-- (crates/router/src/drains.rs): this lets that read skip every part written before. New parts get
+-- it as they're written; the parts already there once, by migration 0001.
+ALTER TABLE forkrail.build_logs ADD INDEX IF NOT EXISTS received_idx received TYPE minmax GRANULARITY 1;
+
+-- A line's deployment's environment (`production`, `preview`), as the dashboard's builds endpoint
+-- has it from the deployment's record: while it builds, a deployment isn't in the routing table
+-- yet, so drains can't tell a preview's build from production's without it. Empty in lines from
+-- before, and from a sender that doesn't say.
+ALTER TABLE forkrail.build_logs ADD COLUMN IF NOT EXISTS environment LowCardinality(String) DEFAULT '';
+
+-- One row per payload a drain sent (crates/router/src/drains.rs), or gave up on after its tries,
+-- written by the router that sent it: for each drain's state on the Drains page (delivered,
+-- failing, how much). `test` marks a test's. Kept 30 days.
+CREATE TABLE IF NOT EXISTS forkrail.drain_deliveries
+(
+    time DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+    drain LowCardinality(String),
+    project LowCardinality(String),
+    router_region LowCardinality(String),
+    router LowCardinality(String),
+    records UInt64 CODEC(T64, ZSTD(1)),
+    bytes UInt64 CODEC(T64, ZSTD(1)),             -- the records as JSON, before compression
+    sent UInt64 CODEC(T64, ZSTD(1)),              -- what went on the wire, every try
+    status UInt16,                                -- the endpoint's last answer; 0: none
+    ok UInt8,
+    ms UInt32 CODEC(T64, ZSTD(1)),
+    tries UInt8,
+    dropped UInt64 CODEC(T64, ZSTD(1)),           -- records dropped before it: the endpoint fell behind
+    error String CODEC(ZSTD(1)),
+    test UInt8
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(time)
+ORDER BY (drain, time)
+TTL toDateTime(time) + INTERVAL 30 DAY
+SETTINGS non_replicated_deduplication_window = 1000, ttl_only_drop_parts = 1;
+
 -- The spend ledger (C15, crates/router/src/spend.rs): what each project cost, as the routers count
 -- it while it's spent, at AWS's list price (forkrail_common::prices). Every router sends what it
 -- counted in each 10 s, one row per project, deployment, region, meter and visitor zone: `quantity`
@@ -729,3 +810,64 @@ SELECT
     quantilesTDigestState(0.5, 0.75, 0.95, 0.99)(w.total_ms) AS duration
 FROM forkrail.web_events AS w
 GROUP BY minute, project, deployment, host, entry, region, router_region, status;
+
+-- Queues (crates/router/src/queue.rs, written by the routers straight from sink.rs): what happened
+-- to messages besides their deliveries, which are requests (entry `queue`). A message's send is one
+-- `sent` row (consumers: the copies that went on the queue, one per consumer of its topic) or
+-- `no_consumer`. A copy that ended other than acknowledged has one more: `expired` (its retention
+-- ran out), `gave_up` (maxDeliveries), `deployment_gone`, `consumer_gone` or `unreadable`.
+-- deliveries: how many of that copy were made. Kept 30 days, as logs.
+CREATE TABLE IF NOT EXISTS forkrail.queue_events
+(
+    time DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+    router_region LowCardinality(String),
+    router LowCardinality(String),
+    project LowCardinality(String),
+    deployment LowCardinality(String),
+    topic LowCardinality(String),
+    consumer LowCardinality(String),
+    message String CODEC(ZSTD(1)),
+    event LowCardinality(String),
+    detail String CODEC(ZSTD(1)),
+    consumers UInt32,
+    deliveries UInt32,
+    bytes UInt64 CODEC(T64, ZSTD(1))
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(time)
+ORDER BY (project, time)
+TTL toDateTime(time) + INTERVAL 30 DAY
+SETTINGS non_replicated_deduplication_window = 1000, ttl_only_drop_parts = 1;
+
+-- Workflows (crates/router/src/workflow.rs, written by the routers straight from sink.rs): a
+-- workflow run's events as the app's workflow backend reports each write it makes, for the
+-- dashboard's runs. One row per event: run_created, run_started, step_created, step_started,
+-- step_completed, step_failed, step_retrying, wait_created, wait_completed, hook_created,
+-- hook_received, run_completed, run_failed, run_cancelled … `status` is the run's after the write;
+-- `step` a step's name, `correlation` the step, hook or wait the event is of; `slot` the event's
+-- place in the run (from 1); `until` a sleep's end (Unix ms, 0 for none); `bytes` what the write
+-- stored, on its first row. `environment` is where the run's data is kept. Kept 30 days.
+CREATE TABLE IF NOT EXISTS forkrail.workflow_events
+(
+    time DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+    router_region LowCardinality(String),
+    router LowCardinality(String),
+    project LowCardinality(String),
+    environment LowCardinality(String),
+    deployment LowCardinality(String),
+    run String CODEC(ZSTD(1)),
+    workflow LowCardinality(String),
+    status LowCardinality(String),
+    event LowCardinality(String),
+    step LowCardinality(String),
+    correlation String CODEC(ZSTD(1)),
+    slot UInt32,
+    until UInt64,
+    bytes UInt64 CODEC(T64, ZSTD(1)),
+    INDEX run_idx run TYPE bloom_filter GRANULARITY 4
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(time)
+ORDER BY (project, time)
+TTL toDateTime(time) + INTERVAL 30 DAY
+SETTINGS non_replicated_deduplication_window = 1000, ttl_only_drop_parts = 1;

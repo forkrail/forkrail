@@ -28,6 +28,7 @@ pub const ANALYTICS_FILES: &[(&str, &str)] = &[
     ("config.xml", include_str!("../../../../deploy/aws/clickhouse/config.xml")),
     ("users.xml", include_str!("../../../../deploy/aws/clickhouse/users.xml")),
     ("schema.sql", include_str!("../../../../deploy/aws/clickhouse/schema.sql")),
+    ("migration-0001-build-logs-received-index.sql", include_str!("../../../../deploy/aws/clickhouse/migrations/0001-build-logs-received-index.sql")),
 ];
 pub const ROUTER_FILES: &[(&str, &str)] = &[
     ("router.sh", include_str!("../../../../deploy/install/box/router.sh")),

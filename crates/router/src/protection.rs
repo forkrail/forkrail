@@ -39,15 +39,22 @@ use sha2::{Digest, Sha256};
 
 /// Where the dashboard sends a browser back with its token.
 pub const AUTH_PATH: &str = "/_forkrail/auth";
+// The router's cookies are `__Host-` (Secure, Path=/, no Domain): an install's apps are all under one
+// base domain, so one app's page could otherwise set a cookie by these names for the whole domain
+// and plant it on another's host.
 /// The access token, kept for one host.
-pub const TOKEN_COOKIE: &str = "_forkrail_jwt";
+pub const TOKEN_COOKIE: &str = "__Host-forkrail_jwt";
+/// The token's name before the prefix: still read, from `forkrail curl` and the dashboard's page
+/// previews, which send it themselves (a token is for one project, so another app planting one
+/// gives no one anything).
+pub const LEGACY_TOKEN_COOKIE: &str = "_forkrail_jwt";
 /// A bypass secret kept as a cookie at automation's request.
-pub const BYPASS_COOKIE: &str = "_forkrail_bypass";
+pub const BYPASS_COOKIE: &str = "__Host-forkrail_bypass";
 /// The secrets that tie a sign-in to the browser that began it: a few at once (`.`-separated),
 /// for sign-ins begun in several tabs. Only their SHA-256 (`nh`) leaves the browser, in the
 /// dashboard's address and then the token, so a token in a leaked URL or log is no use without
 /// this cookie.
-pub const NONCE_COOKIE: &str = "_forkrail_nonce";
+pub const NONCE_COOKIE: &str = "__Host-forkrail_nonce";
 const MAX_NONCES: usize = 4;
 const BYPASS_NAMES: [&str; 2] = ["x-forkrail-protection-bypass", "x-vercel-protection-bypass"];
 const SET_BYPASS_COOKIE_NAMES: [&str; 2] = ["x-forkrail-set-bypass-cookie", "x-vercel-set-bypass-cookie"];
@@ -305,7 +312,9 @@ impl Guard {
                 return Access::Granted;
             }
         }
-        let tokens: Vec<Claims> = cookies(ask.headers, TOKEN_COOKIE).iter().filter_map(|t| gate.verify(t, ask.host, ask.now).ok()).filter(|c| c.bound_to(ask.headers)).collect();
+        let mut held = cookies(ask.headers, TOKEN_COOKIE);
+        held.extend(cookies(ask.headers, LEGACY_TOKEN_COOKIE));
+        let tokens: Vec<Claims> = held.iter().filter_map(|t| gate.verify(t, ask.host, ask.now).ok()).filter(|c| c.bound_to(ask.headers)).collect();
         let token = tokens.iter().find(|c| c.shared()).or(tokens.first());
         // A share link also passes the trusted-IP layer; a sign-in doesn't.
         if self.ip && !token.is_some_and(|c| c.shared()) && !gate.trusted.as_ref().is_some_and(|(_, c)| c.iter().any(|c| c.contains(ask.client))) {
@@ -486,8 +495,8 @@ fn cookies(headers: &HeaderMap, name: &str) -> Vec<String> {
 /// Take the router's own cookies out of the request before the app sees it.
 pub fn strip_cookies(headers: &mut HeaderMap) {
     let values: Vec<HeaderValue> = headers.get_all(COOKIE).iter().cloned().collect();
-    let ours = |n: &str| n == TOKEN_COOKIE || n == BYPASS_COOKIE || n == NONCE_COOKIE;
-    if !values.iter().any(|v| v.to_str().is_ok_and(|s| s.contains(TOKEN_COOKIE) || s.contains(BYPASS_COOKIE) || s.contains(NONCE_COOKIE))) {
+    let ours = |n: &str| n == TOKEN_COOKIE || n == LEGACY_TOKEN_COOKIE || n == BYPASS_COOKIE || n == NONCE_COOKIE || n == "_forkrail_bypass" || n == "_forkrail_nonce";
+    if !values.iter().any(|v| v.to_str().is_ok_and(|s| s.contains("forkrail_jwt") || s.contains("forkrail_bypass") || s.contains("forkrail_nonce"))) {
         return;
     }
     headers.remove(COOKIE);
@@ -664,6 +673,8 @@ mod tests {
         let good = sign(&key, member(HOST));
         assert!(gate.verify(&good, HOST, NOW).is_ok());
         assert_eq!(g.check(&ask(&with_cookie(&format!("a=1; {TOKEN_COOKIE}={good}")), None)), Access::Granted);
+        // `forkrail curl` and the dashboard's page previews send it by its older name.
+        assert_eq!(g.check(&ask(&with_cookie(&format!("{LEGACY_TOKEN_COOKIE}={good}")), None)), Access::Granted);
         assert_eq!(g.check(&ask(&HeaderMap::new(), None)), Access::Denied);
         assert_eq!(gate.verify(&good, "shop-b9.forkrail.com", NOW).unwrap_err(), "for another host");
         assert_eq!(gate.verify(&sign(&keypair(), member(HOST)), HOST, NOW).unwrap_err(), "bad signature");
@@ -753,6 +764,10 @@ mod tests {
         assert_eq!(g.check(&ask(&jar(&format!("{NONCE_COOKIE}={nonce}")), None)), Access::Granted);
         assert_eq!(g.check(&ask(&jar("a=1"), None)), Access::Denied);
         assert_eq!(g.check(&ask(&jar(&format!("{NONCE_COOKIE}={}", "f".repeat(32))), None)), Access::Denied);
+        // Nor beside a nonce by the name from before `__Host-`, which another app of the install
+        // could have set for the whole domain: the visitor signs in again.
+        assert_eq!(g.check(&ask(&jar(&format!("_forkrail_nonce={nonce}")), None)), Access::Denied);
+        assert!(auth(&with_cookie(&format!("_forkrail_nonce={nonce}"))).is_err());
         // Sign-ins begun in several tabs each keep their nonce, up to four.
         let mut held = here.clone();
         for _ in 0..5 {
@@ -840,7 +855,7 @@ mod tests {
             panic!("no redirect")
         };
         assert_eq!(location, "/p?q=1");
-        assert_eq!(cookie.to_str().unwrap(), "_forkrail_bypass=s3cret-for-ci; Path=/; HttpOnly; Secure; SameSite=None");
+        assert_eq!(cookie.to_str().unwrap(), "__Host-forkrail_bypass=s3cret-for-ci; Path=/; HttpOnly; Secure; SameSite=None");
         // Headers sent on every request: once the cookie holds the secret, no more redirects.
         let mut h = with_cookie(&format!("{BYPASS_COOKIE}={secret}"));
         h.insert("x-forkrail-protection-bypass", HeaderValue::from_static("s3cret-for-ci"));
@@ -854,8 +869,8 @@ mod tests {
     fn the_apps_never_see_our_cookies() {
         let mut h = HeaderMap::new();
         h.append(COOKIE, HeaderValue::from_static("a=1; _forkrail_jwt=x.y.z; b=2"));
-        h.append(COOKIE, HeaderValue::from_static("_forkrail_bypass=s"));
-        h.append(COOKIE, HeaderValue::from_static("_forkrail_nonce=abc; c=3"));
+        h.append(COOKIE, HeaderValue::from_static("_forkrail_bypass=s; __Host-forkrail_jwt=x.y.z"));
+        h.append(COOKIE, HeaderValue::from_static("__Host-forkrail_nonce=abc; c=3; __Host-forkrail_bypass=s; _forkrail_nonce=d"));
         strip_cookies(&mut h);
         assert_eq!(h.get_all(COOKIE).iter().map(|v| v.to_str().unwrap()).collect::<Vec<_>>(), ["a=1; b=2", "c=3"]);
         let mut h = with_cookie("a=1");

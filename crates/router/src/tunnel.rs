@@ -40,6 +40,13 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// An egress target must accept the connection within this.
 const EGRESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A response's window on its worker's tunnel, and on one from another region, where a window goes
+/// in a round trip of up to 250 ms rather than 1.
+const STREAM_WINDOW: u32 = 256 << 10;
+const FAR_STREAM_WINDOW: u32 = 1 << 20;
+/// All of a tunnel's together: more than its streams' own allow, since half of it is what h2 takes
+/// of small frames unread, each counted as 256 bytes (`forkrail_common::gather`).
+const CONNECTION_WINDOW: u32 = 64 << 20;
 /// A purge's line must come within this, and be done within `PURGE_TIMEOUT` (home may be asked).
 const PURGE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const PURGE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -102,6 +109,10 @@ async fn handle(tcp: TcpStream, tls: TlsAcceptor, handshake: tokio::sync::OwnedS
         Hello::Worker(preface) => worker(stream, preface, accepted_at, registry).await,
         Hello::Egress(hello) => pipe(stream, hello, registry, egress).await,
         Hello::Purge(hello) => purge(stream, hello, registry, cache).await,
+        // An Edge Config store's version, for a live worker's app (`edge_config.rs`).
+        Hello::Config(hello) => crate::edge_config::dialed(stream, hello, registry).await,
+        // A queue call from a live worker's app (`queue.rs`).
+        Hello::Queue(hello) => crate::queue::dialed(stream, hello, registry).await,
         // Next.js's cache from a worker whose tunnel is gone (`cache/next.rs`).
         Hello::Cache(hello) => match crate::cache::next::get() {
             Some(next) => next.dialed(stream, &hello.worker_id, &hello.token).await,
@@ -150,6 +161,14 @@ async fn purge(mut stream: TunnelStream, hello: PurgeHello, registry: &Registry,
 
 type TunnelStream = tokio_rustls::server::TlsStream<TcpStream>;
 
+/// The windows of a worker's tunnel, one response's and all of theirs together. A visitor who stops
+/// reading leaves a response's unread, so every request a worker takes at once (at most 50,
+/// `max_inflight`) has room for its own, and the rest is for its WebSockets (`proxy/socket.rs`).
+/// Before 2026-12-25 one had hyper's 2 MB of 16, and eight stopped downloads froze their instance.
+fn windows(far: bool) -> (u32, u32) {
+    (if far { FAR_STREAM_WINDOW } else { STREAM_WINDOW }, CONNECTION_WINDOW)
+}
+
 async fn worker(mut stream: TunnelStream, preface: Preface, accepted_at: Instant, registry: &Registry) -> Result<(), BoxError> {
     let worker_id = preface.worker_id.clone();
     // The worker id names the deployment, so the right pool checks the token.
@@ -163,11 +182,16 @@ async fn worker(mut stream: TunnelStream, preface: Preface, accepted_at: Instant
     // And this one to end the connection at once when the project is paused: with other handles
     // open, dropping hyper's would send nothing.
     let kill = wire::hold(stream.get_ref().0);
+    let region = &pool.config().region;
+    let (of_one, of_all) = windows(!region.is_empty() && *region != registry.here());
     // Roles flip here: the worker dialed us, but we are the HTTP/2 client.
     let (sender, conn) = http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
         .keep_alive_interval(KEEP_ALIVE)
         .max_header_list_size(forkrail_common::TUNNEL_MAX_HEADER_LIST)
+        // Room for many WebSockets' small frames at once (`forkrail_common::websocket`).
+        .initial_stream_window_size(of_one)
+        .initial_connection_window_size(of_all)
         .handshake(TokioIo::new(stream))
         .await?;
     // Weak, because holding the worker would keep its tunnel open after it's retired.
@@ -252,6 +276,14 @@ async fn pipe(mut stream: TunnelStream, hello: EgressHello, registry: &Registry,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_request_of_a_worker_may_be_left_unread() {
+        for far in [false, true] {
+            let (of_one, of_all) = windows(far);
+            assert!(50 * of_one <= of_all - of_all / 8, "and an eighth for its sockets");
+        }
+    }
 
     #[test]
     fn egress_targets() {

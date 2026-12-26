@@ -27,6 +27,8 @@
 //   FORKRAIL_OWN_HOSTS_FILE names, which the runtime rewrites when the router's list changes.
 // - Exits if the runtime dies. On Lambda the environment goes with it anyway, but a local
 //   router kills workers with SIGKILL, which would leave the app running and holding its port.
+// - Sends Vercel Queues' calls (`*.vercel-queue.com`) to the runtime, which makes them to the
+//   router as the live worker (FORKRAIL_QUEUE).
 // - Puts Vercel's cache purges and `addCacheTag` in the request context (`@vercel/functions`'
 //   `invalidateByTag`, `dangerouslyDeleteByTag`, by source image, and `addCacheTag`): purges go to
 //   the runtime (`purge.rs`), tags onto the answer's `Vercel-Cache-Tag` as its head goes out.
@@ -84,6 +86,47 @@ globalThis[Symbol.for('@vercel/request-context')] ??= { get: () => vercelContext
 globalThis[Symbol.for('@next/request-context')] ??= { get: () => ({ waitUntil }) };
 globalThis[Symbol.for('forkrail.waitUntil')] = waitUntil;
 
+// Edge Config: the stores this project reads, which the runtime keeps in FORKRAIL_EDGE_CONFIG_DIR
+// as `<id>.json` (`{"digest","items"}`) and replaces, by a rename, before a request that needs a
+// newer version reaches the app (crates/runtime/src/edgeconfig.rs). `@vercel/edge-config` and
+// `@vercel/global-config` ask this global first, for any connection string, so their reads are a
+// lookup here and never a request. A store that isn't here (not connected to the project, or the
+// app run some other way) gives null, and the SDK asks the network. Each version is parsed once and
+// frozen: one request can't change what the next reads.
+const EDGE_CONFIG_DIR = process.env.FORKRAIL_EDGE_CONFIG_DIR ?? '';
+delete process.env.FORKRAIL_EDGE_CONFIG_DIR;
+const edgeConfigs = new Map();
+
+function deepFreeze(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const inner of Object.values(value)) deepFreeze(inner);
+  }
+  return value;
+}
+
+function edgeConfig(id) {
+  if (!EDGE_CONFIG_DIR || typeof id !== 'string' || !/^ecfg_[a-z0-9]{1,40}$/.test(id)) return null;
+  const path = `${EDGE_CONFIG_DIR}/${id}.json`;
+  let stat;
+  try {
+    stat = statSync(path);
+  } catch {
+    edgeConfigs.delete(id);
+    return null;
+  }
+  const known = edgeConfigs.get(id);
+  if (known && known.ino === stat.ino && known.mtimeMs === stat.mtimeMs && known.size === stat.size) return known.value;
+  try {
+    const value = deepFreeze(JSON.parse(readFileSync(path, 'utf8')));
+    edgeConfigs.set(id, { ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size, value });
+    return value;
+  } catch {
+    return null;
+  }
+}
+if (EDGE_CONFIG_DIR) globalThis[Symbol.for('privateEdgeConfig')] ??= { get: edgeConfig };
+
 // Purges by tag go to the runtime on the loopback port it names in FORKRAIL_PURGE, with its
 // secret (`127.0.0.1:<port>:<secret>`, taken out of the app's environment), which sends them to
 // the router as this invocation's worker: they purge this deployment's project and environment,
@@ -133,6 +176,50 @@ const purge = {
   dangerouslyDeleteBySrcImage: (src, options) => purgeCall('delete', src, { src: true, options }),
 };
 
+// Vercel Queues (`@vercel/queue`, and the Workflow SDK's queue): its calls to the queue service,
+// `https://<region>.vercel-queue.com/api/v3/topic/…`, go to the runtime on the loopback port it
+// names in FORKRAIL_QUEUE, with its secret (`127.0.0.1:<port>:<secret>`, taken out of the app's
+// environment), which makes each one again to the router as this invocation's worker: messages are
+// this deployment's own (crates/common/src/queue.rs). Method, path, headers and body are the
+// app's; the token the client sends is never read. Every other call is the platform's own fetch,
+// untouched. Without FORKRAIL_QUEUE (the app run some other way) the calls go out as they are.
+const QUEUE_AT = process.env.FORKRAIL_QUEUE ?? '';
+delete process.env.FORKRAIL_QUEUE;
+const QUEUE_SECRET_HEADER = 'x-forkrail-queue';
+const QUEUE_HOST_SUFFIX = '.vercel-queue.com';
+const [queueHost, queuePort, queueSecret] = QUEUE_AT.split(':');
+const QUEUE_ORIGIN = queueSecret ? `http://${queueHost}:${queuePort}` : null;
+
+function queueUrl(input) {
+  try {
+    const url = typeof input === 'string' || input instanceof URL ? new URL(String(input)) : input instanceof Request ? new URL(input.url) : null;
+    return url && url.protocol === 'https:' && url.hostname.toLowerCase().endsWith(QUEUE_HOST_SUFFIX) ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+if (QUEUE_ORIGIN && typeof globalThis.fetch === 'function') {
+  const platformFetch = globalThis.fetch;
+  const queueFetch = function fetch(input, init) {
+    const url = queueUrl(input);
+    if (!url) return platformFetch.call(this, input, init);
+    const target = `${QUEUE_ORIGIN}${url.pathname}${url.search}`;
+    if (input instanceof Request) {
+      // A Request carries its own body: read it through a new one with the same parts.
+      const asked = new Request(input, init);
+      const headers = new Headers(asked.headers);
+      headers.set(QUEUE_SECRET_HEADER, queueSecret);
+      const body = asked.method === 'GET' || asked.method === 'HEAD' ? null : asked.body;
+      return platformFetch.call(this, target, { method: asked.method, headers, body, signal: asked.signal, redirect: 'manual', ...(body ? { duplex: 'half' } : {}) });
+    }
+    const headers = new Headers(init?.headers);
+    headers.set(QUEUE_SECRET_HEADER, queueSecret);
+    return platformFetch.call(this, target, { ...init, headers, redirect: 'manual' });
+  };
+  globalThis.fetch = queueFetch;
+}
+
 // `addCacheTag`: tags for the answer to this request, added to its `Vercel-Cache-Tag` as its head
 // goes out (`writeHead`, which Node calls for an implicit head too), whichever way the app sets
 // that header. Tags added after the head has gone can't reach it, as a header can't.
@@ -168,8 +255,102 @@ function cacheTagging(res) {
 }
 
 const REPLY_HEADER = 'x-forkrail-reply-to';
+
+// ---- WebSockets ----
+//
+// A socket comes to the app as a browser asks for one (crates/runtime/src/websocket.rs), on a
+// connection of its own, and Node hands it over in its 'upgrade' event: the app's server gets a
+// listener of ours, so Node does that even for an app with none of its own. An app with 'upgrade'
+// listeners of its own (`ws` or Socket.IO attached to its server, Hono's) gets the event as Node
+// gives it. Any other gets a request like any (a Next.js route handler, a function's `(req, res)`
+// or Web handler), with a response that writes to the socket; a handler takes the socket over with
+// `@vercel/functions`' `upgradeWebSocket()`, which asks the request context's `upgradeWebSocket()`
+// for `{ req, socket, head }`, as on Vercel. A handler that doesn't answers as it would any request,
+// and the connection closes behind it.
+const UPGRADE = Symbol('forkrail.upgrade');
+
+function takesUpgrades() {}
+
+function ownUpgradeListeners(server) {
+  return server.listeners('upgrade').some((listener) => listener !== takesUpgrades);
+}
+
+// What a socket's request needs: its socket and the bytes after its head, and its response when
+// it came as a request.
+function upgradeState(req, socket, head, res) {
+  const state = { req, socket, head, res, taken: false, onError: () => socket.destroy() };
+  // Node leaves an upgraded socket with no 'error' listener: one reset would end the process.
+  socket.on('error', state.onError);
+  req[UPGRADE] = state;
+  return state;
+}
+
+// `upgradeWebSocket()`: the socket, once, before anything was answered on it. A response the
+// handler writes after it (`upgradeWebSocket` returns a 204) goes nowhere.
+function takeUpgrade(state) {
+  if (state.taken) throw new Error('upgradeWebSocket() was already called for this request');
+  if (state.res?.headersSent) throw new Error("this request's answer has begun: its socket can't be upgraded");
+  state.taken = true;
+  state.socket.removeListener('error', state.onError);
+  if (state.res) {
+    state.res.detachSocket(state.socket);
+    const sink = new PassThrough();
+    sink.resume();
+    sink.setTimeout = sink.setNoDelay = sink.setKeepAlive = () => sink;
+    state.res.assignSocket(sink);
+    state.socket.once('close', () => sink.destroy());
+  }
+  return { req: state.req, socket: state.socket, head: state.head };
+}
+
+// A socket's request as a request like any: answered on the socket unless its handler takes it.
+function upgradeAsRequest(req, socket, head) {
+  const res = new http.ServerResponse(req);
+  res.req ??= req;
+  res.shouldKeepAlive = false;
+  res.assignSocket(socket);
+  const state = upgradeState(req, socket, head, res);
+  res.on('finish', () => {
+    if (!state.taken) socket.end();
+  });
+  return res;
+}
+
+// A server of the app's (a function's captured one, or one it exports) for a request: its own
+// 'upgrade' listeners take a socket, its 'request' listeners anything else.
+function viaServer(app) {
+  return (req, res) =>
+    new Promise((resolve) => {
+      const upgrade = req[UPGRADE];
+      if (upgrade && !upgrade.taken && ownUpgradeListeners(app)) {
+        const { socket, head } = takeUpgrade(upgrade);
+        socket.once('close', resolve);
+        app.emit('upgrade', req, socket, head);
+        return;
+      }
+      res.on('close', resolve);
+      app.emit('request', req, res);
+    });
+}
+
+function contextOf(req, res) {
+  const proto = req.headers['x-forwarded-proto'] === 'http' ? 'http' : 'https';
+  const addCacheTag = res instanceof http.ServerResponse ? cacheTagging(res) : () => Promise.resolve();
+  const context = { waitUntil, purge, addCacheTag, headers: req.headers, url: `${proto}://${req.headers.host ?? 'localhost'}${req.url ?? '/'}` };
+  const upgrade = req[UPGRADE];
+  if (upgrade) context.upgradeWebSocket = () => takeUpgrade(upgrade);
+  return context;
+}
+
 const { emit } = http.Server.prototype;
 http.Server.prototype.emit = function (event, ...args) {
+  if (event === 'upgrade' && !args[0]?.[UPGRADE]) {
+    const [req, socket, head] = args;
+    if (!ownUpgradeListeners(this)) return this.emit('request', req, upgradeAsRequest(req, socket, head));
+    upgradeState(req, socket, head, null);
+    const id = req.headers['x-forkrail-request-id'];
+    return requests.run(id, () => vercelContext.run(contextOf(req, null), () => emit.call(this, event, ...args)));
+  }
   if (event === 'request') {
     const [req, res] = args;
     if (CODE_CACHE_SECRET && req.headers[CODE_CACHE_HEADER] !== undefined && sameSecret(req.headers[CODE_CACHE_HEADER])) {
@@ -181,15 +362,13 @@ http.Server.prototype.emit = function (event, ...args) {
       requestsServed += 1;
       if (!res.headersSent) res.setHeader(REPLY_HEADER, id);
     }
-    const proto = req.headers['x-forwarded-proto'] === 'http' ? 'http' : 'https';
-    const addCacheTag = args[1] instanceof http.ServerResponse ? cacheTagging(args[1]) : () => Promise.resolve();
-    const context = { waitUntil, purge, addCacheTag, headers: req.headers, url: `${proto}://${req.headers.host ?? 'localhost'}${req.url ?? '/'}` };
-    return requests.run(id, () => vercelContext.run(context, () => emit.call(this, event, ...args)));
+    return requests.run(id, () => vercelContext.run(contextOf(req, res), () => emit.call(this, event, ...args)));
   }
   // The first HTTP server to listen is the app. Any other server listens as it asked.
   if (event === 'listening' && server === null) {
     server = this;
     this.keepAliveTimeout = 0;
+    if (!this.listeners('upgrade').includes(takesUpgrades)) this.on('upgrade', takesUpgrades);
     const address = this.address();
     // `replies`: its answers carry REPLY_HEADER.
     const listening = typeof address === 'string'
@@ -803,12 +982,7 @@ function loadFunction(fn) {
       const deadline = Date.now() + LISTEN_WAIT_MS;
       while (capturing.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
       if (capturing.length === 0) throw new Error("Can't detect way to handle request: export a default function (req, res), GET, POST, ... (Web handlers) or { fetch }");
-      const server = capturing[0];
-      return (req, res) =>
-        new Promise((resolve) => {
-          res.on('close', resolve);
-          server.emit('request', req, res);
-        });
+      return viaServer(capturing[0]);
     } finally {
       capturing = null;
     }
@@ -837,6 +1011,8 @@ function handlerOf(module, helpers, webApi = false) {
     return web(Object.fromEntries(HTTP_METHODS.map((m) => [m, fetch])));
   }
   if (listener && HTTP_METHODS.some((m) => typeof listener[m] === 'function')) return web(listener);
+  // `export default server`: an `http.Server` (with `ws` or Socket.IO on it), as on Vercel.
+  if (listener instanceof http.Server) return viaServer(listener);
   if (typeof listener !== 'function') return null;
   // A default export the file's `config` says takes a Web Request: an Edge function's, or
   // `useWebApi`. Edge functions run in Node here.
@@ -1308,7 +1484,9 @@ listen('undici:request:create', ({ request }) => {
   const mark = loopMark(new URL(request.origin).hostname);
   if (mark) request.addHeader(LOOP_HEADER, mark);
 });
-listen('undici:request:create', ({ request }) => begin(request, request.method, `${request.origin}${request.path}`));
+// A queue call, made to the runtime's port, is reported as the call the app made.
+const QUEUE_SHOWN = `https://${process.env.VERCEL_REGION || 'iad1'}${QUEUE_HOST_SUFFIX}`;
+listen('undici:request:create', ({ request }) => begin(request, request.method, `${QUEUE_ORIGIN && request.origin === QUEUE_ORIGIN ? QUEUE_SHOWN : request.origin}${request.path}`));
 listen('undici:request:headers', ({ request, response }) => {
   const call = calls.get(request);
   if (call) call.status = response.statusCode;

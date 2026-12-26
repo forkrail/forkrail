@@ -5,7 +5,7 @@ built with, which ask for their notices to go with every copy.
     python3 -I deploy/release/notices.py ROOT OUT [WEB_DIR]
 
 - Code adapted into forkrail itself (deploy/release/licenses/): Vercel's routing-utils and builders
-  (Apache-2.0), path-to-regexp (MIT), JA4 (BSD-3-Clause), Next.js's EXIF sanitizer (MIT).
+  and the Workflow SDK's local backend (Apache-2.0), path-to-regexp (MIT), JA4 (BSD-3-Clause), Next.js's EXIF sanitizer (MIT).
 - The Rust crates ROOT's workspace depends on (`cargo metadata`, normal dependencies), each with the
   licence files its package has.
 - With WEB_DIR, the dashboard's npm packages (`npm ls --omit=dev`, in a folder they're installed
@@ -27,6 +27,8 @@ LICENCE_FILE = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense)([-.
 ADAPTED = [
     ("vercel-Apache-2.0.txt", "Vercel's @vercel/routing-utils and @vercel/remix-builder (Apache-2.0), Copyright Vercel, Inc.",
      "forkrail's routing rules follow routing-utils, and its React Router packaging follows remix-builder."),
+    ("vercel-Apache-2.0.txt", "The Workflow SDK's local backend, @workflow/world-local (Apache-2.0), Copyright Vercel, Inc.",
+     "forkrail's backend for the Workflow SDK (crates/runtime/src/workflow-world.mjs, and its store in crates/router/src/workflow.rs) is our port of its rules for runs, steps, hooks and streams."),
     ("path-to-regexp-MIT.txt", "path-to-regexp 6.1.0 (MIT)", "Ported to Rust for forkrail's routing rules."),
     ("ja4-BSD-3-Clause.txt", "JA4 TLS client fingerprinting (BSD-3-Clause), FoxIO", "Implemented from its specification in forkrail's router."),
     ("nextjs-MIT.txt", "Next.js (MIT), Copyright Vercel, Inc.", "Its image optimizer's EXIF sanitizer is ported to JavaScript in forkrail's image function (deploy/image/sanitize-exif.mjs)."),

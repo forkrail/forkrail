@@ -10,7 +10,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -539,6 +539,101 @@ test("Vercel's request context is empty outside a request and the request's insi
     assert.match(seen.url, /^https?:\/\/shop\.example\/x$/);
   } finally {
     app.stop();
+  }
+});
+
+test('Edge Config reads come from the files the runtime keeps, a new version at once', async () => {
+  const stores = mkdtempSync(join(tmpdir(), 'forkrail-edge-config-test-'));
+  const put = (id, value) => {
+    writeFileSync(join(stores, `.${id}.partial`), JSON.stringify(value));
+    renameSync(join(stores, `.${id}.partial`), join(stores, `${id}.json`));
+  };
+  put('ecfg_a1', { digest: 'aa', items: { flag: true, list: [1, 2] } });
+  const app = await start(
+    {
+      'server.mjs': `
+        import http from 'node:http';
+        const hook = globalThis[Symbol.for('privateEdgeConfig')];
+        http.createServer((req, res) => {
+          const id = new URL(req.url, 'http://x').searchParams.get('id');
+          const got = hook.get(id);
+          let changed = false;
+          try { got.items.list.push(3); changed = true; } catch {}
+          res.end(JSON.stringify({ got, changed, env: process.env.FORKRAIL_EDGE_CONFIG_DIR ?? null }));
+        }).listen(Number(process.env.PORT), '127.0.0.1');
+      `,
+    },
+    'server.mjs',
+    { FORKRAIL_EDGE_CONFIG_DIR: stores },
+  );
+  try {
+    const read = async (id) => JSON.parse((await ask(app.port, { path: `/?id=${id}`, headers: { 'x-forkrail-request-id': rid(1) } })).text);
+    let seen = await read('ecfg_a1');
+    assert.deepEqual(seen.got, { digest: 'aa', items: { flag: true, list: [1, 2] } });
+    assert.equal(seen.changed, false, "one request can't change what the next reads");
+    assert.equal(seen.env, null, 'the folder is the runtime\'s, not the app\'s');
+    put('ecfg_a1', { digest: 'bb', items: { flag: false } });
+    seen = await read('ecfg_a1');
+    assert.deepEqual(seen.got, { digest: 'bb', items: { flag: false } });
+    // Not here, or not a store's id: null, and the SDK asks the network.
+    assert.equal((await read('ecfg_zz9')).got, null);
+    assert.equal((await read('..%2Fetc')).got, null);
+  } finally {
+    app.stop();
+    rmSync(stores, { recursive: true, force: true });
+  }
+});
+
+test("Vercel Queues' calls go to the runtime's port with its secret, and no other call does", async () => {
+  // The runtime's port, which notes each call; and a site elsewhere.
+  const calls = [];
+  const runtime = http.createServer((req, res) => {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (d) => (body += d));
+    req.on('end', () => {
+      calls.push({ method: req.method, url: req.url, secret: req.headers['x-forkrail-queue'], auth: req.headers.authorization, type: req.headers['content-type'], body });
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ messageId: `msg_${calls.length}` }));
+    });
+  });
+  await new Promise((resolve) => runtime.listen(0, '127.0.0.1', resolve));
+  const elsewhere = await upstream();
+  const app = await start(
+    {
+      'server.mjs': `
+        import http from 'node:http';
+        http.createServer(async (req, res) => {
+          const sent = await fetch('https://iad1.vercel-queue.com/api/v3/topic/orders%2Feu', { method: 'POST', headers: { authorization: 'Bearer x', 'content-type': 'application/json' }, body: new TextEncoder().encode('{"n":1}') });
+          const asRequest = await fetch(new Request('https://sfo1.vercel-queue.com/api/v3/topic/t/consumer/g/lease/rh?x=1', { method: 'DELETE' }));
+          const other = await fetch(process.env.ELSEWHERE + '/?id=plain');
+          res.end(JSON.stringify({ sent: await sent.json(), deleted: asRequest.status, other: await other.text(), env: process.env.FORKRAIL_QUEUE ?? null, token: process.env.VERCEL_OIDC_TOKEN ?? null }));
+        }).listen(Number(process.env.PORT), '127.0.0.1');
+      `,
+    },
+    'server.mjs',
+    { FORKRAIL_QUEUE: `127.0.0.1:${runtime.address().port}:s3cret`, ELSEWHERE: elsewhere.url },
+  );
+  try {
+    const answer = await ask(app.port, { path: '/', headers: { 'x-forkrail-request-id': rid(1) } }).catch((e) => assert.fail(`${e.message}: ${app.out.stderr}`));
+    const got = JSON.parse(answer.text);
+    assert.deepEqual(got.sent, { messageId: 'msg_1' });
+    assert.equal(got.deleted, 200);
+    assert.equal(got.other, 'ok');
+    assert.equal(got.env, null, "the port is the runtime's, not the app's");
+    assert.deepEqual(calls[0], { method: 'POST', url: '/api/v3/topic/orders%2Feu', secret: 's3cret', auth: 'Bearer x', type: 'application/json', body: '{"n":1}' });
+    assert.equal(calls[1].method, 'DELETE');
+    assert.equal(calls[1].url, '/api/v3/topic/t/consumer/g/lease/rh?x=1');
+    assert.equal(calls[1].secret, 's3cret');
+    assert.equal(calls.length, 2, 'the plain call went where it was sent');
+    assert.deepEqual(elsewhere.seen, ['plain']);
+    // Reported as the call the app made.
+    const reported = app.out.control.filter((m) => m.type === 'fetch').map((m) => m.url);
+    assert.ok(reported.some((u) => u.startsWith('https://') && u.includes('.vercel-queue.com/api/v3/topic/orders')), JSON.stringify(reported));
+  } finally {
+    app.stop();
+    runtime.close();
+    elsewhere.close();
   }
 });
 

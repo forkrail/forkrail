@@ -183,6 +183,8 @@ struct State {
     waiting: usize,
     waiting_alone: usize,
     waiting_avoiding: usize,
+    /// Of the waiting requests, WebSockets' upgrades: they need a worker with room for a socket.
+    waiting_sockets: usize,
     /// Learned CPU shares of the waiting requests, in thousandths of a core.
     waiting_cpu: u64,
     /// Failed spawns in a row, and when the next spawn may start.
@@ -355,6 +357,17 @@ pub struct Worker {
     /// Not a worker but the link to another router, which runs the requests it's sent
     /// (`relay.rs`): what goes on it must prove it's this router's, and what comes back the other's.
     relay: Option<crate::relay::Proofs>,
+    /// It keeps Edge Config stores for its app (`edge_config.rs`): its requests name their versions.
+    pub edge_config: bool,
+    /// For that link: the responses left unread on it (`buffers.rs`).
+    unread: Option<Arc<crate::buffers::Unread>>,
+    /// Its runtime takes WebSockets (`websocket.rs`): an older one's deployment gets upgrades as
+    /// plain requests, as before.
+    pub sockets_ok: bool,
+    /// Its open WebSockets, which hold no request slot but keep it from retiring as idle.
+    sockets: AtomicUsize,
+    /// When its invocation reaches Lambda's deadline, as its runtime said when it connected.
+    pub ends_at: Option<Instant>,
 }
 
 /// Compares secrets without stopping at the first difference.
@@ -396,12 +409,22 @@ impl Worker {
             gone: watch::channel(()).0,
             stop: Arc::default(),
             relay: Some(proofs),
+            edge_config: false,
+            unread: Some(crate::buffers::Unread::new(crate::relay::LEFT_UNREAD, crate::relay::LEFT_UNREAD_OF_ONE)),
+            sockets_ok: false,
+            sockets: AtomicUsize::new(0),
+            ends_at: None,
         })
     }
 
     /// For the link to another router: its proofs.
     pub fn relayed(&self) -> Option<&crate::relay::Proofs> {
         self.relay.as_ref()
+    }
+
+    /// For the link to another router: the responses left unread on it.
+    pub fn unread(&self) -> Option<&Arc<crate::buffers::Unread>> {
+        self.unread.as_ref()
     }
 
     /// For the link to another router: stop using it; `relay.rs` opens it again.
@@ -416,6 +439,25 @@ impl Worker {
 
     pub fn inflight(&self) -> usize {
         self.inflight.count()
+    }
+
+    /// Its open WebSockets.
+    pub fn sockets(&self) -> usize {
+        self.sockets.load(Ordering::Relaxed)
+    }
+
+    /// Whether it may take another WebSocket: one whose runtime doesn't take them takes the
+    /// upgrade as the plain request it was before (`websocket.rs`).
+    fn socket_room(&self) -> bool {
+        !self.sockets_ok || self.sockets() < forkrail_common::websocket::MAX_PER_WORKER
+    }
+
+    /// Count a WebSocket open on it, until the hold drops. The hold keeps the worker, and so its
+    /// tunnel, after the pool retires it.
+    pub fn hold_socket(self: &Arc<Self>) -> SocketHold {
+        self.sockets.fetch_add(1, Ordering::AcqRel);
+        *self.idle_since.lock().unwrap() = None;
+        SocketHold { worker: self.clone() }
     }
 
     fn budget_kb(&self) -> u64 {
@@ -443,6 +485,19 @@ impl Worker {
         let memory = self.limit_kb == 0 || self.base_kb.load(Ordering::Relaxed) + load.reserved_kb + cost_kb <= self.budget_kb();
         let cpu = self.cpu_budget == 0 || load.reserved_cpu + cpu <= self.cpu_budget;
         memory && cpu
+    }
+}
+
+/// An open WebSocket on a worker (`Worker::hold_socket`).
+pub struct SocketHold {
+    pub worker: Arc<Worker>,
+}
+
+impl Drop for SocketHold {
+    fn drop(&mut self) {
+        self.worker.sockets.fetch_sub(1, Ordering::AcqRel);
+        // Its idle clock starts again from here, as after a request (the reaper's next tick).
+        *self.worker.idle_since.lock().unwrap() = None;
     }
 }
 
@@ -580,6 +635,7 @@ impl Pool {
             waiting: 0,
             waiting_alone: 0,
             waiting_avoiding: 0,
+            waiting_sockets: 0,
             waiting_cpu: 0,
             spawn_failures: 0,
             next_spawn: None,
@@ -679,6 +735,21 @@ impl Pool {
     /// `alone`, the request gets a worker to itself, so if it is what kills workers,
     /// it kills nothing else.
     pub async fn acquire(self: &Arc<Self>, route: &str, avoid: &[String], alone: bool) -> Result<Lease, Unavailable> {
+        self.acquire_as(route, avoid, alone, false).await
+    }
+
+    /// A slot for a WebSocket's upgrade (`websocket.rs`), on a worker of this router's own (never
+    /// the link to another router's) with room for one more socket. The socket gives the slot back
+    /// once it's open, and holds the worker (`Worker::hold_socket`) instead.
+    pub async fn acquire_socket(self: &Arc<Self>, route: &str, avoid: &[String]) -> Result<Lease, Unavailable> {
+        let mut avoid = avoid.to_vec();
+        if let Some(slot) = &self.cfg.relay {
+            avoid.push(crate::relay::id(slot.region()));
+        }
+        self.acquire_as(route, &avoid, false, true).await
+    }
+
+    async fn acquire_as(self: &Arc<Self>, route: &str, avoid: &[String], alone: bool, socket: bool) -> Result<Lease, Unavailable> {
         // A paused project starts nothing, a retry of a request its stopped worker had included.
         if crate::budgets::paused(&self.cfg.project).is_some() {
             return Err(Unavailable::later(Duration::from_secs(60)));
@@ -688,7 +759,7 @@ impl Pool {
         }
         let deadline = tokio::time::Instant::now() + self.cfg.acquire_timeout;
         let asked = Instant::now();
-        let mut waiting = Waiting { pool: self, counted: false, alone, avoiding: !avoid.is_empty(), cpu: 0, since: asked };
+        let mut waiting = Waiting { pool: self, counted: false, alone, avoiding: !avoid.is_empty(), socket, cpu: 0, since: asked };
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -748,7 +819,7 @@ impl Pool {
         let best = state
             .workers
             .iter()
-            .filter(|w| !avoid.contains(&w.id) && w.has_room(max, cost_kb, cpu, alone))
+            .filter(|w| !avoid.contains(&w.id) && w.has_room(max, cost_kb, cpu, alone) && (!waiting.socket || w.socket_room()))
             .max_by_key(|w| (!self.aging(w, now), w.inflight.count()))
             .cloned();
         let lease = best.map(|worker| lease(worker, route, cost_kb, cpu, alone));
@@ -757,6 +828,7 @@ impl Pool {
                 state.waiting -= 1;
                 state.waiting_alone -= usize::from(alone);
                 state.waiting_avoiding -= usize::from(waiting.avoiding);
+                state.waiting_sockets -= usize::from(waiting.socket);
                 state.waiting_cpu -= waiting.cpu;
             }
             (None, false) if state.waiting >= MAX_WAITING => {
@@ -766,6 +838,7 @@ impl Pool {
                 state.waiting += 1;
                 state.waiting_alone += usize::from(alone);
                 state.waiting_avoiding += usize::from(waiting.avoiding);
+                state.waiting_sockets += usize::from(waiting.socket);
                 state.waiting_cpu += cpu;
                 waiting.cpu = cpu;
             }
@@ -823,10 +896,11 @@ impl Pool {
         // Connected workers with nothing in flight count like starting ones: a waiting request is
         // about to take each, since it just connected or its last request just ended. Retries
         // that avoid workers might not take one, so these cover only the other waiting requests.
+        // A waiting WebSocket can't take a worker whose sockets are full, slots free or not.
         let ready = state
             .workers
             .iter()
-            .filter(|w| w.inflight.count() == 0 && w.healthy() && !self.aging(w, now))
+            .filter(|w| w.inflight.count() == 0 && w.healthy() && !self.aging(w, now) && (state.waiting_sockets == 0 || w.socket_room()))
             .count()
             .min(state.waiting - state.waiting_avoiding);
         // Bounded in case the rules disagree with themselves; the reaper calls again soon.
@@ -1052,6 +1126,11 @@ impl Pool {
             gone: watch::channel(()).0,
             stop: Arc::default(),
             relay: None,
+            edge_config: preface.config,
+            unread: None,
+            sockets_ok: preface.sockets,
+            sockets: AtomicUsize::new(0),
+            ends_at: preface.left_ms.map(|ms| Instant::now() + Duration::from_millis(ms)),
         });
         {
             let mut connected = self.connected.lock().unwrap();
@@ -1433,9 +1512,10 @@ impl Pool {
                 let w = state.workers[i].clone();
                 // None while requests are in flight: a busy worker is never idle, even with
                 // `idle` at zero.
+                // Open WebSockets keep it busy too, though they hold no slot.
                 let idle_for = {
                     let mut idle_since = w.idle_since.lock().unwrap();
-                    if w.inflight.count() == 0 {
+                    if w.inflight.count() == 0 && w.sockets() == 0 {
                         Some(now - *idle_since.get_or_insert(now))
                     } else {
                         *idle_since = None;
@@ -1567,6 +1647,8 @@ struct Waiting<'a> {
     alone: bool,
     /// A retry that avoids workers it failed on.
     avoiding: bool,
+    /// A WebSocket's upgrade (`Pool::acquire_socket`).
+    socket: bool,
     /// The CPU share it added to `State::waiting_cpu`.
     cpu: u64,
     /// When it began waiting.
@@ -1580,6 +1662,7 @@ impl Drop for Waiting<'_> {
             state.waiting -= 1;
             state.waiting_alone -= usize::from(self.alone);
             state.waiting_avoiding -= usize::from(self.avoiding);
+            state.waiting_sockets -= usize::from(self.socket);
             state.waiting_cpu -= self.cpu;
         }
     }
@@ -1680,7 +1763,7 @@ pub(crate) mod tests {
         let mut prefaces: Vec<Preface> = state
             .starting
             .iter()
-            .map(|(id, s)| Preface { worker_id: id.clone(), token: s.token.clone(), limit_kb: 0, rss_kb: 0, logs: false, env_invocations: None, cache: false })
+            .map(|(id, s)| Preface { worker_id: id.clone(), token: s.token.clone(), limit_kb: 0, rss_kb: 0, logs: false, env_invocations: None, cache: false, sockets: true, left_ms: None, config: false })
             .collect();
         prefaces.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
         prefaces

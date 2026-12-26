@@ -481,14 +481,15 @@ impl Link {
     }
 
     async fn connect(&self, addr: &str) -> Result<Conn, String> {
-        let (send, ours, theirs, _closed) = self.connect_as(addr).await?;
+        let (send, ours, theirs, _closed) = self.connect_as(addr, STREAM_WINDOW, CONNECTION_WINDOW).await?;
         Ok(Conn { send, ours, theirs })
     }
 
     /// A connection to the router at `addr` for requests with bodies of type `B`: what goes on it
-    /// carries `ours`, and what comes back must carry `theirs` (`proven`). It runs in a task of its
-    /// own, which ends when the connection does.
-    pub(crate) async fn connect_as<B>(&self, addr: &str) -> Result<(SendRequest<B>, hyper::header::HeaderValue, String, tokio::task::JoinHandle<()>), String>
+    /// carries `ours`, and what comes back must carry `theirs` (`proven`). `stream` and `connection`
+    /// are its windows for what comes back. It runs in a task of its own, which ends when the
+    /// connection does.
+    pub(crate) async fn connect_as<B>(&self, addr: &str, stream: u32, connection: u32) -> Result<(SendRequest<B>, hyper::header::HeaderValue, String, tokio::task::JoinHandle<()>), String>
     where
         B: Body + Send + Unpin + 'static,
         B::Data: Send,
@@ -505,8 +506,8 @@ impl Link {
             .keep_alive_interval(BEAT_EVERY)
             .keep_alive_timeout(BEAT_EVERY)
             .keep_alive_while_idle(true)
-            .initial_stream_window_size(STREAM_WINDOW)
-            .initial_connection_window_size(CONNECTION_WINDOW)
+            .initial_stream_window_size(stream)
+            .initial_connection_window_size(connection)
             .handshake(TokioIo::new(tls))
             .await
             .map_err(|e| e.to_string())?;
@@ -1122,7 +1123,7 @@ pub(crate) mod tests {
 
         let west = Link::new("us-west-1".into(), "us-east-1".into(), peers.clone(), &key).unwrap();
         assert_eq!(west.others(), [("us-east-1".to_owned(), addr.clone())]);
-        let (mut send, ours, theirs, _closed) = west.connect_as::<ProxyBody>(&addr).await.unwrap();
+        let (mut send, ours, theirs, _closed) = west.connect_as::<ProxyBody>(&addr, STREAM_WINDOW, CONNECTION_WINDOW).await.unwrap();
         let proofs = crate::relay::Proofs { ours, theirs };
         let mut request = Request::post("http://api.example.com/v1/search?q=1").body(Full::new(Bytes::from_static(b"{\"a\":1}")).map_err(|never| match never {}).boxed()).unwrap();
         crate::relay::mark(&mut request, &proofs, "dpl", Some(Duration::from_secs(60)), true);
@@ -1138,7 +1139,7 @@ pub(crate) mod tests {
 
         // Without the key, nothing runs.
         let stranger = Link::new("us-west-1".into(), "us-east-1".into(), peers, &[8u8; 32]).unwrap();
-        let (mut send, ours, theirs, _closed) = stranger.connect_as::<ProxyBody>(&addr).await.unwrap();
+        let (mut send, ours, theirs, _closed) = stranger.connect_as::<ProxyBody>(&addr, STREAM_WINDOW, CONNECTION_WINDOW).await.unwrap();
         let mut request = Request::get("http://api.example.com/").body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed()).unwrap();
         crate::relay::mark(&mut request, &crate::relay::Proofs { ours, theirs }, "dpl", None, false);
         let response = send.send_request(request).await.unwrap();

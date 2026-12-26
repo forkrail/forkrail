@@ -46,7 +46,7 @@ pub fn about(id: &str) -> &'static str {
         "router" => "Starts the server that receives every visit to your apps and passes it to the right one.",
         "domain" => "Points your domain at the router and gets a free HTTPS certificate for it.",
         "dashboard" => "Puts your dashboard online at dashboard.<your domain>.",
-        "protection" => "Sets a monthly spending limit. You get an email at 80% and at 100%, and apps pause at the limit.",
+        "protection" => "Sets a monthly spending limit. Your alert email, if you gave one, hears at 80% and at 100%, and apps pause at the limit.",
         "github" => "Saves the GitHub App you created, so you can sign in to your dashboard with GitHub.",
         _ => "",
     }
@@ -333,14 +333,15 @@ async fn roles(cx: &Cx) -> Result<Outputs, Problem> {
     cx.stack("roles", "install-roles", &[]).await
 }
 
-/// The Cloudflare token, the routers' challenge and peer keys, and the ClickHouse passwords, as
-/// SecureStrings under the install key. Made once; the token is replaced when a new one is given.
+/// The Cloudflare token, the routers' challenge and peer keys, the Files token key and the
+/// ClickHouse passwords, as SecureStrings under the install key. Made once; the token is replaced
+/// when a new one is given.
 async fn secrets(cx: &Cx) -> Result<Outputs, Problem> {
     let ssm = aws_sdk_ssm::Client::new(&cx.config);
     if let Some(token) = &cx.token {
         put_secret(cx, &ssm, CLOUDFLARE_TOKEN_PARAM, token.trim(), true).await?;
     }
-    for name in [CHALLENGE_KEY_PARAM, PEER_KEY_PARAM] {
+    for name in [CHALLENGE_KEY_PARAM, PEER_KEY_PARAM, forkrail_common::files::TOKEN_KEY_PARAM] {
         put_secret(cx, &ssm, name, &forkrail_common::random_hex(32), false).await?;
     }
     for name in CLICKHOUSE_PARAMS {
@@ -361,7 +362,7 @@ pub async fn subscribe_alerts(cx: &Cx, email: &str) -> Result<(), Problem> {
 
 /// One SecureString under the install key: made with `value` if missing; replaced only when
 /// `replace` (a new value for something given, never a key others already hold).
-async fn put_secret(cx: &Cx, ssm: &aws_sdk_ssm::Client, name: &str, value: &str, replace: bool) -> Result<(), Problem> {
+pub(super) async fn put_secret(cx: &Cx, ssm: &aws_sdk_ssm::Client, name: &str, value: &str, replace: bool) -> Result<(), Problem> {
     let tag = SsmTag::builder().key(TAG_KEY).value(TAG_VALUE).build().expect("tag");
     cx.call("secrets", &format!("storing {name}"), || {
         let put = ssm.put_parameter().name(name).value(value).r#type(ParameterType::SecureString).key_id(INSTALL_KEY_ALIAS).tier(ParameterTier::Standard);
@@ -624,10 +625,14 @@ const IMAGE_DAYS: i32 = 31;
 /// Build caches are deleted this many days after they were last written: a build that used one as
 /// it was has control copy it onto itself (cache.rs), so only a cache nobody builds with goes.
 const CACHE_DAYS: i32 = 7;
+/// Days how a drain's test went is kept (`drains::test_key`): whoever asked reads it within
+/// seconds. The least a rule may say.
+const DRAIN_TEST_DAYS: i32 = 1;
 
 /// The bucket's rules that delete optimized images (`images/`) after [`IMAGE_DAYS`], as image.sh
-/// sets it, and build caches (`cache/`) [`CACHE_DAYS`] after their last use. A bucket's lifecycle
-/// rules are replaced together, so any others are read and kept.
+/// sets it, and build caches (`cache/`) [`CACHE_DAYS`] after their last use, and how drains'
+/// tests went after [`DRAIN_TEST_DAYS`]. A bucket's lifecycle rules are replaced together, so any
+/// others are read and kept.
 pub(super) async fn bucket_rules(cx: &Cx, bucket: &str) -> Result<(), Problem> {
     use aws_sdk_s3::types::BucketLifecycleConfiguration;
     let s3 = aws_sdk_s3::Client::new(&cx.config);
@@ -644,18 +649,20 @@ pub(super) async fn bucket_rules(cx: &Cx, bucket: &str) -> Result<(), Problem> {
         })
         .await?;
     let config = BucketLifecycleConfiguration::builder().set_rules(Some(with_own_rules(current))).build().expect("rules");
-    cx.call("services", "deleting optimized images after a month and unused build caches after a week", || {
+    cx.call("services", "deleting optimized images after a month, unused build caches after a week, and unfinished uploads after a day", || {
         s3.put_bucket_lifecycle_configuration().bucket(bucket).lifecycle_configuration(config.clone()).send().map_err_text()
     })
     .await?;
     Ok(())
 }
 
+const FILES_UPLOADS_RULE: &str = "forkrail-files-unfinished-uploads";
+
 /// The bucket's lifecycle rules with forkrail's own in place: any other rule is kept as it is.
 fn with_own_rules(current: Vec<aws_sdk_s3::types::LifecycleRule>) -> Vec<aws_sdk_s3::types::LifecycleRule> {
-    use aws_sdk_s3::types::{ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter};
-    let own = [("forkrail-optimized-images", "images/", IMAGE_DAYS), ("forkrail-build-caches", "cache/", CACHE_DAYS)];
-    let mut rules: Vec<LifecycleRule> = current.into_iter().filter(|r| !own.iter().any(|(id, ..)| r.id() == Some(*id))).collect();
+    use aws_sdk_s3::types::{AbortIncompleteMultipartUpload, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter};
+    let own = [("forkrail-optimized-images", "images/", IMAGE_DAYS), ("forkrail-build-caches", "cache/", CACHE_DAYS), ("forkrail-drain-tests", "state/spend/drain-tests/", DRAIN_TEST_DAYS)];
+    let mut rules: Vec<LifecycleRule> = current.into_iter().filter(|r| !own.iter().any(|(id, ..)| r.id() == Some(*id)) && r.id() != Some(FILES_UPLOADS_RULE)).collect();
     for (id, prefix, days) in own {
         rules.push(
             LifecycleRule::builder()
@@ -667,6 +674,17 @@ fn with_own_rules(current: Vec<aws_sdk_s3::types::LifecycleRule>) -> Vec<aws_sdk
                 .expect("a rule"),
         );
     }
+    // Files' multipart uploads an app began and never finished (files.rs): their parts would be
+    // stored, and paid for, for ever.
+    rules.push(
+        LifecycleRule::builder()
+            .id(FILES_UPLOADS_RULE)
+            .status(ExpirationStatus::Enabled)
+            .filter(LifecycleRuleFilter::builder().prefix(forkrail_common::files::OBJECT_PREFIX).build())
+            .abort_incomplete_multipart_upload(AbortIncompleteMultipartUpload::builder().days_after_initiation(1).build())
+            .build()
+            .expect("a rule"),
+    );
     rules
 }
 
@@ -715,14 +733,21 @@ async fn services(cx: &Cx) -> Result<Outputs, Problem> {
     // retention's schedule calls it, so those two wait for control.
     let control_first = async {
         let control = cx.stack("services", "control", &control_parameters).await?;
+        // Queues and workflows: their policies go onto control's role, so after it.
+        let queues = async {
+            let parameters = queues_parameters(cx, "services").await?;
+            let parameters: Vec<(&str, String)> = parameters.iter().map(|(k, v)| (*k, v.clone())).collect();
+            cx.stack("services", "queues", &parameters).await
+        };
         let retention = async {
             cx.stack("services", "retention", &[]).await?;
             // The upgrader: control's code, whose daily check is in retention's schedule group.
             cx.stack("services", "upgrade", &[("CodeKey", key("control"))]).await
         };
-        let (retention, builder) = tokio::join!(retention, cx.stack("services", "builder", &builder_parameters));
+        let (retention, builder, queues) = tokio::join!(retention, cx.stack("services", "builder", &builder_parameters), queues);
         retention?;
         builder?;
+        queues?;
         Ok::<_, Problem>(control)
     };
     let optimizer = async {
@@ -933,7 +958,41 @@ pub(super) fn router_env(cx: &Cx) -> Result<String, Problem> {
         format!("FORKRAIL_EGRESS_TARGETS=analytics={analytics}:8443"),
         format!("FORKRAIL_CLICKHOUSE_URL=http://{analytics}:8123"),
     ];
+    let mut lines = lines.to_vec();
+    lines.extend(queue_env(cx));
     Ok(lines.join("\n") + "\n")
+}
+
+/// The router's settings for Queues and Workflows (deploy/install/queues.yaml): the stack's names
+/// are fixed, so an install upgraded from before it had them gets the same lines as a new one.
+pub(super) fn queue_env(cx: &Cx) -> Vec<String> {
+    let (region, account, partition) = (cx.region(), cx.account(), &cx.caller.partition);
+    let domain = if partition == "aws-cn" { "amazonaws.com.cn" } else { "amazonaws.com" };
+    let line = forkrail_common::queue::LINE;
+    vec![
+        format!("FORKRAIL_QUEUE_URL=https://sqs.{region}.{domain}/{account}/{line}"),
+        format!("FORKRAIL_QUEUE_BUCKET={line}-{account}-{region}"),
+        format!("FORKRAIL_QUEUE_TABLE={line}"),
+        format!("FORKRAIL_QUEUE_SCHEDULER_ROLE=arn:{partition}:iam::{account}:role/{QUEUE_SCHEDULER_ROLE}"),
+        format!("FORKRAIL_WORKFLOW_TABLE={}", forkrail_common::queue::WORKFLOW_TABLE),
+    ]
+}
+
+/// The role Scheduler puts queue messages due later on the queue as (queues.yaml).
+const QUEUE_SCHEDULER_ROLE: &str = "forkrail-queue-scheduler";
+
+/// The queues stack's parameters: its administrators, as the other stacks have them. Its own as
+/// they are; else, on an install upgraded from before it had the stack, the state stack's, which
+/// every install has, so an upgrade run by the upgrader in the account doesn't name the upgrader;
+/// else (a new install, whose state stack is made beside it) whoever runs the install.
+pub(super) async fn queues_parameters(cx: &Cx, step: &str) -> Result<Vec<(&'static str, String)>, Problem> {
+    for stack in ["queues", "state"] {
+        let config = cx.config.clone();
+        if let Some(admins) = cx.call(step, "reading the install's administrators", || stacks::parameter(&config, stack, "AdminPrincipals")).await?.filter(|a| !a.is_empty()) {
+            return Ok(vec![("AdminPrincipals", admins)]);
+        }
+    }
+    Ok(vec![("AdminPrincipals", admins(cx).await)])
 }
 
 /// The router: its machine, then its settings, the log export, GeoIP, Vector, and the router
@@ -1416,8 +1475,11 @@ mod tests {
                 (Some("forkrail-box-backups"), Some("backups/"), Some(14)),
                 (Some("forkrail-optimized-images"), Some("images/"), Some(IMAGE_DAYS)),
                 (Some("forkrail-build-caches"), Some("cache/"), Some(CACHE_DAYS)),
+                (Some("forkrail-drain-tests"), Some("state/spend/drain-tests/"), Some(DRAIN_TEST_DAYS)),
+                (Some(FILES_UPLOADS_RULE), Some("files/"), None),
             ]
         );
+        assert_eq!(rules[4].abort_incomplete_multipart_upload().and_then(|a| a.days_after_initiation()), Some(1));
         // Applied again, the same rules.
         assert_eq!(with_own_rules(rules.clone()), rules);
     }

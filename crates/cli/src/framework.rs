@@ -11,8 +11,9 @@
 //!   Docusaurus, VitePress, Eleventy, Gatsby, Hexo, Parcel, Storybook and the rest of `PRESETS`;
 //!   Astro and SvelteKit when they build static files): the build's output folder is the whole
 //!   deployment, with Vercel's default folder for each, or `outputDirectory`.
-//! - **Anything else with a `build` script** ("Other" on Vercel): built, then `public/` if the
-//!   build left one, else the project itself, is served.
+//! - **Anything else with a `build` script** ("Other" on Vercel): built, then `public/` is served,
+//!   which the build must leave, as on Vercel. With nothing to build, `public/` or the project
+//!   itself is.
 //!
 //! - **Next.js** (13.5 and later): its own standalone server, packaged as Next wrote it (next.rs);
 //!   a static export's folder as a static site (next_export.rs).
@@ -88,7 +89,8 @@ pub enum Output {
     /// Polymer's: the first folder in `output`, by name, without a dot in its name (one per build
     /// `polymer.json` names, `build/default`), else `output` itself.
     Polymer,
-    /// Vercel's "Other": `public/` if the build left one, else the project itself.
+    /// Vercel's "Other": `public/`, which a project that builds must leave; one with nothing to
+    /// build is the site itself without it (`Framework::check`).
     PublicOrRoot,
     /// Vercel's Build Output (`.vercel/output`), which the framework's own Vercel adapter writes:
     /// its routes, functions and static files are imported as they are (build_output.rs).
@@ -735,6 +737,50 @@ pub(crate) fn clean_output(dir: &str) -> Result<String> {
     Ok(dir.to_owned())
 }
 
+/// How deep `apps_below` looks: `apps/web`, `packages/sites/web`.
+const APPS_DEPTH: usize = 3;
+
+/// The apps in the folders of `dir` (a workspace's `apps/web`), each with its framework: what a
+/// build of the top folder has to say when there's nothing to deploy there. Nothing of a folder is
+/// run, one that can't be read is passed over, and an app's own folders aren't looked into.
+pub(crate) fn apps_below(dir: &Path) -> Vec<(String, &'static str)> {
+    fn look(dir: &Path, rel: &str, depth: usize, apps: &mut Vec<(String, &'static str)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut names: Vec<String> = entries.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).filter_map(|e| e.file_name().into_string().ok()).collect();
+        names.sort();
+        for name in names.iter().filter(|n| !n.starts_with('.') && *n != "node_modules") {
+            let (at, rel) = (dir.join(name), if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") });
+            let app = if at.join("package.json").is_file() { detect(&at, None).ok().flatten() } else { None };
+            match app {
+                Some(app) => apps.push((rel, app.name)),
+                None if depth > 1 => look(&at, &rel, depth - 1, apps),
+                None => {}
+            }
+        }
+    }
+    let mut apps = Vec::new();
+    look(dir, "", APPS_DEPTH, &mut apps);
+    apps
+}
+
+/// `a Next.js app in apps/web and a Vite app in apps/admin`: the first three.
+pub(crate) fn describe_apps(apps: &[(String, &'static str)]) -> String {
+    let mut shown: Vec<String> = apps.iter().take(3).map(|(folder, name)| format!("{} {name} app in {folder}", if name.starts_with(['A', 'E', 'I', 'O', 'U']) { "an" } else { "a" })).collect();
+    if apps.len() > 3 {
+        shown.push(format!("{} more", apps.len() - 3));
+    }
+    match shown.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => shown.concat(),
+    }
+}
+
+/// How to deploy one of `apps` rather than the folder they're in.
+pub(crate) fn choose_app(apps: &[(String, &'static str)]) -> String {
+    let folder = apps.first().map_or("apps/web", |(folder, _)| folder.as_str());
+    format!("In the project's settings, set the root directory to the app to deploy, like {folder} (a project deployed without Git connects its repository first)")
+}
+
 /// The folder in `base` when it's the only thing there, as Vercel's Angular and Docusaurus presets
 /// look for one.
 fn sole_folder(base: &Path) -> Option<PathBuf> {
@@ -965,6 +1011,24 @@ impl Framework {
             bail!("the build left no {}: {} deploys through its Vercel adapter, which writes it", output.display(), self.name);
         }
         if !self.server() {
+            // "Other" with a build and no `public/`: the project itself is its source, not a site
+            // (Vercel's static-build stops here too). A workspace deployed from its top ends so: its
+            // app is built, in a folder below.
+            if self.find == Output::PublicOrRoot && self.build.as_deref().is_some_and(|b| !b.trim().is_empty()) && !crate::build_output::exists(dir) {
+                let public = dir.join("public");
+                let left = if !public.is_dir() {
+                    "the build left no public folder to serve"
+                } else if std::fs::read_dir(&public).is_ok_and(|mut e| e.next().is_none()) {
+                    "the build left the public folder empty"
+                } else {
+                    return Ok(());
+                };
+                let apps = apps_below(dir);
+                if apps.is_empty() {
+                    bail!("{left}: set `outputDirectory` in vercel.json to the folder the site is built into, or `buildCommand` to \"\" to serve the project's files as they are");
+                }
+                bail!("{left}: this folder holds {}. {}", describe_apps(&apps), choose_app(&apps));
+            }
             // A build that wrote a Build Output instead deploys that (`wrote_build_output`).
             if !output.is_dir() && !crate::build_output::exists(dir) {
                 bail!("the build left no {} to serve; set `outputDirectory` in vercel.json if the site is built elsewhere", output.display());
@@ -1542,13 +1606,46 @@ mod tests {
         let fw = detect(&ng, None).unwrap().unwrap();
         assert_eq!(fw.public_dir(&ng), ng.join("dist/shop/browser"));
         assert_eq!(detect(&project(&[("package.json", r#"{"dependencies": {"@angular/core": "20"}}"#)]), None).unwrap(), None);
-        // Other: public/ if there is one, else the project.
+        // Other: public/ if there is one, else the project, when it has nothing to build.
         let plain = project(&[("index.html", "<p>")]);
         let fw = other(&plain, None).unwrap();
         assert_eq!((fw.build.as_deref(), fw.public_dir(&plain)), (None, plain.clone()));
         let with_public = project(&[("package.json", r#"{"scripts": {"build": "node gen.js"}}"#), ("public/index.html", "<p>")]);
         let fw = other(&with_public, None).unwrap();
         assert_eq!((fw.build.as_deref(), fw.public_dir(&with_public)), (Some("npm run build"), with_public.join("public")));
+        assert!(fw.check(&with_public).is_ok() && other(&plain, None).unwrap().check(&plain).is_ok());
+    }
+
+    /// A workspace deployed from its top builds its app and leaves nothing to serve there. Vercel
+    /// stops too: "No Output Directory named "public" found".
+    #[test]
+    fn a_build_that_leaves_no_public_folder_never_publishes_the_source() {
+        const TOP: (&str, &str) = ("package.json", r#"{"workspaces": ["apps/*"], "scripts": {"build": "turbo build"}}"#);
+        const NEXT: &str = r#"{"dependencies": {"next": "16.4.5"}}"#;
+        const VITE: &str = r#"{"devDependencies": {"vite": "8"}}"#;
+        let refused = |files: &[(&str, &str)], overrides: Option<Value>| {
+            let dir = project(files);
+            format!("{:#}", other(&dir, overrides.as_ref()).unwrap().check(&dir).unwrap_err())
+        };
+        // The app is named, and where to say it's the one to deploy.
+        let message = refused(&[TOP, ("apps/web/package.json", NEXT), ("apps/api/package.json", "{}"), ("node_modules/x/package.json", VITE)], None);
+        assert!(message.starts_with("the build left no public folder to serve: this folder holds a Next.js app in apps/web. In the project's settings, set the root directory to the app to deploy, like apps/web"), "{message}");
+        let message = refused(&[TOP, ("apps/web/package.json", NEXT), ("apps/web/e2e/package.json", VITE), ("packages/sites/admin/package.json", VITE)], None);
+        assert!(message.contains("a Next.js app in apps/web and a Vite app in packages/sites/admin."), "{message}");
+        // No app below it: what else it may be.
+        assert!(refused(&[TOP, ("src/index.ts", "")], None).contains("set `outputDirectory`"));
+        assert!(refused(&[("index.html", "<p>")], Some(serde_json::json!({"buildCommand": "make"}))).contains("left no public folder"));
+        let empty = project(&[TOP]);
+        std::fs::create_dir(empty.join("public")).unwrap();
+        assert!(format!("{:#}", other(&empty, None).unwrap().check(&empty).unwrap_err()).contains("left the public folder empty"));
+        // As on Vercel, an empty `buildCommand` or a named folder says what to serve, and a Build
+        // Output the build wrote is what's deployed.
+        for overrides in [serde_json::json!({"buildCommand": ""}), serde_json::json!({"outputDirectory": "site"}), serde_json::json!({"outputDirectory": "."})] {
+            let dir = project(&[TOP, ("site/index.html", "<p>")]);
+            assert!(other(&dir, Some(&overrides)).unwrap().check(&dir).is_ok(), "{overrides}");
+        }
+        let output = project(&[TOP, (".vercel/output/config.json", r#"{"version": 3}"#)]);
+        assert!(other(&output, None).unwrap().check(&output).is_ok());
     }
 
     /// Vercel's list (`@vercel/frameworks` 3.35.0), the slugs of its static presets in its order.
@@ -1910,6 +2007,7 @@ mod tests {
             public: None,
             bulk_redirects: None,
             schedules: Vec::new(),
+            queues: Vec::new(),
             backend: None,
             version: None,
             functions: Vec::new(),

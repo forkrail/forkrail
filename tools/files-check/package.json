@@ -1,0 +1,13 @@
+{
+  "name": "forkrail-files-check",
+  "private": true,
+  "type": "module",
+  "description": "@vercel/blob and @vercel/edge-config, unchanged, against a router's Files and Edge Config (run.sh).",
+  "scripts": {
+    "test": "node --test sdk.test.mjs"
+  },
+  "devDependencies": {
+    "@vercel/blob": "3.0.0",
+    "@vercel/edge-config": "1.5.1"
+  }
+}

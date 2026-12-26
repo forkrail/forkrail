@@ -105,6 +105,9 @@ Resources:
                   - !Sub arn:${AWS::Partition}:s3:::forkrail-artifacts-${AWS::AccountId}-*/*
                   # The audit trail's bucket (state.yaml).
                   - !Sub arn:${AWS::Partition}:s3:::forkrail-audit-${AWS::AccountId}*
+                  # Queues' bucket (queues.yaml): made, and its rules kept, by its stack.
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-queue-${AWS::AccountId}-*
+                  - !Sub arn:${AWS::Partition}:s3:::forkrail-queue-${AWS::AccountId}-*/*
               # forkrail's stacks, in the home region and (spending limit, cost tag) us-east-1.
               - Sid: Stacks
                 Effect: Allow

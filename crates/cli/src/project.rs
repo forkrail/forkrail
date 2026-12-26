@@ -204,6 +204,11 @@ pub async fn taken_by(ctx: &Ctx, name: &str) -> Result<Option<String>> {
 /// A project about to be made (by a template, a repository, its first deploy, env var or
 /// setting): refused when another project answers to the name.
 pub async fn check_new(ctx: &Ctx, name: &str) -> Result<()> {
+    // Its host would be the install's storage host, where the routers serve Files and Edge Config
+    // (files.rs). A project of that name from before them keeps it.
+    if name == forkrail_common::files::STORAGE_LABEL {
+        bail!("{name:?} is kept for the install's Files and Edge Config; pick another project name");
+    }
     if let Some(other) = taken_by(ctx, name).await? {
         bail!("{name} is taken by {other} (what it's called now, or its domain under the install's): pick another name");
     }
@@ -533,6 +538,9 @@ async fn remove_everything(
     crate::edge::drop_projects(ctx, &[project.to_owned()].into()).await?;
     out.schedules = schedules::delete_group(ctx, project).await?;
     out.env_vars = Secrets::new(ctx).delete_project(project).await?;
+    // The Files stores, Edge Configs and databases it was connected to let go of it, as a
+    // disconnect does: they stay, and the env vars they set went just above (connections.rs).
+    crate::connections::forget_project(ctx, project).await?;
     // Its code cache's layer versions: a new project of the same name starts without them (its
     // deployments' own go below, once their records have).
     if let Err(e) = crate::codecache::forget(ctx, project).await {
@@ -543,6 +551,17 @@ async fn remove_everything(
         if ctx.lambda_in(region).delete_function(&function, project).await.with_context(|| format!("in {region}"))? {
             out.functions.push(region.clone());
         }
+    }
+    // Its workflow runs, ended or not (Workflows' table would keep one that waits 400 days, and an
+    // ended one a week): its functions are gone, so nothing writes them again.
+    let runs = crate::workflows::forget(ctx, project).await.context("its workflow runs")?;
+    if runs > 0 {
+        log(&format!("Removed {runs} item{} of its workflow runs", plural(runs)));
+    }
+    // Its queue messages given up on: a new project of the same name would list them.
+    let given_up = crate::queues::forget(ctx, project).await.context("its queue messages given up on")?;
+    if given_up > 0 {
+        log(&format!("Removed {given_up} queue message{} given up on", plural(given_up)));
     }
     for id in ids {
         ctx.store.delete(&state::deployment_key(id)).await?;

@@ -1,0 +1,326 @@
+AWSTemplateFormatVersion: "2010-09-09"
+# Queues (apps' `@vercel/queue` messages, crates/router/src/queue.rs): the queue every router takes
+# deliveries from, the bucket for bodies too big for it, the table of idempotency keys, Scheduler's
+# group and role for messages due later than SQS holds one back, and the routers' permissions on
+# them. Workflows (apps' `workflow` runs, crates/router/src/workflow.rs) send their steps on the
+# same queue and keep their runs in the WorkflowTable. Apply it in the home region:
+#
+#   deploy/aws/stack.sh apply queues AdminPrincipals=arn:aws:iam::<account>:root,<admin role ARN>
+#
+# then give the routers its outputs (deploy/aws/test-env.sh router-env ...):
+#
+#   FORKRAIL_QUEUE_URL=<QueueUrl> FORKRAIL_QUEUE_BUCKET=<Bucket>
+#   FORKRAIL_QUEUE_TABLE=<Table> FORKRAIL_QUEUE_SCHEDULER_ROLE=<SchedulerRoleArn>
+#   FORKRAIL_WORKFLOW_TABLE=<WorkflowTable> (and FORKRAIL_WORKFLOW_REGION=<this region> outside it)
+#
+# and on routers outside the home region FORKRAIL_QUEUE_POLL=0 too: they take apps' calls but
+# deliver nothing, so a consumer's maxConcurrency is counted in one place.
+#
+# How a message goes: the router that takes an app's send puts one copy per consumer on the queue
+# (its message group is the project, so a project's backlog doesn't hold up the others': SQS fair
+# queues), its body in the bucket when it's over 192 KB; a copy due more than 15 minutes later
+# goes through a one-time Scheduler schedule that puts it on the queue then and deletes itself.
+# Routers in the home region long-poll the queue and post each copy to its consumer's route.
+#
+# Who can use what: the routers' role sends, receives, deletes and hides messages, reads and writes
+# bodies, writes idempotency keys and makes schedules in the group; Scheduler, as
+# forkrail-queue-scheduler, only sends to the queue. The queue's and the bucket's policies refuse
+# everyone else, whatever their own IAM policies say (the worker role apps run as above all: an
+# app reaches its messages only through the router, as itself).
+#
+# Cost: SQS $0.40 a million requests past the free million a month (each 64 KB of a request counts
+# as one), DynamoDB on demand per key and workflow item written or read, S3 per body kept (deleted after 8 days), Scheduler
+# $1 a million past 14 million free. With no messages: the routers' long polls, about 260,000
+# requests a month each, within SQS's free million. All of it is counted in the sending project's
+# spend by the router.
+Description: forkrail queues - the SQS queue apps' messages wait on, their big bodies' bucket, the idempotency table, Scheduler's group and role, and the routers' permissions.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Parameters:
+  AdminPrincipals:
+    Type: CommaDelimitedList
+    Description: The IAM principals (ARNs) that administer the install with the CLI's AWS credentials. The root user is arn:aws:iam::<account>:root; a role's ARN (with its path) for administrators who sign in through one.
+  RouterRole:
+    Type: String
+    Default: forkrail-router
+    AllowedPattern: "[A-Za-z0-9+=,.@_-]{1,64}"
+  ControlRole:
+    Type: String
+    Default: forkrail-control
+    AllowedPattern: "[A-Za-z0-9+=,.@_-]{1,64}"
+
+Resources:
+  Queue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: forkrail-queue
+      # A message lives 7 days at most (its retention); a delivery of one sent near the end may
+      # still be under way, and retries go on until the retention ends: twice that is plenty.
+      MessageRetentionPeriod: 1209600
+      # A delivery's lease; the router extends it while the delivery runs.
+      VisibilityTimeout: 300
+      ReceiveMessageWaitTimeSeconds: 20
+      MaximumMessageSize: 1048576
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: project
+          Value: forkrail
+
+  QueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref Queue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # The roles' own IAM policies grant what they do (RouterPolicy and SchedulerRole below);
+          # this only refuses everyone else.
+          - Sid: NobodyElse
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - sqs:SendMessage
+              - sqs:ReceiveMessage
+              - sqs:DeleteMessage
+              - sqs:ChangeMessageVisibility
+              - sqs:PurgeQueue
+            Resource: !GetAtt Queue.Arn
+            Condition:
+              ArnNotLike:
+                aws:PrincipalArn: !Split
+                  - ","
+                  - !Join
+                    - ","
+                    - - !GetAtt SchedulerRole.Arn
+                      - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RouterRole}
+                      - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ControlRole}
+                      - !Join [",", !Ref AdminPrincipals]
+
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub forkrail-queue-${AWS::AccountId}-${AWS::Region}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      # A body is needed until its message's last delivery: 7 days of retention at most, and a
+      # day for one under way. A message given up on (queue/<project>/gave-up/) is kept 7 days
+      # for the dashboard to send again.
+      LifecycleConfiguration:
+        Rules:
+          - Id: bodies
+            Status: Enabled
+            ExpirationInDays: 8
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      Tags:
+        - Key: project
+          Value: forkrail
+
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Bucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: NobodyElse
+            Effect: Deny
+            Principal: "*"
+            Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+            Resource: !Sub ${Bucket.Arn}/*
+            Condition:
+              ArnNotLike:
+                aws:PrincipalArn: !Split
+                  - ","
+                  - !Join
+                    - ","
+                    - - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RouterRole}
+                      - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ControlRole}
+                      - !Join [",", !Ref AdminPrincipals]
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt Bucket.Arn
+              - !Sub ${Bucket.Arn}/*
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  Table:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: forkrail-queue
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      # A key's `until` (Unix seconds): DynamoDB removes it some time after, and the router treats
+      # it as free from then on anyway.
+      TimeToLiveSpecification:
+        AttributeName: until
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: project
+          Value: forkrail
+
+  # Workflows' runs: items under a partition (`<project>/<environment>/run/<id>` and a few
+  # indexes) and a sort key, written in transactions that hold only if nothing changed since the
+  # router's read. `ttl`: 400 days after an item's last write, a week once its run ended.
+  WorkflowTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: forkrail-workflows
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: project
+          Value: forkrail
+
+  ScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: forkrail-queue
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: forkrail-queue-scheduler
+      Description: EventBridge Scheduler puts forkrail queue messages that were due later on the forkrail-queue queue as this role.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/forkrail-queue
+      Policies:
+        - PolicyName: forkrail-queue-scheduler
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt Queue.Arn
+      Tags:
+        - Key: project
+          Value: forkrail
+
+  RouterPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: forkrail-router-queues
+      Roles: [!Ref RouterRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: [sqs:SendMessage, sqs:ReceiveMessage, sqs:DeleteMessage, sqs:ChangeMessageVisibility, sqs:GetQueueAttributes]
+            Resource: !GetAtt Queue.Arn
+          - Effect: Allow
+            Action: [s3:GetObject, s3:PutObject]
+            Resource: !Sub ${Bucket.Arn}/queue/*
+          - Effect: Allow
+            Action: dynamodb:PutItem
+            Resource: !GetAtt Table.Arn
+          - Effect: Allow
+            Action: [dynamodb:BatchGetItem, dynamodb:Query, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem]
+            Resource: !GetAtt WorkflowTable.Arn
+          - Effect: Allow
+            Action: scheduler:CreateSchedule
+            Resource: !Sub arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/forkrail-queue/*
+          - Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt SchedulerRole.Arn
+            Condition:
+              StringEquals:
+                iam:PassedToService: scheduler.amazonaws.com
+
+  # The dashboard's "Send again" (control's `queues`, crates/cli/src/queues.rs): it lists and reads
+  # the messages given up on, and puts them back on the line. Retention reads which deployments
+  # workflow runs still wait on (crates/cli/src/workflows.rs `waiting_on`), and keeps those.
+  # Attached, not written into the role: the policies written into forkrail-control already use
+  # nearly all of the 10,240 bytes a role allows them (control.yaml attaches its own the same way).
+  ControlPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: forkrail-control-queues
+      Roles: [!Ref ControlRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sqs:SendMessage
+            Resource: !GetAtt Queue.Arn
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt Bucket.Arn
+            Condition:
+              StringLike:
+                s3:prefix: queue/*/gave-up/*
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub ${Bucket.Arn}/queue/*
+          # Sending one again, and deleting a project, removes it (queues.rs).
+          - Effect: Allow
+            Action: s3:DeleteObject
+            Resource: !Sub ${Bucket.Arn}/queue/*/gave-up/*
+          # Deleting a project removes its runs that haven't ended (workflows.rs `forget`).
+          - Effect: Allow
+            Action: [dynamodb:Query, dynamodb:BatchWriteItem]
+            Resource: !GetAtt WorkflowTable.Arn
+
+Outputs:
+  QueueUrl:
+    Description: The routers' FORKRAIL_QUEUE_URL.
+    Value: !Ref Queue
+  Bucket:
+    Description: The routers' FORKRAIL_QUEUE_BUCKET.
+    Value: !Ref Bucket
+  Table:
+    Description: The routers' FORKRAIL_QUEUE_TABLE.
+    Value: !Ref Table
+  WorkflowTable:
+    Description: The routers' FORKRAIL_WORKFLOW_TABLE.
+    Value: !Ref WorkflowTable
+  SchedulerRoleArn:
+    Description: The routers' FORKRAIL_QUEUE_SCHEDULER_ROLE.
+    Value: !GetAtt SchedulerRole.Arn

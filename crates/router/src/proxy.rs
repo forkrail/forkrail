@@ -52,6 +52,7 @@ use crate::statics::{Statics, Unreadable};
 mod cached;
 mod middleware;
 mod nextjs;
+pub(crate) mod socket;
 
 /// What home answers other routers' asks for pages with (`cache/peers.rs`).
 pub fn peer_renders(proxy: Arc<Proxy>) -> crate::cache::peers::Renders {
@@ -86,9 +87,11 @@ async fn run_for_router(proxy: Arc<Proxy>, request: Request<Incoming>) -> Respon
     }
     let request_id = parts.headers.get(REQUEST_ID).and_then(|v| v.to_str().ok()).map(str::to_owned).unwrap_or_else(forkrail_common::quick_id);
     let head = UpstreamHead { host: host.clone(), method: parts.method, uri: parts.uri, headers: parts.headers, payload: 0 };
-    // The size limit was the asking router's to apply.
-    let body = match read_body(incoming, &head.headers, &proxy, u64::MAX, Version::HTTP_2).await {
+    // The size limit was the asking router's to apply. It holds the whole body already, and what's
+    // left unread here keeps the link from everyone else's, so it's room now or none.
+    let body = match read_body(incoming, &head.headers, &proxy, &target.project, u64::MAX, Version::HTTP_2, Duration::ZERO).await {
         Ok(body) => body,
+        Err(Unread::Full) => return too_much_waits(),
         Err(_) => return error(StatusCode::BAD_REQUEST, "could not read request body"),
     };
     let mut log = AccessLog::spent();
@@ -139,8 +142,6 @@ pub type ResponseBody = BoxBody<Bytes, BoxError>;
 
 /// Tries per request, including the first.
 const MAX_ATTEMPTS: u32 = 3;
-/// Frames the relay may hold for one response, on top of its byte limit.
-const RELAY_FRAMES: usize = 1024;
 /// A response this small that the worker has already sent in full goes to the client without a
 /// relay task (see `relay`).
 const COMPLETE_MAX: usize = 64 << 10;
@@ -170,7 +171,7 @@ const MAX_LOGGED_ENCODING: usize = 64;
 const EXTERNAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// For URLs elsewhere that rewrites send to: public addresses only (`PublicResolver`).
-type External = Client<HttpsConnector<HttpConnector<PublicResolver>>, ProxyBody>;
+pub type External = Client<HttpsConnector<HttpConnector<PublicResolver>>, ProxyBody>;
 
 /// How deployments route without rules of their own: their files, then their function if they
 /// have one.
@@ -197,13 +198,15 @@ pub struct Proxy {
     /// What all requests and responses together may hold, in bytes: one permit per byte.
     pub buffered: Arc<Semaphore>,
     pub buffer_total: usize,
+    /// Whose part of `buffered` responses and request bodies are held in (`buffers.rs`).
+    pub buffers: crate::buffers::Buffers,
     /// Where clients are, for the log and the app's `x-vercel-ip-*` headers.
     pub geo: Arc<Geo>,
     /// Deployments' static files and routing rules, from S3 in this region; `None` sends
     /// everything to functions.
     pub statics: Option<Arc<Statics>>,
     /// The client for rewrites to URLs elsewhere; `None` if it couldn't be built.
-    external: Option<External>,
+    pub external: Option<External>,
     /// Where the issuer writes HTTP-01 key authorizations, which port 80 answers for custom
     /// domains; `None` answers none.
     pub challenges: Option<Challenges>,
@@ -278,6 +281,7 @@ impl Challenges {
 impl Proxy {
     pub fn new(registry: Arc<Registry>, buffer_bytes: usize, buffer_total: usize, geo: Arc<Geo>, statics: Option<Arc<Statics>>) -> Self {
         let buffer_total = buffer_total.clamp(1, Semaphore::MAX_PERMITS).min(u32::MAX as usize);
+        let buffered = Arc::new(Semaphore::new(buffer_total));
         let external = match external_client() {
             Ok(client) => Some(client),
             Err(e) => {
@@ -288,7 +292,8 @@ impl Proxy {
         Self {
             registry,
             buffer_bytes,
-            buffered: Arc::new(Semaphore::new(buffer_total)),
+            buffers: crate::buffers::Buffers::new(buffered.clone()),
+            buffered,
             buffer_total,
             geo,
             statics,
@@ -340,19 +345,25 @@ impl Entry {
     }
 }
 
-pub async fn handle(req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketAddr, entry: Entry) -> Result<Response<ResponseBody>, Infallible> {
+pub async fn handle(mut req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketAddr, entry: Entry) -> Result<Response<ResponseBody>, Infallible> {
     // What CloudFront may keep of an answer is said last, on the answer as it leaves, whatever
     // made it (`edge_cache.rs`): one that nothing marked is kept nowhere. Only for what
     // CloudFront would store at all, a GET's or a HEAD's. With the switch off nothing is marked,
     // so every answer through CloudFront goes out `private`: a router started without the switch
     // never leaves CloudFront to keep answers by the app's own headers.
     let through_edge = entry == Entry::Https && matches!(*req.method(), Method::GET | Method::HEAD) && proxy.front.sent(&req, peer);
+    // What became of it there goes on the request's line (`AccessLog::edge_said`).
+    let verdict = through_edge.then(crate::edge_cache::Verdict::default);
+    if let Some(verdict) = &verdict {
+        req.extensions_mut().insert(verdict.clone());
+    }
     let mut response = compressed(req, proxy, peer, entry).await?;
     // Every HTTPS answer says HTTPS alone, as Vercel's do (`own_host.rs`).
     if entry == Entry::Https {
         crate::own_host::https_only(response.headers_mut());
     }
-    if through_edge {
+    if let Some(verdict) = verdict {
+        response.extensions_mut().insert(verdict);
         crate::edge_cache::finish(&mut response);
     }
     Ok(response)
@@ -413,16 +424,19 @@ async fn answer_request(
     if entry == Entry::Tester && req.uri().path() == SCHEDULE_RUN_PATH && peer.ip().to_canonical().is_loopback() {
         return Ok(schedule_run(req, &proxy).await);
     }
-    // A schedule's run: only with the token of a run this process sent itself.
-    let run = match entry {
+    // A schedule's run or a queue's delivery: only with the token of one this process sent itself.
+    let (run, delivery) = match entry {
         Entry::Schedule => {
-            let token = req.headers().get(crate::schedules::RUN_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default();
-            match proxy.schedules.as_ref().and_then(|runs| runs.take(token)) {
-                Some(run) => Some(run),
-                None => return Ok(coded(StatusCode::FORBIDDEN, "NOT_A_SCHEDULED_RUN", "This port takes scheduled runs only.")),
+            let token = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+            match proxy.schedules.as_ref().and_then(|runs| runs.take(&token(crate::schedules::RUN_HEADER))) {
+                Some(run) => (Some(run), None),
+                None => match crate::queue::get().and_then(|queues| queues.take(&token(crate::queue::DELIVERY_HEADER))) {
+                    Some(delivery) => (None, Some(delivery)),
+                    None => return Ok(coded(StatusCode::FORBIDDEN, "NOT_A_SCHEDULED_RUN", "This port takes scheduled runs only.")),
+                },
             }
         }
-        _ => None,
+        _ => (None, None),
     };
     // Through CloudFront (`front.rs`): from here on the request is the viewer's, their address,
     // the host they asked for and their fingerprint; the edge's headers never reach the app.
@@ -476,11 +490,19 @@ async fn answer_request(
         }
         Some(_) => (peer, None, false),
     };
+    // A WebSocket upgrade (`socket.rs`), taken off the request before anything reads it: from here
+    // on it's a GET like any, through the firewall, protection and the routes, and only once those
+    // leave it to a function does it open. A schedule's run is never one.
+    let socket = match run {
+        None => socket::ask(&mut req),
+        Some(_) => None,
+    };
     let mut log = AccessLog::new(&req, peer);
     log.entry = entry;
     log.ja4 = req.extensions().get::<Ja4>().map(|j| j.0.clone());
     if let Some(viewer) = edge {
         log.via = Some("cloudfront");
+        log.edge_verdict = req.extensions().get::<crate::edge_cache::Verdict>().cloned();
         log.edge_request = viewer.edge_id;
         log.conn_seq = req.extensions().get::<crate::front::ConnSeq>().map(|s| s.0);
     }
@@ -524,9 +546,41 @@ async fn answer_request(
         log.host = normalize_host(&request_host(&req));
         return Ok(log.finish_now(coded(StatusCode::BAD_REQUEST, "BAD_REQUEST", "A path can't hold a `.` or `..` segment."), "bad_request"));
     }
+    // Edge Config read from outside (`edge_config.rs`): on the install's storage host, answered
+    // from this router's copies, counted and logged as a request of the store's project.
+    if run.is_none()
+        && let Some(stores) = crate::edge_config::get().filter(|s| s.answers(&request_host(&req), req.uri().path()))
+    {
+        log.host = normalize_host(&request_host(&req));
+        log.location = proxy.geo.lookup(peer.ip().to_canonical());
+        log.rule = Some("edge config".to_owned());
+        let (response, project) = stores.answer(&req).await;
+        log.project = project;
+        log.bytes_out = response.body().size_hint().exact().unwrap_or(0);
+        return Ok(log.finish_now(response, "edge_config"));
+    }
+    // Files (`files.rs`): every other path on the storage host, counted and logged as a request
+    // of the store's (`files:<id>`).
+    if run.is_none()
+        && let Some(files) = crate::files::get().filter(|f| f.answers(&normalize_host(&request_host(&req))))
+    {
+        let host = normalize_host(&request_host(&req));
+        log.host = host.clone();
+        log.location = proxy.geo.lookup(peer.ip().to_canonical());
+        log.rule = Some("files".to_owned());
+        log.bytes_in = Some(req.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0));
+        let (response, owner) = files.handle(req, &host, proxy.images.as_deref(), proxy.external.as_ref()).await;
+        log.project = owner;
+        log.bytes_out = response.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).or_else(|| response.body().size_hint().exact()).unwrap_or(0);
+        return Ok(log.finish_now(response, "files"));
+    }
     if let Some(run) = run {
         log.client = String::new();
         log.schedule = Some(run);
+    }
+    if let Some(delivery) = delivery {
+        log.client = String::new();
+        log.delivery = Some(delivery);
     }
     log.location = proxy.geo.lookup(peer.ip().to_canonical());
     let client_version = req.version();
@@ -550,17 +604,20 @@ async fn answer_request(
         let response = paused_response(&head.headers, &log.request_id);
         return Ok(log.finish_now(response, "paused"));
     }
-    if log.schedule.is_none()
+    if !log.internal()
         && let Some((project, environment)) = &host_scope
         && let Ok(value) = HeaderValue::from_str(&proxy.vouches.vouch(peer.ip(), project, environment, vouch_expires.unwrap_or(unix_now() + crate::visitor::LIFETIME_S)))
     {
         head.headers.insert(HeaderName::from_static(crate::visitor::HEADER), value);
     }
-    if let Some(run) = &log.schedule {
-        // No client to name; the worker adds `CRON_SECRET` when it sees the key.
+    if log.internal() {
+        // No client to name.
         for name in ["x-forwarded-for", "x-real-ip"] {
             head.headers.remove(name);
         }
+    }
+    if let Some(run) = &log.schedule {
+        // The worker adds `CRON_SECRET` when it sees the key.
         head.headers.insert(HeaderName::from_static(SCHEDULE_HEADER), HeaderValue::from_str(&run.key).expect("keys are header-safe"));
     }
     // The loop guard (`loops.rs`): a chain of functions' calls back to this install stops past its
@@ -591,7 +648,7 @@ async fn answer_request(
     // A custom domain that redirects serves nothing itself: path and query go along. Its project's
     // firewall still looks at the request first.
     if let Some(redirect) = proxy.registry.domain_redirect(&log.host) {
-        if log.schedule.is_none()
+        if !log.internal()
             && let Some((project, environment)) = proxy.registry.project_of(&log.host)
             && (proxy.firewalls.active(&project) || proxy.shield.attack_mode(&project))
             && let Some(response) = screen(&proxy, &project, &environment, &head, peer, entry, None, &mut log)
@@ -611,10 +668,10 @@ async fn answer_request(
     };
     // Skew protection (skew.rs): a request naming another of the project's deployments may be
     // served by it, from here on (firewall, protection, routes, files, function). A schedule's
-    // run is production's.
-    let (target, pin) = match log.schedule {
-        Some(_) => (target, None),
-        None => proxy.registry.pin(target, &log.host, head.uri.query(), &head.headers, unix_now(), || proxy.bots.verified(peer.ip())),
+    // run is production's, and a delivery its own host's deployment's.
+    let (target, pin) = match log.internal() {
+        true => (target, None),
+        false => proxy.registry.pin(target, &log.host, head.uri.query(), &head.headers, unix_now(), || proxy.bots.verified(peer.ip())),
     };
     if let Some(pin) = pin {
         log.skew = Some(pin.outcome.name());
@@ -631,22 +688,22 @@ async fn answer_request(
     log.spend_begin();
     log.function = target.pool.as_ref().map(|pool| FunctionLog::of(pool.config()));
     // A browser's answer to the challenge: before the firewall, which would challenge it again.
-    if log.schedule.is_none() && head.uri.path() == crate::challenge::PATH && head.method == Method::POST {
+    if !log.internal() && head.uri.path() == crate::challenge::PATH && head.method == Method::POST {
         let (response, outcome) = solve_challenge(&proxy, &head, body, peer, entry, &log).await;
         return Ok(log.finish_now(response, outcome));
     }
     // An app asking about its own rate limits: the firewall answers, never the deployment. A
     // question from anyone else is any other request.
-    if log.schedule.is_none()
+    if !log.internal()
         && from_its_function
         && let Some(id) = rate_limit_api_id(head.uri.path())
     {
         let response = rate_limit_api(&proxy, &target, &head, peer, entry, &id, &mut log);
         return Ok(log.finish_now(response, "rate_limit_api"));
     }
-    // The firewall, before protection and anything of the deployment's. Schedules' runs come from
-    // the router itself and pass.
-    if log.schedule.is_none() && (proxy.firewalls.active(&target.project) || proxy.shield.attack_mode(&target.project)) {
+    // The firewall, before protection and anything of the deployment's. Schedules' runs and
+    // queues' deliveries come from the router itself and pass.
+    if !log.internal() && (proxy.firewalls.active(&target.project) || proxy.shield.attack_mode(&target.project)) {
         let target_path = match proxy.firewalls.uses_target_path(&target.project) {
             true => target_path(&proxy, &target, &head, &log.host).await,
             false => None,
@@ -750,6 +807,11 @@ async fn answer_request(
         // Vercel rebuilds every query string before the function sees it (`a+b` as `a%20b`).
         effects.query = rules::normalize_query(query);
     }
+    // A queue consumer's route takes deliveries alone, as on Vercel: to anyone else, however a
+    // rule got the request there, it isn't there.
+    if log.delivery.is_none() && target.is_consumer(head.uri.path()) {
+        return Ok(log.finish_now(coded(StatusCode::NOT_FOUND, "NOT_FOUND", "The page could not be found."), "not_found"));
+    }
     let Some(pool) = target.pool else {
         return Ok(log.finish_now(coded(StatusCode::NOT_FOUND, "NOT_FOUND", "The page could not be found."), "not_found"));
     };
@@ -768,6 +830,15 @@ async fn answer_request(
         }
         effects.next = Some(Arc::new(next));
     }
+    // A WebSocket: on one of the function's workers, as the request it began as went (no cache,
+    // no body).
+    if let Some(ask) = socket {
+        if log.app_logs.is_none() {
+            pool.logs().begin(&log.request_id);
+            log.app_logs = Some(pool.logs().clone());
+        }
+        return Ok(socket::open(ask, head, pool, client_version, proxy, peer.ip(), log, effects).await);
+    }
     // A page or answer the cache has is served from it; otherwise the cache notes how the
     // function's answer is to be kept.
     if let Some(cache) = proxy.cache.clone()
@@ -777,9 +848,10 @@ async fn answer_request(
     }
     let body = match (read, body) {
         (Some(read), _) => read,
-        (None, Some(incoming)) => match read_body(incoming, &head.headers, &proxy, max_body(head.payload), client_version).await {
+        (None, Some(incoming)) => match read_body(incoming, &head.headers, &proxy, &log.project, max_body(head.payload), client_version, BODY_WAIT).await {
             Ok(body) => body,
             Err(Unread::TooLarge) => return Ok(log.finish_now(payload_too_large(&proxy, &effects), "too_large")),
+            Err(Unread::Full) => return Ok(log.finish_now(too_much_waits(), "buffer_full")),
             Err(Unread::Failed(e)) => {
                 warn!(request = %log.request_id, error = %e, "reading request body failed");
                 return Ok(log.finish_now(error(StatusCode::BAD_REQUEST, "could not read request body"), "bad_request"));
@@ -867,6 +939,7 @@ async fn exchange(
         log.worker = Some(lease.worker.id.clone());
         log.start = Some(lease.start);
         let mut request = head.request(body.take().expect("a failed attempt either returns the body or doesn't retry"));
+        crate::edge_config::mark(&mut request, pool.project(), lease.worker.edge_config);
         let relayed = lease.worker.relayed();
         match relayed {
             Some(proofs) => crate::relay::mark(&mut request, proofs, &pool.config().name, effects.max_duration, alone),
@@ -1126,8 +1199,8 @@ async fn relay(
 
     // A response that's complete as it arrives, with no body or one frame that ends it, as most API
     // answers are, goes out as it is: no relay task, channel or timers, and the worker is free at
-    // once. Its bytes still take room in the router's buffer, without waiting for it; with no room,
-    // or for anything longer, the relay below pulls the body.
+    // once. For anything longer, the relay below pulls the body. It's no more than any response may
+    // hold (`buffers::FREE`), so it goes whether or not the router's buffer has room to count it in.
     let mut first = None;
     if !upstream.is_end_stream() {
         // The body usually comes right behind the headers; a stream that sends nothing this soon
@@ -1141,10 +1214,8 @@ async fn relay(
     }
     let len = first.as_ref().and_then(Frame::data_ref).map_or(0, Bytes::len);
     let complete = upstream.is_end_stream() || first.is_none();
-    if complete
-        && len <= COMPLETE_MAX
-        && let Ok(room) = proxy.buffered.clone().try_acquire_many_owned(len as u32)
-    {
+    if complete && len <= COMPLETE_MAX {
+        let room = proxy.buffers.page(len);
         log.worker_ms.store(lease.leased_at.elapsed().as_millis() as u64, Ordering::Relaxed);
         drop(upstream);
         drop(lease);
@@ -1236,22 +1307,23 @@ async fn worker_file(response: Response<Incoming>, lease: Lease, pool: &Pool, he
 /// Pull the rest of a response off the tunnel, starting with `first` if a frame already came.
 fn relay_task(
     parts: hyper::http::response::Parts,
-    mut upstream: Incoming,
+    upstream: Incoming,
     mut first: Option<Result<Frame<Bytes>, hyper::Error>>,
     lease: Lease,
     deadline: tokio::time::Instant,
     proxy: &Proxy,
     log: AccessLog,
 ) -> Response<ResponseBody> {
-    let limit = proxy.buffer_bytes;
-    let permits = Arc::new(Semaphore::new(limit));
-    let buffered = proxy.buffered.clone();
-    let buffer_total = proxy.buffer_total;
-    let (tx, rx) = mpsc::channel::<RelayItem>(RELAY_FRAMES);
+    let ahead = proxy.buffers.response(proxy.buffers.share(&log.project), proxy.buffer_bytes);
+    // Never full: `ahead` holds no more frames than this.
+    let (tx, rx) = mpsc::channel::<RelayItem>(crate::buffers::FRAMES);
+    // What the app wrote piece by piece goes on together, so it's all read ahead, not left unread
+    // in small frames, which the worker's connection takes few of.
+    let mut upstream = forkrail_common::gather::Gather::new(upstream);
     let worker_ms = log.worker_ms.clone();
     let request_id = log.request_id.clone();
     tokio::spawn(async move {
-        let mut timed_out = false;
+        let mut ended: Option<BoxError> = None;
         loop {
             let frame = if let Some(frame) = first.take() {
                 Some(frame)
@@ -1261,7 +1333,7 @@ fn relay_task(
                     // The client went away. Dropping the body resets the worker's stream.
                     _ = tx.closed() => break,
                     _ = tokio::time::sleep_until(deadline) => {
-                        timed_out = true;
+                        ended = Some(TimedOut.into());
                         break;
                     }
                 }
@@ -1280,21 +1352,30 @@ fn relay_task(
                 worker_ms.store(lease.leased_at.elapsed().as_millis() as u64, Ordering::Relaxed);
             }
             let len = frame.data_ref().map_or(0, Bytes::len);
-            // Room in this response's buffer, then in the router's.
-            let room = async {
-                let own = permits.clone().acquire_many_owned(len.min(limit) as u32).await;
-                let shared = buffered.clone().acquire_many_owned(len.min(buffer_total) as u32).await;
-                (own.expect("the semaphore is never closed"), shared.expect("the semaphore is never closed"))
-            };
-            let permit = tokio::select! {
-                permit = room => permit,
-                _ = tx.closed() => break,
-                _ = tokio::time::sleep_until(deadline), if !last => {
-                    timed_out = true;
-                    break;
+            // Room for it (`buffers.rs`): at once, or as its visitor takes what waits. Until then the
+            // rest of it stays unread on the connection it comes on, which others share.
+            let held = match ahead.try_hold(len) {
+                Some(held) => held,
+                None => {
+                    // With its last frame read, nothing of it is on the link.
+                    let unread = lease.worker.unread().filter(|_| !last);
+                    tokio::select! {
+                        held = ahead.hold(len, unread) => match held {
+                            Some(held) => held,
+                            None => {
+                                ended = Some(TooSlow.into());
+                                break;
+                            }
+                        },
+                        _ = tx.closed() => break,
+                        _ = tokio::time::sleep_until(deadline), if !last => {
+                            ended = Some(TimedOut.into());
+                            break;
+                        }
+                    }
                 }
             };
-            if tx.send(Ok((frame, permit))).await.is_err() || last {
+            if tx.send(Ok((frame, held, last))).await.is_err() || last {
                 break;
             }
         }
@@ -1304,15 +1385,15 @@ fn relay_task(
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
-        if timed_out {
-            warn!(request = %request_id, worker = %lease.worker.id, "max duration reached while streaming; cutting the response off");
+        if let Some(why) = ended {
+            warn!(request = %request_id, worker = %lease.worker.id, "{why}; cutting the response off");
             // Free the worker first: resetting its stream cancels the request in the app.
             drop(upstream);
             drop(lease);
-            let _ = tx.send(Err(TimedOut.into())).await;
+            let _ = tx.send(Err(why)).await;
         }
     });
-    Response::from_parts(parts, ClientBody { rx, log: Some(log) }.boxed())
+    Response::from_parts(parts, ClientBody { rx, last: false, log: Some(log) }.boxed())
 }
 
 /// The error a response cut off at its deadline ends with.
@@ -1327,12 +1408,25 @@ impl std::fmt::Display for TimedOut {
 
 impl std::error::Error for TimedOut {}
 
+/// The error a response ends with when its visitor read too slowly for the link it came over, with
+/// too many others in the same way (`buffers::Unread`).
+#[derive(Debug)]
+struct TooSlow;
+
+impl std::fmt::Display for TooSlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the visitor stopped reading, with too many others on the link between routers")
+    }
+}
+
+impl std::error::Error for TooSlow {}
+
 /// A response the worker had already sent in full: at most one frame, with its room in the
-/// router's buffer. Writes the access log line when it's done.
+/// router's buffer if there was any. Writes the access log line when it's done.
 struct CompleteBody {
     frame: Option<Frame<Bytes>>,
     len: u64,
-    _room: OwnedSemaphorePermit,
+    _room: Option<OwnedSemaphorePermit>,
     log: Option<AccessLog>,
 }
 
@@ -1376,12 +1470,14 @@ impl Drop for CompleteBody {
     }
 }
 
-/// A frame, with the room it takes in the response's buffer and in the router's.
-type RelayItem = Result<(Frame<Bytes>, (OwnedSemaphorePermit, OwnedSemaphorePermit)), BoxError>;
+/// A frame, with the room it takes while it waits, and whether it's the last.
+type RelayItem = Result<(Frame<Bytes>, crate::buffers::Held, bool), BoxError>;
 
 /// The client's side of a relayed response. Writes the access log line when it ends.
 struct ClientBody {
     rx: mpsc::Receiver<RelayItem>,
+    /// Its last frame is out.
+    last: bool,
     log: Option<AccessLog>,
 }
 
@@ -1400,15 +1496,22 @@ impl Body for ClientBody {
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let this = self.get_mut();
         match ready!(this.rx.poll_recv(cx)) {
-            // Dropping the permits makes room for the relay to pull more.
-            Some(Ok((frame, _permits))) => {
+            // Dropping its room lets the relay pull more.
+            Some(Ok((frame, _held, last))) => {
+                this.last = last;
                 if let (Some(log), Some(data)) = (this.log.as_mut(), frame.data_ref()) {
                     log.bytes_out += data.len() as u64;
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
             Some(Err(e)) => {
-                this.finish(if e.is::<TimedOut>() { "timeout" } else { "worker_failed" });
+                this.finish(if e.is::<TimedOut>() {
+                    "timeout"
+                } else if e.is::<TooSlow>() {
+                    "too_slow"
+                } else {
+                    "worker_failed"
+                });
                 Poll::Ready(Some(Err(e)))
             }
             None => {
@@ -1417,12 +1520,17 @@ impl Body for ClientBody {
             }
         }
     }
+
+    fn is_end_stream(&self) -> bool {
+        self.last
+    }
 }
 
 impl Drop for ClientBody {
     fn drop(&mut self) {
-        // HTTP/1.1 can stop polling once Content-Length bytes are out, without asking for the end.
-        let complete = self.log.as_ref().is_some_and(|log| log.expected_out == Some(log.bytes_out));
+        // Once its last frame is out, hyper stops without asking for the end, as HTTP/1.1 can once
+        // Content-Length bytes are.
+        let complete = self.last || self.log.as_ref().is_some_and(|log| log.expected_out == Some(log.bytes_out));
         self.finish(if complete { "ok" } else { "client_gone" });
     }
 }
@@ -1469,7 +1577,7 @@ struct AccessLog {
     queue: Duration,
     worker: Option<String>,
     status: u16,
-    /// Time until the worker's response headers arrived.
+    /// Time until the worker's response headers arrived, or the response cache had its answer.
     ttfb: Option<Duration>,
     /// How long the worker was held, set when it has sent the whole body. `u64::MAX` until then.
     worker_ms: Arc<AtomicU64>,
@@ -1498,6 +1606,8 @@ struct AccessLog {
     rule: Option<String>,
     /// The schedule's run it is, if it's one.
     schedule: Option<crate::schedules::RunInfo>,
+    /// The queue's delivery it is, if it's one (`queue.rs`).
+    delivery: Option<crate::queue::DeliveryInfo>,
     /// What the firewall did (`deny`, `redirect`, `bypass`, `log`), and the rule or IP block that
     /// did it, by id; `held` when a persistent block answered.
     firewall: Option<&'static str>,
@@ -1511,6 +1621,8 @@ struct AccessLog {
     /// `answer`) or that it `failed`, `timeout`, `unavailable`; and how long routing spent on it.
     middleware: Option<&'static str>,
     middleware_ms: Option<u64>,
+    /// A rewrite sent it to a site elsewhere (`external`).
+    external: bool,
     /// Its deployment's log budgets, once it's headed for a worker: they know how many of the
     /// app's lines and outgoing calls for it weren't kept.
     app_logs: Option<Arc<LogLimiter>>,
@@ -1527,6 +1639,9 @@ struct AccessLog {
     /// CloudFront's id for it and which request it was on the edge's connection.
     via: Option<&'static str>,
     edge_request: Option<String>,
+    /// Through CloudFront, the bytes (in, out) already charged while the request went on: an open
+    /// WebSocket's (`socket::carry`). Its end charges the rest.
+    edge_charged: (u64, u64),
     conn_seq: Option<u32>,
     /// Whether CloudFront may keep this project's answers at all (`edge_cache::Switch`).
     edge_on: bool,
@@ -1537,6 +1652,13 @@ struct AccessLog {
     /// What it may keep of the answer, where the router knows every visitor asking this gets the
     /// same: one of the deployment's files, or a function's answer the response cache holds.
     edge_keep: Option<crate::edge_cache::Keep>,
+    /// Why it may keep none of the answer though it would otherwise (`edge_cache::Why`).
+    edge_why: Option<crate::edge_cache::Why>,
+    /// What became of the answer at CloudFront, for the line's `edge` (`edge_said`): set as the
+    /// answer leaves (`edge_cache::finish`), or here for an answer the router made itself, whose
+    /// line is written before that.
+    edge_verdict: Option<crate::edge_cache::Verdict>,
+    edge_now: Option<&'static str>,
 }
 
 /// What the access log says about the function that served a request.
@@ -1607,11 +1729,13 @@ impl AccessLog {
             route: None,
             rule: None,
             schedule: None,
+            delivery: None,
             firewall: None,
             firewall_rule: None,
             ja4: None,
             skew: None,
             middleware: None,
+            external: false,
             middleware_ms: None,
             app_logs: None,
             cache: None,
@@ -1620,10 +1744,14 @@ impl AccessLog {
             relayed: false,
             via: None,
             edge_request: None,
+            edge_charged: (0, 0),
             conn_seq: None,
             edge_on: false,
             edge_veto: None,
             edge_keep: None,
+            edge_why: None,
+            edge_verdict: None,
+            edge_now: None,
         }
     }
 
@@ -1668,11 +1796,13 @@ impl AccessLog {
             route: None,
             rule: None,
             schedule: None,
+            delivery: None,
             firewall: None,
             firewall_rule: None,
             ja4: None,
             skew: None,
             middleware: None,
+            external: false,
             middleware_ms: None,
             app_logs: None,
             cache: None,
@@ -1681,10 +1811,14 @@ impl AccessLog {
             relayed: false,
             via: None,
             edge_request: None,
+            edge_charged: (0, 0),
             conn_seq: None,
             edge_on: false,
             edge_veto: None,
             edge_keep: None,
+            edge_why: None,
+            edge_verdict: None,
+            edge_now: None,
         }
     }
 
@@ -1692,11 +1826,21 @@ impl AccessLog {
     fn finish_now(mut self, mut response: Response<ResponseBody>, outcome: &str) -> Response<ResponseBody> {
         self.status = response.status().as_u16();
         self.tag(response.headers_mut());
-        if let Some(keep) = self.edge_keep.filter(|_| self.edge_ok()) {
+        let keep = self.edge_keep.filter(|_| self.edge_ok());
+        if let Some(keep) = keep {
             response.extensions_mut().insert(keep);
+        }
+        if self.via == Some("cloudfront") {
+            self.edge_now = Some(crate::edge_cache::verdict(response.status(), response.headers(), keep, self.edge_why));
         }
         self.write(outcome);
         response
+    }
+
+    /// Whether the router itself sent it: a schedule's run or a queue's delivery, which skip
+    /// what's for visitors (the firewall, protection, skew, the edge's copies).
+    fn internal(&self) -> bool {
+        self.schedule.is_some() || self.delivery.is_some()
     }
 
     /// Whether CloudFront may keep an answer to this request, if the answer is one it may keep
@@ -1709,8 +1853,29 @@ impl AccessLog {
             && self.edge_veto.is_none()
             && self.middleware.is_none()
             && self.skew.is_none()
-            && self.schedule.is_none()
+            && !self.internal()
             && matches!(self.method, Method::GET | Method::HEAD)
+    }
+
+    /// The line's `edge`, for a request through CloudFront: `kept` where CloudFront may keep the
+    /// answer (the request reached a router, so CloudFront had no copy: a miss), else why not:
+    /// `method` (not a GET or a HEAD), `off` (the switch leaves the project out), `visitor` (the
+    /// router looked at the visitor: `edge_ok`), or what the answer itself made of it
+    /// (`edge_cache::verdict`). None for a request that didn't come through CloudFront.
+    fn edge_said(&self) -> Option<&'static str> {
+        if self.via != Some("cloudfront") {
+            return None;
+        }
+        if !matches!(self.method, Method::GET | Method::HEAD) {
+            return Some("method");
+        }
+        if !self.edge_on {
+            return Some("off");
+        }
+        if !self.edge_ok() {
+            return Some("visitor");
+        }
+        self.edge_verdict.as_ref().and_then(crate::edge_cache::Verdict::get).or(self.edge_now).filter(|said| !said.is_empty())
     }
 
     /// Name the deployment that answered, and the request's id in the access log, so a client's
@@ -1781,7 +1946,8 @@ impl AccessLog {
             // CloudFront's prices, by where the viewer is: what it sent them and what it sent
             // here, each with a few hundred bytes of headers. The edge's connection costs nothing.
             let zone = self.location.country.as_deref().and_then(forkrail_common::prices::Zone::of_country);
-            crate::spend::ledger().edge_request(&self.spend_owner(), zone, self.bytes_in.unwrap_or(0) + 512, bytes_out + 512);
+            let (charged_in, charged_out) = self.edge_charged;
+            crate::spend::ledger().edge_request(&self.spend_owner(), zone, (self.bytes_in.unwrap_or(0) + 512).saturating_sub(charged_in), (bytes_out + 512).saturating_sub(charged_out));
         } else if let Some(meter) = &self.meter {
             // Headers aren't in either count; a few hundred bytes each way is near enough to share by.
             meter.served(&self.spend_owner(), self.bytes_in.unwrap_or(0) + bytes_out + 512);
@@ -1797,9 +1963,38 @@ impl AccessLog {
         if self.quiet {
             return;
         }
+        // The line's copy for the project's drains (drains.rs).
+        if !self.project.is_empty() && !matches!(self.entry, Entry::Tester) && crate::drains::wants(&self.project) {
+            let ended_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+            let total = self.started.elapsed();
+            crate::drains::request(&crate::drains::Request {
+                id: &self.request_id,
+                project: &self.project,
+                deployment: self.deployment.as_deref(),
+                host: &self.host,
+                method: self.method.as_str(),
+                path: &self.path,
+                query: self.query.as_deref(),
+                client: &self.client,
+                agent: self.agent.as_deref(),
+                referer: self.referer.as_deref(),
+                status: self.status,
+                started_ms: ended_ms - total.as_millis() as i64,
+                ended_ms,
+                region: Some(self.region.as_str()).filter(|r| !r.is_empty()),
+                environment: self.function.as_ref().and_then(|f| f.environment.as_deref()),
+                entrypoint: self.function.as_ref().and_then(|f| f.entry.as_deref()),
+                function: self.worker.is_some(),
+                firewall: self.firewall,
+                firewall_rule: self.firewall_rule.as_deref(),
+                rule: self.rule.as_deref(),
+                external: self.external,
+                cache: self.cache,
+            });
+        }
         info!(
             request = %self.request_id,
-            entry = self.entry.name(),
+            entry = if self.delivery.is_some() { "queue" } else { self.entry.name() },
             host = %self.host,
             deployment = self.deployment.as_deref(),
             project = Some(self.project.as_str()).filter(|p| !p.is_empty()),
@@ -1842,6 +2037,10 @@ impl AccessLog {
             schedule_run = self.schedule.as_ref().map(crate::schedules::schedule_run),
             schedule_delay_ms = self.schedule.as_ref().and_then(|r| r.delay_ms),
             schedule_queue_ms = self.schedule.as_ref().and_then(|r| r.queue_ms),
+            queue_topic = self.delivery.as_ref().map(|d| d.topic.as_str()),
+            queue_consumer = self.delivery.as_ref().map(|d| d.consumer.as_str()),
+            queue_message = self.delivery.as_ref().map(|d| d.message.as_str()),
+            queue_delivery = self.delivery.as_ref().map(|d| d.delivery),
             firewall = self.firewall,
             firewall_rule = self.firewall_rule.as_deref(),
             ja4 = self.ja4.as_deref(),
@@ -1860,6 +2059,7 @@ impl AccessLog {
             via = self.via,
             edge_request = self.edge_request.as_deref(),
             conn_seq = self.conn_seq,
+            edge = self.edge_said(),
             "request"
         );
     }
@@ -1876,7 +2076,7 @@ impl Drop for AccessLog {
 /// The request body as it goes to the worker.
 enum UpstreamBody {
     /// Read in full, so it can be sent again, with its room in the router-wide buffer.
-    Buffered { bytes: Bytes, _room: Option<OwnedSemaphorePermit> },
+    Buffered { bytes: Bytes, _room: Option<crate::buffers::Upload> },
     /// Passed through as it arrives. `None` while a send attempt has it.
     Streaming(Option<ProxyBody>),
 }
@@ -1912,7 +2112,19 @@ impl UpstreamBody {
 pub(crate) enum Unread {
     /// Past the function payload limit (`max_body`): answered as Vercel answers it, 413.
     TooLarge,
+    /// Its project holds all it may of the router's buffer (`buffers.rs`).
+    Full,
     Failed(hyper::Error),
+}
+
+/// How long a body waits for room in its project's part of the router's buffer.
+const BODY_WAIT: Duration = Duration::from_secs(10);
+
+/// The answer to a request whose body there was no room for.
+fn too_much_waits() -> Response<ResponseBody> {
+    let mut response = error(StatusCode::SERVICE_UNAVAILABLE, "too many of this project's uploads and downloads are waiting");
+    response.headers_mut().insert(hyper::header::RETRY_AFTER, HeaderValue::from_static("5"));
+    response
 }
 
 /// Read a body for the function, at most `max` bytes (`max_body`): one of known, modest size in
@@ -1920,8 +2132,10 @@ pub(crate) enum Unread {
 /// router reads for itself (`FORKRAIL_BUFFER_BYTES`) passes through as it arrives. A body without
 /// a length is read in full too, as Vercel reads every body before its function starts (seen: a
 /// chunked upload's 405 came only once it ended), so one past the limit is refused, not cut short.
-/// What's left of one past the limit is read and thrown away first (`drain_refused`).
-async fn read_body(mut body: Incoming, headers: &HeaderMap, proxy: &Proxy, max: u64, version: Version) -> Result<UpstreamBody, Unread> {
+/// What's left of one past the limit is read and thrown away first (`drain_refused`). Past its
+/// first `buffers::FREE` bytes it needs room in its project's part of the router's buffer, and waits
+/// for that at most `wait`.
+async fn read_body(mut body: Incoming, headers: &HeaderMap, proxy: &Proxy, project: &str, max: u64, version: Version, wait: Duration) -> Result<UpstreamBody, Unread> {
     if body.is_end_stream() {
         return Ok(UpstreamBody::Buffered { bytes: Bytes::new(), _room: None });
     }
@@ -1934,7 +2148,7 @@ async fn read_body(mut body: Incoming, headers: &HeaderMap, proxy: &Proxy, max: 
         return Ok(UpstreamBody::Streaming(Some(body.boxed())));
     }
     let mut bytes = BytesMut::new();
-    let mut room: Option<OwnedSemaphorePermit> = None;
+    let mut room = proxy.buffers.upload(project);
     while let Some(frame) = body.frame().await {
         let Ok(data) = frame.map_err(Unread::Failed)?.into_data() else { continue };
         if (bytes.len() + data.len()) as u64 > max {
@@ -1943,14 +2157,15 @@ async fn read_body(mut body: Incoming, headers: &HeaderMap, proxy: &Proxy, max: 
             drain_refused(body, version, headers, read).await;
             return Err(Unread::TooLarge);
         }
-        let permit = proxy.room(data.len()).await;
-        match &mut room {
-            Some(room) => room.merge(permit),
-            None => room = Some(permit),
+        if !room.hold(data.len(), wait).await {
+            let read = (bytes.len() + data.len()) as u64;
+            drop((bytes, room));
+            drain_refused(body, version, headers, read).await;
+            return Err(Unread::Full);
         }
         bytes.extend_from_slice(&data);
     }
-    Ok(UpstreamBody::Buffered { bytes: bytes.freeze(), _room: room })
+    Ok(UpstreamBody::Buffered { bytes: bytes.freeze(), _room: Some(room) })
 }
 
 /// The visitor a request is a function's call for, when it carries the router's vouch for that
@@ -2120,8 +2335,11 @@ fn to_upstream(req: Request<Incoming>, peer: SocketAddr, request_id: &str, entry
     parts.headers.remove(crate::loops::HEADER);
     parts.headers.remove(SCHEDULE_HEADER);
     parts.headers.remove(crate::schedules::RUN_HEADER);
+    parts.headers.remove(crate::queue::DELIVERY_HEADER);
     // Only the router asks a worker for a CPU profile (`FORKRAIL_PROFILE_PCT`).
     parts.headers.remove(PROFILE_REQUEST_HEADER);
+    // Only the router names a request's Edge Config versions (`edge_config.rs`).
+    parts.headers.remove(forkrail_common::edge_config::HEADER);
 
     // HTTP/2 carries the host in :authority, so the URI must be absolute.
     let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
@@ -2137,7 +2355,8 @@ fn to_upstream(req: Request<Incoming>, peer: SocketAddr, request_id: &str, entry
     let spoofed: Vec<HeaderName> = headers
         .keys()
         .filter(|k| {
-            (platform_only(k.as_str()) && !(entry == Entry::Schedule && (forkrail_common::schedules::EXPRESSION_HEADERS.contains(&k.as_str()) || k.as_str().starts_with("ce-vss"))))
+            (platform_only(k.as_str())
+                && !(entry == Entry::Schedule && (forkrail_common::schedules::EXPRESSION_HEADERS.contains(&k.as_str()) || k.as_str().starts_with("ce-vss") || k.as_str().starts_with("ce-vqs"))))
                 || aliases_platform(k.as_str())
                 || proxys_own(k.as_str())
                 || answer_only(k.as_str())
@@ -3480,7 +3699,11 @@ fn respond_headers(mut response: Response<ResponseBody>, headers: &[(HeaderName,
 /// Write a response the router made itself, keeping `log` for nobody after it (`finish_now` takes
 /// the log by value; here it's borrowed, so a spent copy stays behind, marked written).
 fn log_now(log: &mut AccessLog, response: Response<ResponseBody>, outcome: &str) -> Response<ResponseBody> {
-    let taken = std::mem::replace(log, AccessLog::spent());
+    let mut taken = std::mem::replace(log, AccessLog::spent());
+    // The cache's answer is ready now: its time to first byte, which the CDN page shows beside the app's.
+    if outcome == "cache" && taken.ttfb.is_none() {
+        taken.ttfb = Some(taken.started.elapsed());
+    }
     taken.finish_now(response, outcome)
 }
 
@@ -3593,6 +3816,7 @@ pub fn is_public(ip: std::net::IpAddr) -> bool {
 /// `x-forwarded-*` headers), and its answer comes back as it arrives.
 async fn external(proxy: &Proxy, head: UpstreamHead, body: ProxyBody, url: &str, effects: Effects, client_version: Version, mut log: AccessLog) -> Response<ResponseBody> {
     log.function = None;
+    log.external = true;
     let failed = |log: AccessLog, status: StatusCode, message: &str| {
         let mut response = coded(status, "ROUTER_EXTERNAL_TARGET_ERROR", message);
         for (name, value) in &effects.headers {
@@ -4038,17 +4262,21 @@ pub(crate) fn nextjs_prefetch() -> HeaderName {
 /// own would let it choose its address for the app's rate limits and allow lists), and
 /// middleware's protocol headers steer routing (Next.js's CVE-2025-29927 was a client's
 /// `x-middleware-subrequest`). Kept: what the router itself reads from visitors further on (the
-/// protection bypass and its cookie request, the rate-limit API's key).
+/// protection bypass and its cookie request, the rate-limit API's key), and `x-vercel-signature`,
+/// which an app checks itself with a secret of its own (a drain's records, Vercel's webhooks), so
+/// a client's own wins it nothing, as on Vercel.
 fn platform_only(name: &str) -> bool {
-    const READ_BY_THE_ROUTER: [&str; 3] = ["x-vercel-protection-bypass", "x-vercel-set-bypass-cookie", "x-vercel-rate-limit-key"];
-    (name.starts_with("x-vercel-") && !READ_BY_THE_ROUTER.contains(&name))
+    const KEPT: [&str; 4] = ["x-vercel-protection-bypass", "x-vercel-set-bypass-cookie", "x-vercel-rate-limit-key", "x-vercel-signature"];
+    (name.starts_with("x-vercel-") && !KEPT.contains(&name))
         || name.starts_with("x-middleware-")
         // A schedule's run: its cron expression and the CloudEvent fields only Vercel's scheduler
-        // sets (other CloudEvents keep the standard `ce-` ones).
+        // sets, and a queue's delivery: the fields only Vercel Queues sets (other CloudEvents keep
+        // the standard `ce-` ones).
         || name.starts_with("ce-vss")
         // Analytics' server-side `track` marker (`insights.rs`): the router reads it on
         // the way in; an app must not be trusted with a client's copy of it either.
         || name == "x-va-server"
+        || name.starts_with("ce-vqs")
         || matches!(name, "x-now-route-matches" | "x-matched-path" | "x-forkrail-cron-schedule")
 }
 
@@ -4376,7 +4604,7 @@ mod tests {
         for spoofed in ["x-vercel-forwarded-for", "x-vercel-id", "x-vercel-ip-country", "x-vercel-deployment-url", "x-middleware-subrequest", "x-middleware-rewrite", "x-now-route-matches", "x-matched-path", "x-va-server"] {
             assert!(platform_only(spoofed), "{spoofed}");
         }
-        for kept in ["x-vercel-protection-bypass", "x-vercel-set-bypass-cookie", "x-vercel-rate-limit-key", "x-forwarded-proto", "x-custom", "authorization"] {
+        for kept in ["x-vercel-protection-bypass", "x-vercel-set-bypass-cookie", "x-vercel-rate-limit-key", "x-vercel-signature", "x-forwarded-proto", "x-custom", "authorization"] {
             assert!(!platform_only(kept), "{kept}");
         }
     }
@@ -5390,6 +5618,70 @@ mod tests {
         assert_eq!(changed(|log| log.edge_keep = Some(Keep::For(30))), Some(Keep::For(30)));
     }
 
+    /// `AccessLog::edge_said`: the line's `edge`, why CloudFront kept nothing or that it may.
+    #[test]
+    fn the_line_says_what_cloudfront_may_keep_and_why_not() {
+        use crate::edge_cache::{Keep, Verdict, Why};
+        let through = || {
+            let mut log = AccessLog::spent();
+            log.project = "shop".into();
+            log.via = Some("cloudfront");
+            log.edge_on = true;
+            log
+        };
+        // An answer the router made: said as the line is written.
+        // (Its line is written before the answer leaves, so with what the router knew then: a
+        // page's or tags' `Why` is the log's own, and the answer's own words are the same later.)
+        let said = |mut log: AccessLog, response: Response<ResponseBody>| {
+            let verdict = Verdict::default();
+            log.edge_verdict = Some(verdict.clone());
+            let why = log.edge_why;
+            let mut response = log.finish_now(response, "static");
+            let early = crate::edge_cache::verdict(response.status(), response.headers(), response.extensions().get::<Keep>().copied(), why);
+            response.extensions_mut().insert(verdict.clone());
+            crate::edge_cache::finish(&mut response);
+            if why.is_none() {
+                assert_eq!(verdict.get(), Some(early), "the answer's own words decide either way");
+            }
+            early
+        };
+        let mut file = through();
+        file.edge_keep = Some(Keep::File);
+        assert_eq!(said(file, empty(StatusCode::OK)), "kept");
+        assert_eq!(said(through(), empty(StatusCode::OK)), "no_header");
+        let mut page = through();
+        page.edge_why = Some(Why("page"));
+        assert_eq!(said(page, empty(StatusCode::OK)), "page");
+        let mut log = through();
+        log.edge_now = Some("no_header");
+        assert_eq!(log.edge_said(), Some("no_header"));
+        // What the answer turned out as, set as it left, comes first.
+        let verdict = Verdict::default();
+        let mut response = empty(StatusCode::OK);
+        response.extensions_mut().insert(Keep::For(30));
+        response.extensions_mut().insert(verdict.clone());
+        crate::edge_cache::finish(&mut response);
+        log.edge_verdict = Some(verdict);
+        assert_eq!(log.edge_said(), Some("kept"));
+        // Before the answer: the method, the switch, the visitor.
+        let mut post = through();
+        post.method = Method::POST;
+        assert_eq!(post.edge_said(), Some("method"));
+        let mut off = through();
+        off.edge_on = false;
+        assert_eq!(off.edge_said(), Some("off"));
+        let mut veto = through();
+        veto.edge_veto = Some("firewall");
+        assert_eq!(veto.edge_said(), Some("visitor"));
+        let mut skew = through();
+        skew.skew = Some("pinned");
+        assert_eq!(skew.edge_said(), Some("visitor"));
+        // Straight to a router: nothing to say.
+        let mut direct = through();
+        direct.via = None;
+        assert_eq!(direct.edge_said(), None);
+    }
+
     #[tokio::test]
     async fn a_request_for_a_deployment_run_in_another_region_runs_on_that_router() {
         let (west, west_pool, east, dir) = two_routers("xa-west-1", "xa-east-1", "dpl").await;
@@ -5407,6 +5699,52 @@ mod tests {
         assert!(headers.keys().all(|k| !k.as_str().starts_with("x-forkrail-run") && k != "x-forkrail-ran" && k != crate::cache::peers::AUTH_HEADER), "the link's own headers stay between the routers: {headers:?}");
         assert_eq!(app.requests.load(Ordering::SeqCst), 1);
         assert_eq!(crate::pool::tests::counts(&west_pool), (0, 0, 0, 0), "no worker started from the west");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// So many bytes, as fast as they're taken.
+    struct Bytes16K(usize);
+
+    impl Body for Bytes16K {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            if self.0 == 0 {
+                return Poll::Ready(None);
+            }
+            self.0 -= 1;
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(&[7; 16 << 10])))))
+        }
+    }
+
+    /// The link carries every project's requests: visitors who stop reading what crosses it must not
+    /// hold it from the others. Two did until 2026-12-25, with half the link's window each.
+    #[tokio::test]
+    async fn stopped_downloads_leave_the_link_to_the_others() {
+        let big: crate::cache::peers::Runs = Arc::new(|request| {
+            let frames = if request.uri().path() == "/big" { 6400 } else { 10 };
+            // Not `relay::counted`: another test reads that count, which is the process's.
+            Box::pin(async move { Response::builder().header(crate::relay::ANSWER_HEADER, "1").body(Bytes16K(frames).boxed()).unwrap() })
+        });
+        let (west, _pool, _east, dir) = two_routers_running("xd-west-1", "xd-east-1", "dpl", Some(big)).await;
+        let get = |path: &str| Request::get(path).header(HOST, "api.test").body(Full::new(Bytes::new())).unwrap();
+        let mut visitors = Vec::new();
+        for _ in 0..20 {
+            let (client, server) = tokio::io::duplex(64 << 10);
+            let (proxy, peer) = (west.clone(), "127.0.0.1:50000".parse().unwrap());
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |req| handle(req, proxy.clone(), peer, Entry::Tester));
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(server), service).await;
+            });
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client)).await.unwrap();
+            let conn = tokio::spawn(conn);
+            // Its head, and not another byte.
+            visitors.push((sender.send_request(get("/big")).await.unwrap(), sender, conn));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let answer = tokio::time::timeout(Duration::from_secs(5), send(west, get("/small")).await).await.expect("the link isn't held").unwrap();
+        assert_eq!((answer.0, answer.2.len()), (StatusCode::OK, 160 << 10));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

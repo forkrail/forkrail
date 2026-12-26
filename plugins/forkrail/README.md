@@ -4,7 +4,7 @@ Lets a coding agent deploy the project it works on to Forkrail, follow the build
 
 ## What's in it
 
-- **MCP server:** `forkrail mcp`, started by the plugin over stdio. 20 tools: `login`, `whoami`, `list_projects`, `list_deployments`, `get_deployment`, `get_build_logs`, `deploy`, `redeploy`, `promote`, `rollback`, `cancel_deployment`, `get_runtime_logs`, `list_env`, `set_env`, `remove_env`, `list_domains`, `get_domain`, `add_domain`, `get_spend`, `read_docs`.
+- **MCP server:** `forkrail mcp`, started by the plugin over stdio. 43 tools: `login`, `whoami`, `list_projects`, `list_deployments`, `get_deployment`, `get_build_logs`, `deploy`, `redeploy`, `promote`, `rollback`, `cancel_deployment`, `get_runtime_logs`, `list_env`, `set_env`, `remove_env`, `list_domains`, `get_domain`, `add_domain`, `get_firewall`, `set_default_rules`, `list_databases`, `create_database`, `connect_database`, `list_storage`, `create_files_store`, `connect_files_store`, `create_edge_config`, `set_edge_config_items`, `connect_edge_config`, `get_spend`, `list_drains`, `add_drain`, `test_drain`, `pause_drain`, `remove_drain`, `list_queue_topics`, `get_queue_topic`, `resend_queue_messages`, `list_workflow_runs`, `get_workflow_run`, `cancel_workflow_run`, `rerun_workflow_run`, `read_docs`.
 - **Skills:** `forkrail-deploy` (previews, production, promote, rollback), `forkrail-debug` (failed builds, errors while running), `forkrail-config` (env vars, domains, `vercel.json`, docs).
 - **Commands (Claude Code):** `/forkrail:deploy`, `/forkrail:status`, `/forkrail:logs`, `/forkrail:rollback`.
 

@@ -17,7 +17,8 @@
 //!    alone.
 //! 4. Lambda reports the invocation's end, whatever it was, to the SNS topic `forkrail-builds`,
 //!    which the control function listens on (`finished`): it publishes the output, or records why
-//!    there's none, then deletes the order and the output.
+//!    there's none, then deletes the order and the output. That report can be lost, so the builder
+//!    also leaves how the build ended beside its output, and control looks for it (buildcheck.rs).
 //!
 //! A cancel (`cancel`) marks the record; the builder sees it within seconds and stops.
 
@@ -44,7 +45,7 @@ use crate::progress::{self, Progress};
 use crate::publish::{self, Destination, Files};
 use crate::report::{self, Echo, Endpoint, Line, Report};
 use crate::source::{self, Archive, BuildSource};
-use crate::state::{self, DeploymentRecord, Failure, GitCommit, LargeBuilds, Project, Status, Target, Via, now_ms, now_rfc3339, now_rfc3339_ms};
+use crate::state::{self, Closing, DeploymentRecord, Failure, GitCommit, LargeBuilds, Project, Status, Target, Via, now_ms, now_rfc3339, now_rfc3339_ms};
 use crate::track::{self, Begin, LogEnd};
 use crate::vercel;
 
@@ -53,6 +54,8 @@ use crate::vercel;
 const URL_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 pub const ORDER_FILE: &str = "order.json";
 pub const OUTPUT_FILE: &str = "out.zip";
+/// How the build ended, as the builder itself says it (`End`).
+pub const END_FILE: &str = "end.json";
 /// Development only, never read on Lambda: a folder that builds' jobs are written to, in place
 /// of invoking the builder.
 pub const JOBS_DIR_ENV: &str = "FORKRAIL_BUILDER_JOBS_DIR";
@@ -82,6 +85,10 @@ pub struct Job {
     /// own, and the record itself may be in the install's table, out of a URL's reach.
     pub record_url: String,
     pub output_url: String,
+    /// Where the builder says how the build ended (`End`), should Lambda's own report of it get
+    /// lost. None from a forkrail before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_url: Option<String>,
     /// The log's copy, `logs/builds/<project>/<id>.ndjson.gz`.
     pub log_url: String,
     /// The project's build cache. None from a forkrail older than the cache.
@@ -133,6 +140,43 @@ pub struct PublishOptions {
     pub same_source: bool,
     #[serde(default)]
     pub redeploy_of: Option<String>,
+}
+
+/// One run of the builder, as whoever reports its end names it: Lambda, with the job it was sent
+/// (`finished`), or the builder itself (`End`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Run {
+    pub id: String,
+    pub project: String,
+    /// The job's: only this build knows it.
+    pub key: String,
+    pub sent_ms: u64,
+    /// The function it ran on, when that's known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder: Option<String>,
+    /// When it ended, Unix milliseconds, if its end is only seen later (buildcheck.rs).
+    #[serde(skip)]
+    pub ended_ms: Option<u64>,
+}
+
+impl Run {
+    pub fn of(job: &Job, builder: Option<String>) -> Self {
+        Self { id: job.id.clone(), project: job.project.clone(), key: job.key.clone(), sent_ms: job.sent_ms, builder, ended_ms: None }
+    }
+}
+
+/// How a run ended, as the builder leaves it at `Job::end_url`. Never the job itself: its URLs read
+/// the order, which is kept encrypted for the env values in it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct End {
+    pub run: Run,
+    pub outcome: Outcome,
+}
+
+/// Why a builder ended without an answer, as Lambda reports it.
+struct Unanswered<'a> {
+    condition: &'a str,
+    response: Option<&'a Value>,
 }
 
 /// How a build ended, as the builder answers.
@@ -378,6 +422,9 @@ pub async fn watch(ctx: &Ctx, started: &Started, progress: &Progress, production
             let urls: Vec<String> = rec.hosts.iter().map(|host| settings.url(host)).collect();
             progress.ready(&started.project, Some(started.target), &urls);
             progress::print_urls(&urls);
+            if started.target == Target::Production && !progress::went_live(&started.project, &urls) {
+                progress.say(&format!("   {}", deploy::not_live_note(&started.project, id)));
+            }
             if started.target == Target::Preview
                 && let Ok(project) = deploy::project_record(ctx, &started.project).await
             {
@@ -439,6 +486,9 @@ pub async fn start(ctx: &Ctx, s: Start) -> Result<Started> {
     refuse_paused(ctx, &s.project).await?;
     if s.publish.skip_domain && s.target != Target::Production {
         bail!("--skip-domain is for production deployments");
+    }
+    if s.target == Target::Production && !s.publish.skip_domain {
+        crate::install::upgrade::refuse_dashboard(ctx, &s.project, state::now_ms()).await?;
     }
     if stored_source(ctx, &s.project, &s.upload.value().sha256).await?.is_none() {
         bail!("no source at {}: upload it first", upload_key(&s.project, &s.upload.value().sha256));
@@ -554,6 +604,7 @@ pub async fn launch(ctx: &Ctx, r: &Reserved, s: Start) -> Result<Launched> {
         abandon(ctx, r, &format!("the build couldn't be sent to the builder: {e:#}")).await;
         return Err(e.context(format!("starting deployment {id}'s build")));
     }
+    crate::buildcheck::begin(ctx, &s.project, id).await;
     crate::events::deployment(ctx, crate::events::DEPLOYMENT_CREATED, &rec).await;
     Ok(Launched::Sent(r.started()))
 }
@@ -635,6 +686,7 @@ async fn job_for(ctx: &Ctx, project: &str, target: Target, dashboard: Option<&st
         },
         record_url: ctx.store.presign_get(&cancel_key(id), URL_TTL).await?,
         output_url: ctx.store.presign_put(&build_key(project, id, OUTPUT_FILE), URL_TTL).await?,
+        end_url: Some(ctx.store.presign_put(&build_key(project, id, END_FILE), URL_TTL).await?),
         log_url: ctx.store.presign_put(&track::log_key(project, id), URL_TTL).await?,
         // A preview reads only previews' caches: production's dependency archive also holds
         // framework caches (Gatsby's, Nuxt's, Eleventy's fetches, and before the split Next's
@@ -681,10 +733,10 @@ const MAX_BUILDER_RUN_MS: u64 = 16 * 60 * 1000;
 /// The job comes back in the notice, which a build's own code can send (`finished`): its send
 /// time is taken no earlier than the deployment's record was made, and the run no longer than a
 /// builder can run, so a made-up notice can't claim a cost that pauses the install.
-async fn count_cost(ctx: &Ctx, job: &Job, builder: &str, recorded_ms: Option<u64>) {
+async fn count_cost(ctx: &Ctx, run: &Run, builder: &str, recorded_ms: Option<u64>) {
     use forkrail_common::prices::{self, Meter};
-    let sent = job.sent_ms.max(recorded_ms.unwrap_or(0));
-    let ms = now_ms().saturating_sub(sent).min(MAX_BUILDER_RUN_MS);
+    let sent = run.sent_ms.max(recorded_ms.unwrap_or(0));
+    let ms = run.ended_ms.unwrap_or_else(now_ms).saturating_sub(sent).min(MAX_BUILDER_RUN_MS);
     let (mb, x86) = match ctx.lambda.client.get_function_configuration().function_name(builder).send().await {
         Ok(c) => (
             c.memory_size().map_or(4096, |m| m.max(128) as u64),
@@ -696,13 +748,13 @@ async fn count_cost(ctx: &Ctx, job: &Job, builder: &str, recorded_ms: Option<u64
     let meter = if x86 { Meter::FnX86MbMs } else { Meter::FnMbMs };
     let cost_n = prices::cost(meter, region, None, ms * mb) + prices::cost(Meter::FnRequests, region, None, 1);
     let op = crate::spend::SpendOp::Build {
-        project: job.project.clone(),
-        build: format!("{}:{builder}", job.id),
+        project: run.project.clone(),
+        build: format!("{}:{builder}", run.id),
         month: prices::month_of(state::now_secs()),
         cost_n,
     };
     if let Err(e) = crate::spend::run(ctx, op).await {
-        eprintln!("warning: deployment {}'s build cost wasn't counted toward its budget: {e:#}", job.id);
+        eprintln!("warning: deployment {}'s build cost wasn't counted toward its budget: {e:#}", run.id);
     }
 }
 
@@ -762,6 +814,7 @@ pub async fn cancel(ctx: &Ctx, id: &str) -> Result<DeploymentRecord> {
             }
             r.status = Status::Canceled;
             r.error = None;
+            r.closing = None;
             r.ended_at = Some(now_rfc3339_ms());
             Ok(r)
         })
@@ -774,62 +827,82 @@ pub async fn cancel(ctx: &Ctx, id: &str) -> Result<DeploymentRecord> {
     Ok(rec)
 }
 
-/// The end of a builder invocation, as Lambda reports it on the builds topic: publish what was
-/// built, or record why there's nothing. Returns what was done, for the control function's log.
+/// The end of a builder invocation, as Lambda reports it on the builds topic, handled by the control
+/// function's request `by`: see `end`.
+pub async fn finished(ctx: &Ctx, notice: &Value, by: &str) -> Result<String> {
+    let job = notice.get("requestPayload").cloned().context("no requestPayload")?;
+    let job: Job = serde_json::from_value(job).map_err(|e| Rejected(format!("requestPayload isn't a build: {e}")))?;
+    // Lambda's record names the function.
+    let builder = notice.pointer("/requestContext/functionArn").and_then(Value::as_str).and_then(function_of);
+    let condition = notice.pointer("/requestContext/condition").and_then(Value::as_str).unwrap_or("");
+    let function_error = notice.pointer("/responseContext/functionError").and_then(Value::as_str);
+    let response = notice.get("responsePayload");
+    let outcome = match (condition, function_error) {
+        ("Success", None) => response.and_then(|p| serde_json::from_value::<Outcome>(p.clone()).ok()),
+        _ => None,
+    };
+    end(ctx, &Run::of(&job, builder.map(str::to_owned)), outcome.ok_or(Unanswered { condition, response }), by).await
+}
+
+/// The end of a builder's run, as the builder itself left it at `written_ms` (buildcheck.rs), handled
+/// by the control function's request `by`: see `end`.
+pub(crate) async fn finished_as_left(ctx: &Ctx, left: End, written_ms: u64, by: &str) -> Result<String> {
+    end(ctx, &Run { ended_ms: Some(written_ms), ..left.run }, Ok(left.outcome), by).await
+}
+
+/// A builder's run ended: publish what was built, or record why there's nothing. Returns what was
+/// done, for the control function's log.
 ///
 /// Anything that doesn't match its deployment's record (an unknown id, a key whose hash isn't the
-/// record's) is refused: code running in the builder can publish to the topic too, but it knows
-/// only its own build's key, so it can end only its own build.
-pub async fn finished(ctx: &Ctx, notice: &Value) -> Result<String> {
+/// record's) is refused: code running in the builder can publish to the topic too, and write what
+/// the builder leaves, but it knows only its own build's key, so it can end only its own build.
+async fn end(ctx: &Ctx, run: &Run, answer: Result<Outcome, Unanswered<'_>>, by: &str) -> Result<String> {
     let rejected = |why: String| anyhow::Error::new(Rejected(why));
-    let job: Job = serde_json::from_value(notice.get("requestPayload").cloned().context("no requestPayload")?).map_err(|e| rejected(format!("requestPayload isn't a build: {e}")))?;
-    if !valid_id(&job.id) {
-        return Err(rejected(format!("{:?} isn't a deployment id", job.id)));
+    if !valid_id(&run.id) {
+        return Err(rejected(format!("{:?} isn't a deployment id", run.id)));
     }
-    check_project(&job.project).map_err(|e| rejected(format!("{e:#}")))?;
-    let Some(rec) = ctx.store.get_value::<DeploymentRecord>(&state::deployment_key(&job.id)).await? else {
+    check_project(&run.project).map_err(|e| rejected(format!("{e:#}")))?;
+    let Some(rec) = ctx.store.get_value::<DeploymentRecord>(&state::deployment_key(&run.id)).await? else {
         // Its project was deleted while it built (project.rs `delete`): what the builder left goes
         // too, and the project's build cache if the builder wrote one after the delete, so a new
         // project of the same name never starts from it. Nothing here names another deployment's.
-        cleanup(ctx, &job.project, &job.id).await;
-        let mut gone = vec![track::log_key(&job.project, &job.id)];
-        if ctx.store.get_value::<Project>(&state::project_key(&job.project)).await?.is_none() {
-            gone.extend(ctx.store.bucket_list(&format!("cache/{}/", job.project)).await?);
+        cleanup(ctx, &run.project, &run.id).await;
+        let mut gone = vec![track::log_key(&run.project, &run.id)];
+        if ctx.store.get_value::<Project>(&state::project_key(&run.project)).await?.is_none() {
+            gone.extend(ctx.store.bucket_list(&format!("cache/{}/", run.project)).await?);
         }
         for key in gone {
             if let Err(e) = ctx.store.delete(&key).await {
                 eprintln!("warning: deleting {key}: {e:#}");
             }
         }
-        return Err(rejected(format!("no deployment {} (its project was deleted?): the build's files are deleted", job.id)));
+        return Err(rejected(format!("no deployment {} (its project was deleted?): the build's files are deleted", run.id)));
     };
-    let hash = forkrail_common::hex(&Sha256::digest(job.key.as_bytes()));
-    if rec.project != job.project || rec.builder.is_none() || rec.log.as_ref().map(|l| l.key_sha256.as_str()) != Some(hash.as_str()) {
-        return Err(rejected(format!("the notice for deployment {} doesn't match its record", job.id)));
+    let hash = forkrail_common::hex(&Sha256::digest(run.key.as_bytes()));
+    if rec.project != run.project || rec.builder.is_none() || rec.log.as_ref().map(|l| l.key_sha256.as_str()) != Some(hash.as_str()) {
+        return Err(rejected(format!("the notice for deployment {} doesn't match its record", run.id)));
     }
-    // Which builder this is the end of (Lambda's record names the function). A build sent again on
-    // the large builder is that builder's to end: a late or repeated notice of its first build
-    // changes nothing, and leaves the build's files to the second.
-    let from = notice.pointer("/requestContext/functionArn").and_then(Value::as_str).and_then(function_of);
+    // Which builder this is the end of. A build sent again on the large builder is that builder's to
+    // end: a late or repeated notice of its first build changes nothing, and leaves the build's
+    // files to the second.
+    let from = run.builder.as_deref();
     if let (Some(from), Some(builder)) = (from, rec.builder.as_deref())
         && from != builder
     {
-        return Ok(format!("the end of deployment {}'s build on {from}, which builds on {builder} now: left to it", job.id));
+        return Ok(format!("the end of deployment {}'s build on {from}, which builds on {builder} now: left to it", run.id));
     }
     // What this run of the builder cost counts toward the project's month (spend.rs).
     if let Some(builder) = from.or(rec.builder.as_deref()) {
-        count_cost(ctx, &job, builder, state::parse_rfc3339_ms(&rec.created)).await;
+        count_cost(ctx, run, builder, state::parse_rfc3339_ms(&rec.created)).await;
     }
-    let condition = notice.pointer("/requestContext/condition").and_then(Value::as_str).unwrap_or("");
-    let function_error = notice.pointer("/responseContext/functionError").and_then(Value::as_str);
-    let outcome = match (condition, function_error) {
-        ("Success", None) => notice.get("responsePayload").and_then(|p| serde_json::from_value::<Outcome>(p.clone()).ok()),
-        _ => None,
+    // From here it's this request's alone, and `rec` is the record as it was claimed.
+    let Some(rec) = claim(ctx, &run.id, by).await? else {
+        return Ok(format!("the end of deployment {}'s build, which another request is handling: left to it", run.id));
     };
     // Out of memory on the builder: once more on the large one, never again after that.
-    let oom = match &outcome {
-        Some(o) => o.ending == Ending::Failed && o.out_of_memory,
-        None => out_of_memory(notice.get("responsePayload")),
+    let oom = match &answer {
+        Ok(o) => o.ending == Ending::Failed && o.out_of_memory,
+        Err(none) => out_of_memory(none.response),
     };
     let mut note = None;
     // A new account's memory limit (Settings::memory_limits) leaves the builder small and makes no
@@ -841,28 +914,28 @@ pub async fn finished(ctx: &Ctx, notice: &Value) -> Result<String> {
     if let Some(limit) = limit {
         note = Some(account_limit_note(limit));
     } else if oom && rec.status_now().in_progress() && rec.builder.as_deref() == Some(BUILDER_FUNCTION) {
-        match again_large(ctx, &job, &rec).await {
+        match again_large(ctx, run, &rec).await {
             Ok(done) => return Ok(done),
             Err(e) => note = Some(format!("building it again on the large builder failed: {e:#}")),
         }
     }
     let on_large = rec.builder.as_deref() == Some(BUILDER_LARGE_FUNCTION);
-    let done = match outcome {
-        Some(mut outcome) => {
+    let done = match answer {
+        Ok(mut outcome) => {
             if oom && let Some(error) = outcome.error.as_mut() {
                 error.message = format!("{}; {}", error.message, memory_advice(on_large, note.as_deref()));
             }
-            ended_with(ctx, &job, &rec, &outcome).await
+            ended_with(ctx, run, &rec, &outcome).await
         }
-        None => {
+        Err(Unanswered { condition, response }) => {
             // No answer: the builder crashed, ran out of time or memory, or never got to it. Its
             // lines are in ClickHouse, which the dashboard keeps showing.
-            let mut message = stopped(condition, notice.get("responsePayload"), on_large);
+            let mut message = stopped(condition, response, on_large);
             if let Some(note) = &note {
                 message = format!("{message} ({note})");
             }
             if rec.status.in_progress() {
-                track::ended(ctx, &job.project, &job.id, Status::Error, Some(Failure { step: None, message: message.clone() }), LogEnd::default())
+                track::ended(ctx, &run.project, &run.id, Status::Error, Some(Failure { step: None, message: message.clone() }), LogEnd::default())
                     .await
                     .map(|()| format!("failed: {message}"))
             } else {
@@ -870,8 +943,61 @@ pub async fn finished(ctx: &Ctx, notice: &Value) -> Result<String> {
             }
         }
     };
-    cleanup(ctx, &job.project, &job.id).await;
+    // It failed before the record says how the build ended: the build's files stay, for the next
+    // look at it (buildcheck.rs).
+    if done.is_err() && let_go(ctx, &run.id).await {
+        return done;
+    }
+    cleanup(ctx, &run.project, &run.id).await;
     done
+}
+
+/// How long one request may take over a build's end: the control function's time limit
+/// (deploy/install/control.yaml's `Timeout`, 900 s), with a minute to spare.
+const CLAIM_S: u64 = 16 * 60;
+
+/// Whether the request `by` may end a build whose end is in `closing`'s hands, at `now`.
+pub(crate) fn may_claim(closing: Option<&Closing>, by: &str, now: u64) -> bool {
+    closing.is_none_or(|c| c.by == by || c.until <= now)
+}
+
+/// Take the end of deployment `id`'s build for the request `by`, so that it's published once
+/// whoever reports it: its record from then on, or None while another request has it. Nothing to
+/// take in a deployment that ended already.
+async fn claim(ctx: &Ctx, id: &str, by: &str) -> Result<Option<DeploymentRecord>> {
+    let mut mine = false;
+    let rec = ctx
+        .store
+        .update::<DeploymentRecord, _>(&state::deployment_key(id), |current| {
+            let mut r = current.with_context(|| format!("deployment {id}'s record is gone"))?;
+            let now = state::now_secs();
+            mine = !r.status.in_progress() || may_claim(r.closing.as_ref(), by, now);
+            if mine && r.status.in_progress() {
+                r.closing = Some(Closing { by: by.to_owned(), until: now + CLAIM_S });
+            }
+            Ok(r)
+        })
+        .await?;
+    Ok(mine.then_some(rec))
+}
+
+/// This request couldn't end deployment `id`'s build: another may. Whether it's still to be ended.
+async fn let_go(ctx: &Ctx, id: &str) -> bool {
+    let left = ctx
+        .store
+        .update::<DeploymentRecord, _>(&state::deployment_key(id), |current| {
+            let mut r = current.with_context(|| format!("deployment {id}'s record is gone"))?;
+            r.closing = None;
+            Ok(r)
+        })
+        .await;
+    match left {
+        Ok(rec) => rec.status.in_progress(),
+        Err(e) => {
+            eprintln!("warning: leaving the end of deployment {id}'s build to another request: {e:#}");
+            true
+        }
+    }
 }
 
 /// A builds-topic notice `finished` turned away before acting on it: not one of a build's own
@@ -934,12 +1060,14 @@ pub(crate) const AGAIN: &str = "The build ran out of the builder's memory: build
 /// lines. The record names the large builder before it's sent, so a repeated notice of the first
 /// build is left alone (`finished`), and one that runs out there too fails. The project's next
 /// builds start on the large builder (`Project::large_builds`).
-async fn again_large(ctx: &Ctx, job: &Job, rec: &DeploymentRecord) -> Result<String> {
-    let id = job.id.clone();
+async fn again_large(ctx: &Ctx, run: &Run, rec: &DeploymentRecord) -> Result<String> {
+    let id = run.id.clone();
     let upload = rec.upload.as_ref().context("its source isn't recorded")?;
-    let source = stored_source(ctx, &job.project, &upload.value().sha256).await?.unwrap_or_else(|| upload_key(&job.project, &upload.value().sha256));
+    let source = stored_source(ctx, &run.project, &upload.value().sha256).await?.unwrap_or_else(|| upload_key(&run.project, &upload.value().sha256));
     let key = state::deployment_key(&id);
-    let moved = |to: &'static str, from: &'static str| {
+    // The end of its build on the large builder is for whoever hears of it: `closing` goes with the
+    // move, and is back with it.
+    let moved = |to: &'static str, from: &'static str, closing: Option<Closing>| {
         let id = id.clone();
         move |current: Option<DeploymentRecord>| {
             let mut r = current.with_context(|| format!("deployment {id}'s record is gone"))?;
@@ -947,36 +1075,37 @@ async fn again_large(ctx: &Ctx, job: &Job, rec: &DeploymentRecord) -> Result<Str
                 bail!("deployment {id} builds on {} already", r.builder.as_deref().unwrap_or("this machine"));
             }
             r.builder = Some(to.to_owned());
+            r.closing = closing.clone();
             Ok(r)
         }
     };
     // Paused while it built (its budget reached): no second build.
-    refuse_paused(ctx, &job.project).await?;
-    ctx.store.update::<DeploymentRecord, _>(&key, moved(BUILDER_LARGE_FUNCTION, BUILDER_FUNCTION)).await?;
+    refuse_paused(ctx, &run.project).await?;
+    ctx.store.update::<DeploymentRecord, _>(&key, moved(BUILDER_LARGE_FUNCTION, BUILDER_FUNCTION, None)).await?;
     let sent = async {
         let settings = ctx.store.settings().await?;
-        let mut again = job_for(ctx, &job.project, rec.target, settings.dashboard.as_deref(), &id, &job.key, &source).await?;
+        let mut again = job_for(ctx, &run.project, rec.target, settings.dashboard.as_deref(), &id, &run.key, &source).await?;
         again.again = Some(AGAIN.to_owned());
         invoke(ctx, BUILDER_LARGE_FUNCTION, &again).await
     }
     .await;
     if let Err(e) = sent {
         // Back on the builder, whose failure it then is.
-        if let Err(back) = ctx.store.update::<DeploymentRecord, _>(&key, moved(BUILDER_FUNCTION, BUILDER_LARGE_FUNCTION)).await {
+        if let Err(back) = ctx.store.update::<DeploymentRecord, _>(&key, moved(BUILDER_FUNCTION, BUILDER_LARGE_FUNCTION, rec.closing.clone())).await {
             eprintln!("warning: putting deployment {id} back on {BUILDER_FUNCTION}: {back:#}");
         }
         return Err(e);
     }
     let marked = ctx
         .store
-        .update::<Project, _>(&state::project_key(&job.project), |current| {
+        .update::<Project, _>(&state::project_key(&run.project), |current| {
             let mut p = current.context("no such project")?;
             p.large_builds.get_or_insert_with(|| LargeBuilds { since: now_rfc3339(), deployment: id.clone() });
             Ok(p)
         })
         .await;
     if let Err(e) = marked {
-        eprintln!("warning: noting that {}'s builds need the large builder: {e:#}", job.project);
+        eprintln!("warning: noting that {}'s builds need the large builder: {e:#}", run.project);
     }
     Ok(format!("ran out of {BUILDER_FUNCTION}'s memory: sent again to {BUILDER_LARGE_FUNCTION}"))
 }
@@ -1005,8 +1134,8 @@ fn stopped(condition: &str, response: Option<&Value>, on_large: bool) -> String 
 }
 
 /// The builder answered: publish, or record the failure or the cancel.
-async fn ended_with(ctx: &Ctx, job: &Job, rec: &DeploymentRecord, outcome: &Outcome) -> Result<String> {
-    let kept = outcome.log_kept.then(|| track::log_key(&job.project, &job.id));
+async fn ended_with(ctx: &Ctx, run: &Run, rec: &DeploymentRecord, outcome: &Outcome) -> Result<String> {
+    let kept = outcome.log_kept.then(|| track::log_key(&run.project, &run.id));
     let log = LogEnd { lines: outcome.lines.into(), bytes: outcome.bytes, cut: outcome.cut, kept };
     let t = &outcome.timings;
     let timings = format!(
@@ -1017,60 +1146,67 @@ async fn ended_with(ctx: &Ctx, job: &Job, rec: &DeploymentRecord, outcome: &Outc
     match outcome.ending {
         // Canceled while it was finishing: nothing is published.
         Ending::Built if status == Status::Canceled => {
-            track::ended(ctx, &job.project, &job.id, Status::Canceled, None, log).await?;
+            track::ended(ctx, &run.project, &run.id, Status::Canceled, None, log).await?;
             Ok(format!("built, but canceled first ({timings})"))
         }
         Ending::Built if status.in_progress() => {
             if outcome.cache_used {
-                let key = cache_key(&job.project, rec.target.as_str());
+                let key = cache_key(&run.project, rec.target.as_str());
                 if let Err(e) = ctx.store.touch(&key).await {
                     // At worst the cache goes a week after it was written, and a build makes it again.
                     eprintln!("warning: noting the build cache's use: {e:#}");
                 }
             }
-            publish_built(ctx, job, rec, outcome).await?;
+            publish_built(ctx, run, rec, outcome).await?;
             Ok(format!("published ({timings})"))
         }
-        Ending::Built => Ok(format!("built, but {} already", status.as_str())),
+        Ending::Built => {
+            // Its time was up first (`status_now`): the record says so too.
+            if rec.status.in_progress() {
+                let why = Failure { step: None, message: state::STOPPED_REPORTING.to_owned() };
+                track::ended(ctx, &run.project, &run.id, status, Some(why), log).await?;
+            }
+            Ok(format!("built, but {} already", status.as_str()))
+        }
         Ending::Failed => {
-            track::ended(ctx, &job.project, &job.id, Status::Error, outcome.error.clone(), log).await?;
+            track::ended(ctx, &run.project, &run.id, Status::Error, outcome.error.clone(), log).await?;
             Ok(format!("failed: {} ({timings})", outcome.error.as_ref().map_or("?", |e| e.message.as_str())))
         }
         Ending::Canceled => {
-            track::ended(ctx, &job.project, &job.id, Status::Canceled, None, log).await?;
+            track::ended(ctx, &run.project, &run.id, Status::Canceled, None, log).await?;
             Ok(format!("canceled ({timings})"))
         }
         // Called off by the project itself: canceled, with the reason where a failure's would be.
         Ending::Skipped => {
             let why = Failure { step: None, message: crate::build::IGNORED.to_owned() };
-            track::ended(ctx, &job.project, &job.id, Status::Canceled, Some(why), log).await?;
+            track::ended(ctx, &run.project, &run.id, Status::Canceled, Some(why), log).await?;
             Ok(format!("skipped by ignoreCommand ({timings})"))
         }
     }
 }
 
 /// Publish the builder's output, its lines going on in the deployment's log after the builder's.
-async fn publish_built(ctx: &Ctx, job: &Job, rec: &DeploymentRecord, outcome: &Outcome) -> Result<()> {
-    let order: Order = ctx.store.get_value(&build_key(&job.project, &job.id, ORDER_FILE)).await?.context("the build's order is gone")?;
+async fn publish_built(ctx: &Ctx, run: &Run, rec: &DeploymentRecord, outcome: &Outcome) -> Result<()> {
+    let order: Order = ctx.store.get_value(&build_key(&run.project, &run.id, ORDER_FILE)).await?.context("the build's order is gone")?;
     let env = order.request.value().env.clone();
     // Publishing's lines go to the dashboard with the build's key, after the builder's.
     let settings = ctx.store.settings().await?;
-    let endpoint = track::endpoint_url(settings.dashboard.as_deref(), &job.id).map(|url| Endpoint { url, key: job.key.clone() });
+    let endpoint = track::endpoint_url(settings.dashboard.as_deref(), &run.id).map(|url| Endpoint { url, key: run.key.clone() });
     let report = Report::start_after(endpoint, Mask::new(&env), Echo::Masked, outcome.lines, outcome.bytes);
     let started = Instant::now();
     let work = async {
-        let dest = Destination::read(ctx, &job.project, rec.target, rec.git.as_ref()).await?.with_env(env.clone());
+        let dest = Destination::read(ctx, &run.project, rec.target, rec.git.as_ref()).await?.with_env(env.clone());
         let tmp = TempDir::new("publish")?;
         let zip = tmp.path().join(OUTPUT_FILE);
-        if !ctx.store.download(&build_key(&job.project, &job.id, OUTPUT_FILE), &zip).await? {
+        if !ctx.store.download(&build_key(&run.project, &run.id, OUTPUT_FILE), &zip).await? {
             bail!("the build's output is gone");
         }
         let out = tmp.path().join("out");
         let (from, to) = (zip.clone(), out.clone());
         tokio::task::spawn_blocking(move || unzip(&from, &to)).await.context("unzipping the output")??;
         let mut build = Build::read(&out)?;
-        if build.id != job.id || build.project != job.project || build.target != rec.target {
-            bail!("the output isn't deployment {}'s build", job.id);
+        if build.id != run.id || build.project != run.project || build.target != rec.target {
+            bail!("the output isn't deployment {}'s build", run.id);
         }
         // The output is the build's own code's to write (statics.rs treats it as hostile): which
         // commit and branch it is, and who deployed it, are the record's, set when the build was
@@ -1081,7 +1217,7 @@ async fn publish_built(ctx: &Ctx, job: &Job, rec: &DeploymentRecord, outcome: &O
         // As on Vercel, a push's production build that ends after a newer one was started keeps
         // its own address and leaves production to the newer one.
         let newer = match (rec.via, rec.target, &dest.current) {
-            (Some(via), Target::Production, Some(project)) if via.from_repository() => superseded_by(project, &job.id),
+            (Some(via), Target::Production, Some(project)) if via.from_repository() => superseded_by(project, &run.id),
             _ => None,
         };
         if let Some(newer) = &newer {
@@ -1108,13 +1244,13 @@ async fn publish_built(ctx: &Ctx, job: &Job, rec: &DeploymentRecord, outcome: &O
     };
     let closed = report.close().await;
     let kept = match outcome.log_kept {
-        true => keep_whole_log(ctx, job, &closed.lines).await,
+        true => keep_whole_log(ctx, run, &closed.lines).await,
         // A copy without the builder's lines would hide them: ClickHouse has them all.
         false => None,
     };
     let log = LogEnd { lines: u64::from(outcome.lines) + closed.lines.len() as u64, bytes: closed.bytes, cut: outcome.cut || closed.cut, kept };
     let status = if failure.is_none() { Status::Ready } else { Status::Error };
-    track::ended(ctx, &job.project, &job.id, status, failure, log).await?;
+    track::ended(ctx, &run.project, &run.id, status, failure, log).await?;
     result.map(|_| ())
 }
 
@@ -1133,8 +1269,8 @@ fn superseded_by(project: &state::Project, id: &str) -> Option<String> {
 }
 
 /// The builder's copy of the log with `more` after it, written back; its key, if that worked.
-async fn keep_whole_log(ctx: &Ctx, job: &Job, more: &[Line]) -> Option<String> {
-    let key = track::log_key(&job.project, &job.id);
+async fn keep_whole_log(ctx: &Ctx, run: &Run, more: &[Line]) -> Option<String> {
+    let key = track::log_key(&run.project, &run.id);
     if more.is_empty() {
         return Some(key);
     }
@@ -1147,16 +1283,16 @@ async fn keep_whole_log(ctx: &Ctx, job: &Job, more: &[Line]) -> Option<String> {
     match joined.await {
         Ok(()) => Some(key),
         Err(e) => {
-            eprintln!("warning: deployment {}'s log couldn't be kept whole in S3: {e:#}", job.id);
+            eprintln!("warning: deployment {}'s log couldn't be kept whole in S3: {e:#}", run.id);
             None
         }
     }
 }
 
-/// A build's order and output are gone once it ends, whatever happened. The source stays, for a
+/// A build's order, output and end are gone once it ends, whatever happened. The source stays, for a
 /// rebuild.
-async fn cleanup(ctx: &Ctx, project: &str, id: &str) {
-    for name in [ORDER_FILE, OUTPUT_FILE] {
+pub(crate) async fn cleanup(ctx: &Ctx, project: &str, id: &str) {
+    for name in [ORDER_FILE, OUTPUT_FILE, END_FILE] {
         let key = build_key(project, id, name);
         if let Err(e) = ctx.store.delete(&key).await {
             eprintln!("warning: deleting {key}: {e:#}");
@@ -1329,6 +1465,28 @@ mod tests {
     }
 
     #[test]
+    fn a_builds_end_is_one_requests_at_a_time() {
+        let closing = Closing { by: "one".into(), until: 1_000 };
+        assert!(may_claim(None, "two", 999), "nobody's");
+        assert!(!may_claim(Some(&closing), "two", 999));
+        // The same request run again (Lambda keeps its id), and one that died in the middle.
+        assert!(may_claim(Some(&closing), "one", 999) && may_claim(Some(&closing), "two", 1_000));
+    }
+
+    #[test]
+    fn a_builder_leaves_no_addresses_with_a_builds_end() {
+        let url = |name: &str| format!("https://signed.example/{name}");
+        let job = json!({"id": "a1b2c3d4", "project": "shop", "key": "k", "order_url": url("order"), "source_url": url("source"), "record_url": url("record"), "output_url": url("output"), "end_url": url("end"), "log_url": url("log"), "sent_ms": 5});
+        let run = Run::of(&serde_json::from_value(job).unwrap(), Some(BUILDER_FUNCTION.to_owned()));
+        let outcome = serde_json::from_value(json!({"ending": "built", "lines": 1, "bytes": 2})).unwrap();
+        let left = serde_json::to_string(&End { run, outcome }).unwrap();
+        assert!(!left.contains("signed.example"), "{left}");
+        let back: End = serde_json::from_str(&left).unwrap();
+        assert_eq!((back.run.id.as_str(), back.run.project.as_str(), back.run.key.as_str(), back.run.sent_ms, back.run.builder.as_deref()), ("a1b2c3d4", "shop", "k", 5, Some(BUILDER_FUNCTION)));
+        assert_eq!((back.outcome.ending, back.run.ended_ms), (Ending::Built, None));
+    }
+
+    #[test]
     fn a_project_out_of_memory_once_builds_on_the_large_builder() {
         assert_eq!(builder_for(None), BUILDER_FUNCTION, "a new project");
         let mut project = state::Project::default();
@@ -1400,7 +1558,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<Outcome>(older).unwrap().timings.keep_ms, 0);
         let job = json!({"id": "a1b2c3d4", "project": "shop", "key": "k", "order_url": "o", "source_url": "s", "record_url": "r", "output_url": "u", "log_url": "l", "sent_ms": 1});
         let older = serde_json::from_value::<Job>(job).unwrap();
-        assert!(older.cache.is_none() && older.next_cache.is_none() && older.again.is_none());
+        assert!(older.cache.is_none() && older.next_cache.is_none() && older.again.is_none() && older.end_url.is_none());
         // A builder from before the large builder says nothing of memory: not out of it.
         assert!(!serde_json::from_value::<Outcome>(json!({"ending": "failed", "lines": 1, "bytes": 2})).unwrap().out_of_memory);
         let order = json!({"request": {"id": "a1b2c3d4", "project": "shop", "target": "preview", "base_domain": "example.dev"}, "publish": {}});

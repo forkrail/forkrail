@@ -26,6 +26,7 @@ pub fn template(name: &str) -> Option<&'static str> {
         "install-roles" => include_str!("../../../../deploy/install/install-roles.yaml"),
         "install-secrets" => include_str!("../../../../deploy/install/install-secrets.yaml"),
         "notify" => include_str!("../../../../deploy/install/notify.yaml"),
+        "queues" => include_str!("../../../../deploy/install/queues.yaml"),
         "registry" => include_str!("../../../../deploy/install/registry.yaml"),
         "retention" => include_str!("../../../../deploy/install/retention.yaml"),
         "schedules" => include_str!("../../../../deploy/install/schedules.yaml"),
@@ -54,6 +55,7 @@ pub fn purpose(name: &str) -> &'static str {
         "install-roles" => "permissions",
         "install-secrets" | "secrets" => "secrets",
         "notify" => "alerts",
+        "queues" => "queues and workflows",
         "registry" => "the builder's image store",
         "retention" => "log cleanup",
         "schedules" => "scheduled jobs",
@@ -229,6 +231,23 @@ async fn current_parameters(cfn: &Client, stack: &str) -> Result<Vec<String>, St
     Ok(out.stacks().first().map(|s| s.parameters().iter().filter_map(|p| p.parameter_key().map(str::to_owned)).collect()).unwrap_or_default())
 }
 
+/// Parameter `key` of stack forkrail-`name` as it is now; None when there's no such stack or it has
+/// no such parameter.
+pub async fn parameter(config: &SdkConfig, name: &str, key: &str) -> Result<Option<String>, String> {
+    let cfn = Client::new(config);
+    let out = match cfn.describe_stacks().stack_name(stack_name(name)).send().await {
+        Ok(out) => out,
+        Err(e) if aws_text(&e).contains("does not exist") => return Ok(None),
+        Err(e) => return Err(aws_text(&e)),
+    };
+    Ok(out
+        .stacks()
+        .first()
+        .filter(|s| !matches!(s.stack_status().map(|s| s.as_str()), Some("DELETE_COMPLETE" | "ROLLBACK_COMPLETE")))
+        .and_then(|s| s.parameters().iter().find(|p| p.parameter_key() == Some(key)))
+        .and_then(|p| p.parameter_value().map(str::to_owned)))
+}
+
 /// Whether stack forkrail-`name` exists (in any state but deleted).
 pub async fn exists(config: &SdkConfig, name: &str) -> Result<bool, String> {
     Ok(status(&Client::new(config), &stack_name(name)).await?.is_some_and(|s| s != "DELETE_COMPLETE"))
@@ -326,8 +345,8 @@ mod tests {
     }
 
     /// Every template's names, for the checks below.
-    const ALL: [&str; 20] = [
-        "builder", "control", "cost-tags", "guard", "image", "install-analytics", "install-fetch", "install-network", "install-roles", "install-secrets", "notify", "registry", "retention", "schedules",
+    const ALL: [&str; 21] = [
+        "builder", "control", "cost-tags", "guard", "image", "install-analytics", "install-fetch", "install-network", "install-roles", "install-secrets", "notify", "queues", "registry", "retention", "schedules",
         "screenshot", "secrets", "spend-backstop", "state", "upgrade", "web",
     ];
 

@@ -22,7 +22,7 @@ use crate::api::{self, Client, LogPage, Refused};
 use crate::deploy::check_project;
 use crate::domains::DomainsOp;
 use crate::observe;
-use crate::progress::Progress;
+use crate::progress::{self, Progress};
 use crate::remote::RemoteDeploy;
 use crate::report::Line;
 use crate::spend::SpendOp;
@@ -296,8 +296,21 @@ pub async fn wait_for(client: &Client, id: &str, wait: Duration, step: &(dyn Fn(
             format!("A preview: production is unchanged. Only if the person asks for production, promote {id} or deploy with production."),
             format!("A preview: production is unchanged. Only if the person asks for production: `forkrail promote {id}`, or deploy with --prod."),
         ));
+    } else if status == Status::Ready.as_str() && staged(&out) {
+        out["next"] = json!(hint(
+            format!("Ready, but not live: production is unchanged. get_build_logs says why. Only if the person wants it live, promote {id}."),
+            format!("Ready, but not live: production is unchanged. `forkrail inspect {id} --logs --json` says why. Only if the person wants it live: `forkrail promote {id}`."),
+        ));
     }
     Ok(out)
+}
+
+/// Whether `shown` (a `summary`) is a production deployment that didn't go live and hasn't been
+/// promoted since. One that was live and isn't any more isn't one.
+fn staged(shown: &Value) -> bool {
+    let list = |key: &str| shown[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+    let project = shown["project"].as_str().unwrap_or_default();
+    shown["target"] == "production" && !progress::went_live(project, &list("urls")) && !list("serving").iter().any(|host| host.starts_with(&format!("{project}.")))
 }
 
 /// Make deployment `id` production. A preview built with env vars production doesn't have is
@@ -637,6 +650,16 @@ mod tests {
         let e: anyhow::Error = Refused { status: 404, code: None, message: "no project x".into() }.into();
         assert_eq!(error_value(&e)["reason"], "not_found");
         assert_eq!(error_value(&anyhow::anyhow!("boom"))["user_action_required"], false);
+    }
+
+    #[test]
+    fn a_production_deployment_that_didnt_go_live_is_told_apart() {
+        let shown = |target: &str, urls: &[&str], serving: &[&str]| json!({ "project": "shop", "target": target, "urls": urls, "serving": serving });
+        let (own, live) = ("shop-ab12cd34.example.com", "shop.example.com");
+        assert!(staged(&shown("production", &["https://shop-ab12cd34.example.com"], &[own])));
+        assert!(!staged(&shown("production", &["https://shop-ab12cd34.example.com"], &[own, live])), "promoted since");
+        assert!(!staged(&shown("production", &["https://shop-ab12cd34.example.com", "https://shop.example.com"], &[own])), "rolled back from");
+        assert!(!staged(&shown("preview", &["https://shop-ab12cd34.example.com"], &[own])));
     }
 
     #[test]

@@ -30,7 +30,7 @@ use crate::cache::{self, Kind, Plan, Restored};
 use crate::fetch::Http;
 use crate::framework::Install;
 use crate::package;
-use crate::remote::{CacheUrls, Ending, Job, Order, Outcome, Timings};
+use crate::remote::{CacheUrls, End, Ending, Job, Order, Outcome, Run, Timings};
 use crate::report::{self, Echo, Endpoint, Report};
 use crate::state::{DeploymentRecord, Failure, Status, Target, now_ms};
 
@@ -44,6 +44,8 @@ const DEADLINE_MARGIN: Duration = Duration::from_secs(60);
 /// How long stopped commands get to end on SIGTERM, then after SIGKILL before the build is given up on.
 const TERM_GRACE: Duration = Duration::from_secs(3);
 const STOP_WAIT: Duration = Duration::from_secs(15);
+/// How long the builder tries to leave how the build ended (`Builder::run`): everyone waits on it.
+const LEAVE_WAIT: Duration = Duration::from_secs(5);
 /// The build cache is written only with this long left of the invocation, and given up on this
 /// long before its end: a build that's done isn't lost to keeping its cache.
 const KEEP_NEEDS: Duration = Duration::from_secs(90);
@@ -84,8 +86,22 @@ impl Builder {
         Ok(Self { http: Http::new()?, root, bootstrap, python, about, platform, last_build: Mutex::new(None) })
     }
 
-    /// Build `job` before Unix millisecond `deadline_ms`.
+    /// Build `job` before Unix millisecond `deadline_ms`. How that ended is Lambda's to report, and is
+    /// left beside the output too, in case the report gets lost (buildcheck.rs).
     pub async fn run(&self, job: Job, deadline_ms: u64) -> Outcome {
+        let (url, run) = (job.end_url.clone(), Run::of(&job, std::env::var("AWS_LAMBDA_FUNCTION_NAME").ok()));
+        let outcome = self.run_job(job, deadline_ms).await;
+        if let Some(url) = url {
+            let end = End { run, outcome: outcome.clone() };
+            // Without it the build ends all the same, by Lambda's report.
+            if let Ok(body) = serde_json::to_vec(&end) {
+                let _ = tokio::time::timeout(LEAVE_WAIT, self.http.put(&url, Bytes::from(body))).await;
+            }
+        }
+        outcome
+    }
+
+    async fn run_job(&self, job: Job, deadline_ms: u64) -> Outcome {
         let mut timings = Timings { queued_ms: now_ms().saturating_sub(job.sent_ms), ..Default::default() };
         let fetching = Instant::now();
         // The order first: it holds the values the log must hide, and the target the scratch
@@ -674,6 +690,26 @@ mod tests {
 
     fn order() -> Order {
         serde_json::from_value(serde_json::json!({"request": {"id": "a1b2c3d4", "project": "shop", "target": "preview", "base_domain": "example.dev"}, "publish": {}})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_build_is_left_where_the_job_says() {
+        let tmp = package::TempDir::new("builder-end").unwrap();
+        let bucket = Bucket::default();
+        let url = bucket.serve().await;
+        let builder = Builder::new(tmp.path().join("root"), PathBuf::from("bootstrap"), "python3".into()).unwrap();
+        // Its order is gone, so the build fails: that end is left like any other.
+        let mut job = job(&url, true);
+        job.order_url = format!("{url}/order");
+        (job.record_url, job.log_url) = (format!("{url}/record"), format!("{url}/log"));
+        let deadline = now_ms() + 120_000;
+        let outcome = builder.run(job.clone(), deadline).await;
+        assert_eq!((outcome.ending, bucket.puts("/end")), (Ending::Failed, 0), "a job from before it");
+        job.end_url = Some(format!("{url}/end"));
+        let outcome = builder.run(job, deadline).await;
+        assert_eq!(bucket.puts("/end"), 1);
+        let left: End = serde_json::from_slice(&bucket.0.lock().unwrap()["/end"].0).unwrap();
+        assert_eq!((left.run.id.as_str(), left.run.key.as_str(), left.outcome.error), ("a1b2c3d4", "k", outcome.error));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -24,6 +24,7 @@ use forkrail_common::install::Install;
 use forkrail_common::routes::Routes;
 use forkrail_cli::build::{self, Build};
 use forkrail_cli::deploy::{self, Ctx, DeployArgs, PreviewEnv, Redeploy, log, project_record};
+use forkrail_cli::jobs_cli::{QueuesCommand, WorkflowsCommand};
 use forkrail_cli::progress::Progress;
 use forkrail_cli::project::Change;
 use forkrail_cli::publish::{self, Destination, Files};
@@ -55,7 +56,7 @@ struct Cli {
     /// Answer in JSON on stdout, for scripts and coding agents: one document, and on failure
     /// `{"status": "error", "reason", "message", ...}` with exit code 1. Through a login
     /// (`forkrail login`), for whoami, ls, inspect, deploy, redeploy, promote, rollback, cancel,
-    /// env ls and logs; and for agent init.
+    /// env ls, logs, drains, queues, workflows, db, edge-config and files; and for agent init.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -494,6 +495,18 @@ enum Command {
         #[command(subcommand)]
         command: SchedulesCommand,
     },
+    /// A project's queue topics (`@vercel/queue`): what was sent, delivered and given up on, and
+    /// messages given up on sent again.
+    Queues {
+        #[command(subcommand)]
+        command: QueuesCommand,
+    },
+    /// A project's workflow runs (the `workflow` package): list, look at one step by step, cancel,
+    /// run again.
+    Workflows {
+        #[command(subcommand)]
+        command: WorkflowsCommand,
+    },
     /// A project's deploy hooks: secret URLs that build a branch of its connected repository when
     /// called (a CMS that publishes, a cron service). A URL is shown once, when it's made.
     #[command(name = "deploy-hooks", alias = "hooks")]
@@ -505,6 +518,31 @@ enum Command {
     Spend {
         #[command(subcommand)]
         command: forkrail_cli::spend_cli::SpendCommand,
+    },
+    /// Databases: Postgres, Redis and SQLite made at Neon, Supabase, Prisma Postgres, Upstash or
+    /// Turso in your own account there, or any other by its connection string, and connected to
+    /// your projects.
+    Db {
+        #[command(subcommand)]
+        command: forkrail_cli::databases_cli::DbCommand,
+    },
+    /// Edge Config: small JSON stores your functions read in about a millisecond, with
+    /// @vercel/edge-config. Change them here; no redeploy.
+    #[command(name = "edge-config")]
+    EdgeConfig {
+        #[command(subcommand)]
+        command: forkrail_cli::edge_config_cli::EdgeConfigCommand,
+    },
+    /// Files: stores for your apps' files, used with @vercel/blob.
+    Files {
+        #[command(subcommand)]
+        command: forkrail_cli::files_cli::FilesCommand,
+    },
+    /// Log drains: send a project's logs, or its Web Analytics page views and events, to an HTTPS
+    /// endpoint of yours within seconds, in Vercel's formats and signed as Vercel signs them.
+    Drains {
+        #[command(subcommand)]
+        command: forkrail_cli::drains_cli::DrainsCommand,
     },
     /// Who may open a project's deployments: sign-in, password, trusted IPs, bypass secrets.
     Protection {
@@ -1493,6 +1531,9 @@ async fn run(cli: Cli) -> Result<()> {
             let started = Instant::now();
             let built = Build::read(&out)?;
             let dest = Destination::read(&ctx, &built.project, built.target, built.git.as_ref()).await?;
+            if built.target == Target::Production && !skip_domain {
+                forkrail_cli::install::upgrade::refuse_dashboard(&ctx, &built.project, forkrail_cli::state::now_ms()).await?;
+            }
             let opts = publish::Options { memory, concurrent, skip_domain, same_source, redeploy_of: None, no_cache: false };
             publish::publish(&ctx, &dest, Files::Folder(&out), &built, &opts, started).await.map(|_| ())
         }
@@ -1623,6 +1664,12 @@ async fn run(cli: Cli) -> Result<()> {
         Command::DeployHooks { command } => deploy_hooks_command(DomainsVia::Aws(&ctx), command).await,
         Command::Protection { command } => forkrail_cli::protection_cli::run(forkrail_cli::routing_cli::Via::Aws(&ctx), command).await,
         Command::Spend { command } => forkrail_cli::spend_cli::run(forkrail_cli::routing_cli::Via::Aws(&ctx), command).await,
+        Command::Db { command } => forkrail_cli::databases_cli::run(forkrail_cli::routing_cli::Via::Aws(&ctx), command).await,
+        Command::EdgeConfig { command } => forkrail_cli::edge_config_cli::run(forkrail_cli::routing_cli::Via::Aws(&ctx), command).await,
+        Command::Files { command } => forkrail_cli::files_cli::run(forkrail_cli::routing_cli::Via::Aws(&ctx), command).await,
+        Command::Queues { command } => forkrail_cli::jobs_cli::queues(forkrail_cli::routing_cli::Via::Aws(&ctx), command).await,
+        Command::Workflows { command } => forkrail_cli::jobs_cli::workflows(forkrail_cli::routing_cli::Via::Aws(&ctx), command).await,
+        Command::Drains { command } => forkrail_cli::drains_cli::run(forkrail_cli::routing_cli::Via::Aws(&ctx), command).await,
         Command::Curl { url, args } => forkrail_cli::protection_cli::curl(forkrail_cli::routing_cli::Via::Aws(&ctx), &url, &args).await,
         Command::Firewall { command } => forkrail_cli::firewall_cli::run(forkrail_cli::routing_cli::Via::Aws(&ctx), command).await,
         Command::Cache { command } => forkrail_cli::purge::run_cli(forkrail_cli::routing_cli::Via::Aws(&ctx), command).await,
@@ -1675,6 +1722,12 @@ fn through_api(command: &Command) -> bool {
             | Command::DeployHooks { .. }
             | Command::Protection { .. }
             | Command::Spend { .. }
+            | Command::Db { .. }
+            | Command::EdgeConfig { .. }
+            | Command::Files { .. }
+            | Command::Queues { .. }
+            | Command::Workflows { .. }
+            | Command::Drains { .. }
             | Command::Firewall { .. }
             | Command::Cache { .. }
             | Command::Curl { .. }
@@ -1752,6 +1805,12 @@ async fn via_api(client: &api::Client, command: Command) -> Result<()> {
         Command::Restore { id } => restore_command(DomainsVia::Api(client), id).await,
         Command::Protection { command } => forkrail_cli::protection_cli::run(forkrail_cli::routing_cli::Via::Api(client), command).await,
         Command::Spend { command } => forkrail_cli::spend_cli::run(forkrail_cli::routing_cli::Via::Api(client), command).await,
+        Command::Db { command } => forkrail_cli::databases_cli::run(forkrail_cli::routing_cli::Via::Api(client), command).await,
+        Command::EdgeConfig { command } => forkrail_cli::edge_config_cli::run(forkrail_cli::routing_cli::Via::Api(client), command).await,
+        Command::Files { command } => forkrail_cli::files_cli::run(forkrail_cli::routing_cli::Via::Api(client), command).await,
+        Command::Queues { command } => forkrail_cli::jobs_cli::queues(forkrail_cli::routing_cli::Via::Api(client), command).await,
+        Command::Workflows { command } => forkrail_cli::jobs_cli::workflows(forkrail_cli::routing_cli::Via::Api(client), command).await,
+        Command::Drains { command } => forkrail_cli::drains_cli::run(forkrail_cli::routing_cli::Via::Api(client), command).await,
         Command::Curl { url, args } => forkrail_cli::protection_cli::curl(forkrail_cli::routing_cli::Via::Api(client), &url, &args).await,
         Command::Firewall { command } => forkrail_cli::firewall_cli::run(forkrail_cli::routing_cli::Via::Api(client), command).await,
         Command::Cache { command } => forkrail_cli::purge::run_cli(forkrail_cli::routing_cli::Via::Api(client), command).await,
@@ -1844,7 +1903,13 @@ async fn as_json(client: &api::Client, command: Command) -> Result<()> {
             let query = LogsQuery { project, since: Some(since), until, status, path, host, limit: Some(limit), output: app, search, level, request };
             agent::runtime_logs(client, query).await?
         }
-        _ => bail!("--json isn't answered for this command yet: whoami, ls, inspect, deploy, redeploy, promote, rollback, cancel, env ls and logs are"),
+        Command::Db { command } => forkrail_cli::databases_cli::json(forkrail_cli::routing_cli::Via::Api(client), command).await?,
+        Command::EdgeConfig { command } => forkrail_cli::edge_config_cli::json(forkrail_cli::routing_cli::Via::Api(client), command).await?,
+        Command::Files { command } => forkrail_cli::files_cli::json(forkrail_cli::routing_cli::Via::Api(client), command).await?,
+        Command::Queues { command } => forkrail_cli::jobs_cli::queues_json(forkrail_cli::routing_cli::Via::Api(client), command).await?,
+        Command::Workflows { command } => forkrail_cli::jobs_cli::workflows_json(forkrail_cli::routing_cli::Via::Api(client), command).await?,
+        Command::Drains { command } => forkrail_cli::drains_cli::json(forkrail_cli::routing_cli::Via::Api(client), command).await?,
+        _ => bail!("--json isn't answered for this command yet: whoami, ls, inspect, deploy, redeploy, promote, rollback, cancel, env ls, logs, drains, queues, workflows, db, edge-config and files are"),
     };
     println!("{}", serde_json::to_string_pretty(&answer)?);
     if matches!(answer.get("status").and_then(serde_json::Value::as_str), Some("error" | "canceled")) {
@@ -1866,6 +1931,8 @@ async fn resolve_project_name(ctx: &Ctx, command: &mut Command) -> Result<()> {
         | Command::Sweep { project: Some(p), .. }
         | Command::Usage { project: Some(p), .. } => p,
         Command::Limits { project, .. } | Command::Logs { project, .. } | Command::Stats { project, .. } => project,
+        Command::Queues { command: QueuesCommand::Ls { project } | QueuesCommand::Inspect { project, .. } | QueuesCommand::Resend { project, .. } } => project,
+        Command::Workflows { command: WorkflowsCommand::Ls { project, .. } | WorkflowsCommand::Inspect { project, .. } | WorkflowsCommand::Cancel { project, .. } | WorkflowsCommand::Rerun { project, .. } } => project,
         _ => return Ok(()),
     };
     *slot = forkrail_cli::project::resolve(ctx, slot).await?;
@@ -2347,6 +2414,35 @@ async fn fill_project_settings(ctx: &Ctx) -> Result<()> {
 mod tests {
     use super::*;
 
+    // A command's own option under a global option's name (`--json`, `--aws`, ...) shares that
+    // option's value: the command then crashes (another type) or is answered as the global one.
+    #[test]
+    fn no_command_reuses_a_global_options_name() {
+        use clap::CommandFactory;
+        fn walk(c: &clap::Command, path: &str, globals: &[String], clashes: &mut Vec<String>) {
+            for sc in c.get_subcommands() {
+                let path = format!("{path} {}", sc.get_name());
+                clashes.extend(sc.get_arguments().filter(|a| globals.iter().any(|g| g == a.get_id().as_str())).map(|a| format!("{path} --{}", a.get_id())));
+                walk(sc, &path, globals, clashes);
+            }
+        }
+        let root = Cli::command();
+        let globals: Vec<String> = root.get_arguments().filter(|a| a.is_global_set()).map(|a| a.get_id().to_string()).collect();
+        assert!(globals.iter().any(|g| g == "json"), "{globals:?}");
+        let mut clashes = vec![];
+        walk(&root, "forkrail", &globals, &mut clashes);
+        assert!(clashes.is_empty(), "{clashes:?}");
+
+        // The firewall's own JSON (a rule given whole, the configuration shown) is `--raw`.
+        use forkrail_cli::firewall_cli::{FirewallCommand, RuleCommand};
+        let cli = Cli::try_parse_from(["forkrail", "firewall", "rule", "add", "demo", "--name", "x", "--raw", "{}"]).unwrap();
+        assert!(!cli.json);
+        assert!(matches!(cli.command, Command::Firewall { command: FirewallCommand::Rule { command: RuleCommand::Add { raw: Some(r), .. } } } if r == "{}"));
+        let cli = Cli::try_parse_from(["forkrail", "firewall", "show", "demo", "--raw"]).unwrap();
+        assert!(!cli.json);
+        assert!(matches!(cli.command, Command::Firewall { command: FirewallCommand::Show { raw: true, .. } }));
+    }
+
     #[test]
     fn git_workspace_requires_a_root() {
         let parse = |args: &[&str]| Cli::try_parse_from([&["forkrail", "git", "connect", "shop", "acme/mono"], args].concat());
@@ -2527,5 +2623,25 @@ mod tests {
         assert_eq!(regions(&["--regions", "us-east-1, eu-central-1"]), Some(Some(vec!["us-east-1".to_owned(), "eu-central-1".to_owned()])));
         assert_eq!(regions(&["--regions", "default"]), Some(None));
         assert_eq!(regions(&[]), None);
+    }
+
+    // `--json` is the global option, and no firewall command is answered through it: the default
+    // rules, groups and limits as JSON are `--raw`.
+    #[test]
+    fn firewall_json_is_raw() {
+        use forkrail_cli::firewall_cli::{DefaultsCommand, FirewallCommand, GroupCommand};
+        let parse = |args: &str| {
+            let cli = Cli::try_parse_from(["forkrail", "firewall"].into_iter().chain(args.split(' '))).unwrap();
+            assert!(!cli.json, "{args}");
+            match cli.command {
+                Command::Firewall { command } => command,
+                _ => panic!("not firewall"),
+            }
+        };
+        assert!(matches!(parse("limits --project shop --raw"), FirewallCommand::Limits { raw: true, .. }));
+        assert!(matches!(parse("defaults ls shop --raw"), FirewallCommand::Defaults { command: DefaultsCommand::Ls { raw: true, .. } }));
+        assert!(matches!(parse("defaults on shop --raw"), FirewallCommand::Defaults { command: DefaultsCommand::On { rule: None, raw: true, .. } }));
+        assert!(matches!(parse("defaults off shop env_files --raw"), FirewallCommand::Defaults { command: DefaultsCommand::Off { rule: Some(_), raw: true, .. } }));
+        assert!(matches!(parse("group ls shop --raw"), FirewallCommand::Group { command: GroupCommand::Ls { raw: true, .. } }));
     }
 }

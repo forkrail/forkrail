@@ -57,6 +57,18 @@ pub struct Routes {
     /// says so), so a router never pauses what an older table didn't ask it to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend: Option<InstallSpend>,
+    /// Edge Config stores by id (`crate::edge_config`): the version in force and who may read it
+    /// from outside. Routers from before it ignore it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub edge_configs: BTreeMap<String, crate::edge_config::StoreRef>,
+    /// Files stores by id (`crate::files`): who may read their files, their tokens, a person's
+    /// pause. Routers from before it ignore it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, crate::files::StoreRef>,
+    /// The host Files and Edge Config's outside reads are answered at (`files::storage_host`),
+    /// set when the install's first store is made. None: the routers answer neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_host: Option<String>,
     /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
     #[serde(flatten)]
     pub unknown: crate::unknown::Unknown,
@@ -184,6 +196,10 @@ pub const SHIELD_DEFAULTS: ShieldLimits = ShieldLimits { connections: Some(256),
 pub const SHIELD_CONNECTIONS: std::ops::RangeInclusive<u32> = 16..=65_536;
 pub const SHIELD_REQUESTS: std::ops::RangeInclusive<u32> = 100..=1_000_000;
 pub const SHIELD_BLOCK_S: std::ops::RangeInclusive<u32> = 60..=86_400;
+/// The most a project may set as its own (`ProjectRouting::shield`): at accept an address may
+/// hold as many connections as the most any project allows, so a project's own can't open the
+/// install much wider than that.
+pub const PROJECT_SHIELD_MAX: ShieldLimits = ShieldLimits { connections: Some(4_096), requests: Some(200_000), block_s: None };
 
 impl ShieldLimits {
     pub fn is_empty(&self) -> bool {
@@ -198,6 +214,19 @@ impl ShieldLimits {
         check(self.connections, &SHIELD_CONNECTIONS, "connections per address")?;
         check(self.requests, &SHIELD_REQUESTS, "requests per address in 10 seconds")?;
         check(self.block_s, &SHIELD_BLOCK_S, "block seconds")
+    }
+
+    /// Check a project's own against `PROJECT_SHIELD_MAX` too.
+    pub fn validate_project(&self) -> Result<(), String> {
+        self.validate()?;
+        let over = |v: Option<u32>, max: Option<u32>| v.zip(max).is_some_and(|(v, m)| v > m);
+        if over(self.connections, PROJECT_SHIELD_MAX.connections) {
+            return Err(format!("at most {} connections per address", PROJECT_SHIELD_MAX.connections.unwrap_or_default()));
+        }
+        if over(self.requests, PROJECT_SHIELD_MAX.requests) {
+            return Err(format!("at most {} requests per address in 10 seconds", PROJECT_SHIELD_MAX.requests.unwrap_or_default()));
+        }
+        Ok(())
     }
 }
 
@@ -316,6 +345,27 @@ pub struct ProjectRouting {
     /// from before it ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analytics: Option<WebAnalytics>,
+    /// The Edge Config stores its functions read (`crate::edge_config`), by id, at most
+    /// `edge_config::MAX_PER_PROJECT`: each is in `Routes::edge_configs`. Routers from before it
+    /// ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_configs: Vec<String>,
+    /// Its default firewall rules (`crate::default_rules`): the list, with the rules it turned off
+    /// and the opt-in ones it turned on. None: off, as for a project from before them (a project
+    /// gets them with its first deployment). The routers deny what the rules in force match, after
+    /// the project's own firewall. Routers from before them ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_rules: Option<crate::default_rules::DefaultRules>,
+    /// Its own limits on each address (Firewall → DDoS), in place of the install's for its hosts,
+    /// within `PROJECT_SHIELD_MAX`; each one it leaves unset is the install's. The routers count an
+    /// address's requests to it apart from its requests to every other project (the router's
+    /// `project_shield.rs`). None: the install's. Routers from before it ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shield: Option<ShieldLimits>,
+    /// Its drains (`crate::drains`), where the routers send its logs or Web Analytics events.
+    /// Routers from before them keep them as they are and send nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drains: Vec<crate::drains::Drain>,
     /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
     #[serde(flatten)]
     pub unknown: crate::unknown::Unknown,
@@ -394,7 +444,19 @@ impl<'de> Deserialize<'de> for KeepWarm {
 
 impl ProjectRouting {
     pub fn is_empty(&self) -> bool {
-        !self.has_rules() && self.protection.is_none() && self.firewall.is_none() && self.mitigations.is_empty() && self.skew.is_none() && self.purges.is_empty() && self.keep_warm.is_none() && self.spend.is_none() && self.analytics.is_none()
+        !self.has_rules()
+            && self.protection.is_none()
+            && self.firewall.is_none()
+            && self.mitigations.is_empty()
+            && self.skew.is_none()
+            && self.purges.is_empty()
+            && self.keep_warm.is_none()
+            && self.spend.is_none()
+            && self.analytics.is_none()
+            && self.default_rules.is_none()
+            && self.shield.is_none()
+            && self.drains.is_empty()
+            && self.edge_configs.is_empty()
     }
 
     /// Whether it has redirects or rules to run on its requests.
@@ -620,6 +682,11 @@ pub struct Deployment {
     /// `crate::schedules`). Routers from before them ignore them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<crate::schedules::Schedule>,
+    /// Its queue consumers (`experimentalTriggers` of type `queue/v2beta`): routes a router posts
+    /// the deployment's queue messages to (see `crate::queue`). Routers from before them ignore
+    /// them, and answer the app's queue calls with an error.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queues: Vec<crate::queue::Consumer>,
     /// When it was created (Unix seconds), for skew protection's maximum age. Entries from before
     /// it have none and are never pinned to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -784,6 +851,11 @@ impl Routes {
                     return Err(format!("deployment {id}: bad or repeated schedule {:?}", s.key));
                 }
             }
+            for c in &deployment.queues {
+                if !c.path.starts_with('/') || c.path.starts_with("//") || c.path.contains(['?', '#', '\\']) {
+                    return Err(format!("deployment {id}: queue consumer path {:?} isn't a path", c.path));
+                }
+            }
             if deployment.region.as_deref() == Some("") {
                 return Err(format!("deployment {id}: region is empty"));
             }
@@ -847,7 +919,13 @@ impl Routes {
                 return Err(format!("project {project}: keep_warm is at most {KEEP_WARM_MAX}"));
             }
             if routing.mitigations.limits.is_some() {
-                return Err(format!("project {project}: the system mitigations' limits are the install's, not a project's"));
+                return Err(format!("project {project}: the system mitigations' limits are the install's; a project's own are its `shield`"));
+            }
+            if let Some(limits) = &routing.shield {
+                limits.validate_project().map_err(|e| format!("project {project}: {e}"))?;
+            }
+            if let Some(choices) = &routing.default_rules {
+                choices.validate().map_err(|e| format!("project {project}: {e}"))?;
             }
         }
         self.mitigations.validate()?;
@@ -1002,6 +1080,7 @@ mod tests {
             rules: None,
             images: None,
             schedules: Vec::new(),
+            queues: Vec::new(),
             created: None,
             skew_id: None,
             next: None,
@@ -1217,6 +1296,16 @@ mod tests {
         routes.hosts.clear();
         routes.deployments.insert("has.dot".into(), deployment("p", "1"));
         assert!(routes.validate().is_err());
+
+        // A queue consumer's route is a path on the deployment's own host, never a URL.
+        routes.deployments.remove("has.dot");
+        let consumer = |path: &str| crate::queue::Consumer { path: path.into(), group: "g".into(), topic: "t".into(), file: String::new(), retry_after_s: None, initial_delay_s: None, max_deliveries: None, max_concurrency: None };
+        routes.deployments.get_mut("ok").unwrap().queues = vec![consumer("/api/queue")];
+        assert!(routes.validate().is_ok());
+        for bad in ["http://other.test/x", "//other.test/x", "api/queue", "/a?b=1", "/a#b", "/a\\b", ""] {
+            routes.deployments.get_mut("ok").unwrap().queues = vec![consumer(bad)];
+            assert!(routes.validate().unwrap_err().contains("queue consumer path"), "{bad}");
+        }
     }
 
     #[test]
@@ -1359,6 +1448,23 @@ mod tests {
         routes.mitigations.limits = None;
         routes.projects.entry("shop".into()).or_default().mitigations.limits = Some(ShieldLimits { connections: Some(512), ..ShieldLimits::default() });
         assert!(routes.validate().unwrap_err().contains("install's"));
+        // A project's own are its `shield`, within the most a project may set.
+        let shop = routes.projects.get_mut("shop").unwrap();
+        shop.mitigations.limits = None;
+        shop.shield = Some(ShieldLimits { connections: Some(512), requests: Some(50_000), block_s: Some(120) });
+        assert!(routes.validate().is_ok());
+        routes.projects.get_mut("shop").unwrap().shield = Some(ShieldLimits { requests: Some(500_000), ..ShieldLimits::default() });
+        assert!(routes.validate().unwrap_err().contains("at most 200000 requests"));
+        routes.projects.get_mut("shop").unwrap().shield = Some(ShieldLimits { connections: Some(8), ..ShieldLimits::default() });
+        assert!(routes.validate().unwrap_err().contains("connections per address"));
+        routes.projects.get_mut("shop").unwrap().shield = None;
+        // A project's default rules: a few changes, each a short id.
+        let mut choices = crate::default_rules::DefaultRules::default();
+        choices.off = (0..65).map(|i| format!("r{i}")).collect();
+        routes.projects.get_mut("shop").unwrap().default_rules = Some(choices);
+        assert!(routes.validate().unwrap_err().contains("default_rules"));
+        routes.projects.get_mut("shop").unwrap().default_rules = None;
+        assert!(routes.projects["shop"].is_empty());
         // A table from before limits reads as it did.
         let old: Routes = serde_json::from_str(r#"{"mitigations": {"paused_until": 5}}"#).unwrap();
         assert!(old.mitigations.limits.is_none());

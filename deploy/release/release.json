@@ -1,14 +1,15 @@
 {
   "monthly_usd": 55,
-  "min_cli": "0.2.0",
+  "min_cli": "0.3.0",
   "notes": [
-    "Upgrades: press Upgrade in Settings > Updates, or run forkrail upgrade in a terminal, and Go back to the release before if you need to.",
-    "Faster Node cold starts: smaller packages, and a code cache and module pack made at deploy for production.",
-    "Next.js 16.5 runs on forkrail's own server, with partial prerendering. Next.js is out of beta.",
-    "Security: visitors can't send forkrail's own headers, apps can't set cookies for the dashboard or other apps, HTTPS answers say HTTPS only, and the image optimizer can't be stalled.",
-    "Builds: Bun 1.4.5, Vercel's lockfile order, a compiler for packages with no arm64 binary, monorepo workspaces, and a paused project builds nothing on a push.",
-    "An app that can't start answers 500 at once and says why in its logs, instead of waiting 15 seconds for a 503.",
-    "Spend counts only what the install pays for, and forkrail logs and forkrail usage work from your own computer.",
-    "After upgrading, redeploy each production app once: a deployment keeps the runtime it was made with, so older ones don't get this release's protections."
+    "WebSockets: functions take them as on Vercel, so ws, Socket.IO, Hono, upgradeWebSocket() and FastAPI work unchanged.",
+    "Storage: Files for @vercel/blob, on your own S3, and Edge Config for @vercel/edge-config, both packages unchanged.",
+    "Databases: Postgres, Redis and SQLite made in your own Neon, Supabase, Prisma, Upstash or Turso account, or any you already run, connected to projects in a click.",
+    "Queues and workflows: @vercel/queue and the Workflow SDK run unchanged, with a Workflows page for runs and messages.",
+    "Drains: send a project's logs or Web Analytics events to your own HTTPS endpoint, in Vercel's format.",
+    "Firewall: default rules for new projects, rule groups, and DDoS limits per project. A new CDN page shows what the cache does.",
+    "Fixes: long downloads are more reliable, and a build with nothing to serve fails instead of publishing its source folder.",
+    "After upgrading, update the CLI on every computer that deploys with AWS credentials: this release needs CLI 0.3.0.",
+    "Then deploy each app once more: WebSockets, queues and all of the download fix need a new deployment."
   ]
 }

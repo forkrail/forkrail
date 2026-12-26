@@ -53,7 +53,7 @@ pub fn at_build(setting: Option<&SkewProtection>, project: Option<&Project>) -> 
 }
 
 /// A project that has never had a deployment ready (a failed first build doesn't count).
-fn is_new(project: Option<&Project>) -> bool {
+pub(crate) fn is_new(project: Option<&Project>) -> bool {
     project.is_none_or(|p| !p.deployments.iter().any(|d| d.status == Status::Ready))
 }
 

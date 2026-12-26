@@ -72,6 +72,30 @@ pub const FIELDS: [&str; 12] = [
     "origin-fbl",
 ];
 
+/// The deployment the spend ledger counts a project's requests and bytes under when CloudFront
+/// answered them alone, from its copy or with a redirect or an error: what the routers' request
+/// logs never see. No deployment has this id (theirs are hex).
+pub const EDGE_ANSWERED: &str = "edge";
+
+/// The same with `time-to-first-byte` (the list's number 4), which `edge-stream.sh config` adds
+/// since 2026-12-22 for the dashboard's CDN tab. Lines of either configuration are read, so the
+/// routers that read them can be released before the configuration changes.
+pub const FIELDS_TTFB: [&str; 13] = [
+    "timestamp",
+    "time-to-first-byte",
+    "sc-status",
+    "sc-bytes",
+    "cs-protocol",
+    "cs-host",
+    "cs-bytes",
+    "x-edge-location",
+    "x-edge-response-result-type",
+    "x-edge-result-type",
+    "x-edge-detailed-result-type",
+    "c-country",
+    "origin-fbl",
+];
+
 /// Where the lease is kept in the install's bucket: beside the ledgers the routers publish, which
 /// their role may already write.
 pub const LEASE_KEY: &str = "state/spend/edge-stream.json";
@@ -101,7 +125,7 @@ pub enum Answer {
 }
 
 /// One request, from its log line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Line<'a> {
     /// The `Host` the viewer asked for, as sent.
     pub host: &'a str,
@@ -110,11 +134,21 @@ pub struct Line<'a> {
     /// The viewer's country (ISO 3166-1 alpha-2), if CloudFront knew it.
     pub country: Option<&'a str>,
     pub answer: Answer,
+    /// When CloudFront had it (Unix seconds, to the millisecond), and the status it answered.
+    pub time: f64,
+    pub status: u16,
+    /// The edge location that answered (`IAD89-P1`: the airport code first), and how
+    /// (`x-edge-response-result-type`: `Hit`, `Miss`, `RefreshHit`, `Redirect`, `Error`, ...).
+    pub location: &'a str,
+    pub result: &'a str,
+    /// From the request to the answer's first byte at the edge, in ms; only from a configuration
+    /// with `FIELDS_TTFB`.
+    pub ttfb_ms: Option<f64>,
 }
 
-/// A log line's request; None for a line that doesn't have exactly `FIELDS`.
+/// A log line's request; None for a line that doesn't have exactly `FIELDS` or `FIELDS_TTFB`.
 pub fn parse(line: &str) -> Option<Line<'_>> {
-    let mut fields = [""; FIELDS.len()];
+    let mut fields = [""; FIELDS_TTFB.len()];
     let mut n = 0;
     for field in line.trim_end_matches(['\n', '\r']).split('\t') {
         if n == fields.len() {
@@ -123,14 +157,21 @@ pub fn parse(line: &str) -> Option<Line<'_>> {
         fields[n] = field;
         n += 1;
     }
-    if n != fields.len() {
-        return None;
-    }
-    let [_timestamp, _status, sent, _protocol, host, _received, _location, response, _result, detailed, country, origin_fbl] = fields;
+    let names: &[&str] = match n {
+        n if n == FIELDS.len() => &FIELDS,
+        n if n == FIELDS_TTFB.len() => &FIELDS_TTFB,
+        _ => return None,
+    };
+    let field = |name: &str| -> &str { names.iter().position(|f| *f == name).map_or("-", |i| fields[i]) };
+    let (status, sent, host, location, response, detailed, country) =
+        (field("sc-status"), field("sc-bytes"), field("cs-host"), field("x-edge-location"), field("x-edge-response-result-type"), field("x-edge-detailed-result-type"), field("c-country"));
     // A status that isn't one, or a size that isn't a number, is some other file's line.
     let sent = if sent == "-" { 0 } else { sent.parse().ok()? };
+    let status = if status == "-" { 0 } else { status.parse().ok()? };
     let country = (country.len() == 2 && country.bytes().all(|b| b.is_ascii_alphabetic())).then_some(country);
-    Some(Line { host, sent, country, answer: answer(response, detailed, origin_fbl) })
+    let time = field("timestamp").parse::<f64>().ok().filter(|t| t.is_finite()).unwrap_or(0.0);
+    let ttfb_ms = field("time-to-first-byte").parse::<f64>().ok().filter(|s| s.is_finite() && *s >= 0.0).map(|s| s * 1000.0);
+    Some(Line { host, sent, country, answer: answer(response, detailed, field("origin-fbl")), time, status, location, result: response, ttfb_ms })
 }
 
 /// Whether a router saw the request. `origin_fbl` is how long the origin took to begin its
@@ -162,7 +203,7 @@ const ORIGIN_SAW: [&str; 10] = [
 ];
 
 /// A viewer's `Host` as the routing table has hosts: lower case, no port, no last dot.
-fn host_of(sent: &str) -> String {
+pub(crate) fn host_of(sent: &str) -> String {
     let host = sent.rsplit_once(':').filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).map_or(sent, |(h, _)| h);
     host.trim_end_matches('.').to_ascii_lowercase()
 }
@@ -219,7 +260,9 @@ pub fn charge(ledger: &Ledger, project_of: &dyn Fn(&str) -> Option<String>, text
         if line.answer == Answer::Router {
             continue;
         }
-        let owner = project_of(&host_of(line.host)).map_or_else(|| install.clone(), |project| Owner::new(&project, "", &region));
+        // Under a deployment of its own name, so the dashboard's CDN page counts what no router's
+        // request log has, apart from the CloudFront requests a router served.
+        let owner = project_of(&host_of(line.host)).map_or_else(|| install.clone(), |project| Owner::new(&project, EDGE_ANSWERED, &region));
         let zone = line.country.and_then(Zone::of_country);
         ledger.add(&owner, Meter::EdgeBytes, zone, scale.bytes(line.sent));
         if line.answer == Answer::Edge {
@@ -228,6 +271,30 @@ pub fn charge(ledger: &Ledger, project_of: &dyn Fn(&str) -> Option<String>, text
             ledger.add(&owner, Meter::EdgeRequests, zone, requests);
             ledger.add(&owner, Meter::EdgeFunctions, None, requests);
         }
+    }
+}
+
+/// Every request a line stands for, as a row of `forkrail.edge_requests` (`JSONEachRow`), for
+/// the dashboard's CDN tab: where each was answered and how, with the edge's time to first byte.
+/// One row a line, `requests` the lines it stands for (sampling: [`Scale`]). A host no project
+/// has is left out.
+pub fn rows(project_of: &dyn Fn(&str) -> Option<String>, text: &str, scale: &mut Scale, out: &mut Vec<u8>) {
+    use std::io::Write as _;
+    for raw in text.split('\n').filter(|l| !l.trim().is_empty()) {
+        let Some(line) = parse(raw) else { continue };
+        let Some(project) = project_of(&host_of(line.host)) else { continue };
+        let requests = scale.requests();
+        let country = line.country.unwrap_or("");
+        let ttfb = line.ttfb_ms.map_or_else(|| "null".to_owned(), |ms| format!("{ms:.1}"));
+        let _ = write!(out, "{{\"time\":{:.3},\"project\":", line.time);
+        let _ = serde_json::to_writer(&mut *out, &project);
+        let _ = write!(out, ",\"location\":");
+        let _ = serde_json::to_writer(&mut *out, line.location);
+        let _ = write!(out, ",\"result\":");
+        let _ = serde_json::to_writer(&mut *out, line.result);
+        let _ = write!(out, ",\"status\":{},\"ttfb_ms\":{ttfb},\"bytes\":{},\"country\":", line.status, line.sent);
+        let _ = serde_json::to_writer(&mut *out, country);
+        let _ = writeln!(out, ",\"requests\":{requests}}}");
     }
 }
 
@@ -426,6 +493,7 @@ pub async fn run(config: Config, registry: Arc<Registry>, s3: aws_sdk_s3::Client
 async fn hold(config: &Config, reader: &Reader, registry: &Arc<Registry>, ledger: &Arc<Ledger>, s3: &aws_sdk_s3::Client, bucket: &str, mut lease: Lease, mut etag: String) -> String {
     let project_of = |host: &str| registry.project_of(host).map(|(project, _)| project);
     let mut scale = Scale::new(config.sample);
+    let mut row_scale = Scale::new(config.sample);
     // Each open shard's place; a shard read to its end (the stream was resized) isn't read again.
     let mut places: BTreeMap<String, String> = BTreeMap::new();
     let mut ended: BTreeSet<String> = BTreeSet::new();
@@ -458,7 +526,13 @@ async fn hold(config: &Config, reader: &Reader, registry: &Arc<Registry>, ledger
             match reader.kinesis.get_records().shard_iterator(&place).limit(RECORDS).send().await {
                 Ok(out) => {
                     for record in out.records() {
-                        charge(ledger, &project_of, &String::from_utf8_lossy(record.data().as_ref()), &mut scale, &mut tally);
+                        let text = String::from_utf8_lossy(record.data().as_ref());
+                        charge(ledger, &project_of, &text, &mut scale, &mut tally);
+                        if let Some(sink) = crate::sink::get() {
+                            let mut out = Vec::with_capacity(text.len());
+                            rows(&project_of, &text, &mut row_scale, &mut out);
+                            sink.edge_rows(&out);
+                        }
                         lease.shards.insert(shard.clone(), record.sequence_number().to_owned());
                     }
                     lease.behind_ms = out.millis_behind_latest().unwrap_or(0);
@@ -494,7 +568,7 @@ async fn hold(config: &Config, reader: &Reader, registry: &Arc<Registry>, ledger
         lease.bad += tally.bad;
         if lease.bad > said_bad && (said_bad == 0 || lease.bad >= said_bad * 10) {
             said_bad = lease.bad;
-            warn!(lines = lease.bad, "edge stream: lines without the {} fields this reads; each is counted as a request of the install's at the dearest price. Set the log configuration's fields again (deploy/aws/edge-stream.sh config)", FIELDS.len());
+            warn!(lines = lease.bad, "edge stream: lines without the {} or {} fields this reads; each is counted as a request of the install's at the dearest price. Set the log configuration's fields again (deploy/aws/edge-stream.sh config)", FIELDS.len(), FIELDS_TTFB.len());
         }
         if written.elapsed() >= RENEW_EVERY {
             let now = unix_now();
@@ -538,12 +612,18 @@ mod tests {
     #[test]
     fn a_line_is_read_by_its_fields() {
         let text = line("A.Example.com", 5120, "Hit", "Hit", "DE", "-");
-        assert_eq!(parse(&text), Some(Line { host: "A.Example.com", sent: 5120, country: Some("DE"), answer: Answer::Edge }));
+        let read = Line { host: "A.Example.com", sent: 5120, country: Some("DE"), answer: Answer::Edge, time: 1796980000.123, status: 200, location: "FRA56-P4", result: "Hit", ttfb_ms: None };
+        assert_eq!(parse(&text), Some(read.clone()));
+        // With the edge's time to first byte (seconds) after the time: the same, and that in ms.
+        let timed = text.replacen("\t200\t", "\t0.004\t200\t", 1);
+        assert_eq!(parse(&timed), Some(Line { ttfb_ms: Some(4.0), ..read.clone() }));
+        assert_eq!(parse(&text.replacen("\t200\t", "\t-\t200\t", 1)), Some(read));
         // No country, no size: still a request.
         let text = line("a.example.com", 0, "Redirect", "Redirect", "-", "-").replace("\t0\thttps", "\t-\thttps");
-        assert_eq!(parse(&text), Some(Line { host: "a.example.com", sent: 0, country: None, answer: Answer::Edge }));
-        // One field more or fewer is another configuration's line.
-        assert_eq!(parse(&format!("{}\textra", text.trim_end())), None);
+        let parsed = parse(&text).unwrap();
+        assert_eq!((parsed.host, parsed.sent, parsed.country, parsed.answer, parsed.result), ("a.example.com", 0, None, Answer::Edge, "Redirect"));
+        // A field more than either configuration's, or fewer, is another configuration's line.
+        assert_eq!(parse(&format!("{}\textra\tmore", text.trim_end())), None);
         assert_eq!(parse("1796980000.123\t200\t512"), None);
         assert_eq!(parse(""), None);
         assert_eq!(parse(&text.replace("\t-\thttps", "\tmany\thttps")), None);
@@ -594,6 +674,8 @@ mod tests {
         assert_eq!((quantity(&rows, "a", Meter::EdgeRequests), quantity(&rows, "a", Meter::EdgeFunctions), quantity(&rows, "a", Meter::EdgeBytes)), (2, 2, 30_700));
         assert_eq!((quantity(&rows, "b", Meter::EdgeRequests), quantity(&rows, "b", Meter::EdgeFunctions), quantity(&rows, "b", Meter::EdgeBytes)), (0, 0, 40_000));
         assert_eq!((quantity(&rows, "", Meter::EdgeRequests), quantity(&rows, "", Meter::EdgeBytes), quantity(&rows, "", Meter::EdgeLogLines)), (1, 900, 5));
+        // A project's rows are under the deployment the CDN page counts the edge's own answers by.
+        assert!(rows.iter().filter(|r| !r.project.is_empty()).all(|r| &*r.deployment == EDGE_ANSWERED));
         // Priced by the viewer's zone, and the unknown viewer's at the dearest.
         let a = rows.iter().find(|r| &*r.project == "a" && r.meter == Meter::EdgeBytes).unwrap();
         assert_eq!(a.cost, prices::cost(Meter::EdgeBytes, "us-east-1", Some(Zone::IN), 30_000) + prices::cost(Meter::EdgeBytes, "us-east-1", Some(Zone::IN), 700));
@@ -601,6 +683,31 @@ mod tests {
         assert_eq!(install.cost, prices::cost(Meter::EdgeRequests, "us-east-1", None, 1));
         // Nothing as origin bytes or the routers' own traffic: no router carried these.
         assert_eq!(quantity(&rows, "a", Meter::EdgeOriginBytes) + quantity(&rows, "a", Meter::EgressBytes), 0);
+    }
+
+    #[test]
+    fn each_line_of_a_project_is_a_row() {
+        let text = [
+            line("a.example.com", 30_000, "Hit", "Hit", "IN", "-").replacen("\t200\t", "\t0.002\t200\t", 1),
+            line("b.example.com:443", 90_000, "Miss", "Miss", "-", "0.120"),
+            line("unknown.example.net", 900, "Error", "InvalidRequest", "-", "-"),
+            "not a line\n".to_owned(),
+        ]
+        .concat();
+        let mut out = Vec::new();
+        rows(&projects, &text, &mut Scale::new(100), &mut out);
+        let got: Vec<serde_json::Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(
+            got,
+            vec![
+                serde_json::json!({"time": 1796980000.123, "project": "a", "location": "FRA56-P4", "result": "Hit", "status": 200, "ttfb_ms": 2.0, "bytes": 30000, "country": "IN", "requests": 1}),
+                serde_json::json!({"time": 1796980000.123, "project": "b", "location": "FRA56-P4", "result": "Miss", "status": 200, "ttfb_ms": null, "bytes": 90000, "country": "", "requests": 1}),
+            ]
+        );
+        // Sampled: each row stands for its share.
+        let mut out = Vec::new();
+        rows(&projects, &line("a.example.com", 1, "Hit", "Hit", "US", "-"), &mut Scale::new(25), &mut out);
+        assert!(String::from_utf8(out).unwrap().contains("\"requests\":4}"));
     }
 
     #[test]

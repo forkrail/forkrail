@@ -187,6 +187,14 @@ pub fn installed(dir: &Path) -> Result<(String, Version)> {
     if dir.ancestors().any(|folder| folder.join(".pnp.cjs").is_file() || folder.join(".pnp.loader.mjs").is_file()) {
         bail!("{NAME} with Yarn Plug'n'Play isn't supported: Next's standalone server is traced from node_modules. Set `nodeLinker: node-modules` in .yarnrc.yml");
     }
+    // A workspace's top folder, told it's a Next project (vercel.json's `framework`): the app is in
+    // one below. A folder that asks for Next itself had an install that didn't bring it.
+    let package: Option<Value> = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let asks = ["dependencies", "devDependencies"].iter().any(|k| package.as_ref().and_then(|p| p.get(k)).and_then(|d| d.get("next")).is_some());
+    let apps: Vec<_> = if asks { Vec::new() } else { crate::framework::apps_below(dir).into_iter().filter(|(_, name)| *name == NAME).collect() };
+    if !apps.is_empty() {
+        bail!("Next.js isn't installed in this folder, which holds {}. {}", crate::framework::describe_apps(&apps), crate::framework::choose_app(&apps));
+    }
     bail!("Next.js isn't installed: no node_modules/next in {} or above it (did the install command run?)", dir.display())
 }
 
@@ -745,6 +753,22 @@ pub fn find_dist(dir: &Path, named: &str) -> Option<PathBuf> {
     None
 }
 
+/// How deep `deeper_dist` looks: `packages/sites/web/dist/.next`.
+const DEEPEST: usize = 5;
+
+/// A dist folder deeper in the project than `find_dist` goes, only to be named in an error.
+fn deeper_dist(dir: &Path, depth: usize) -> Option<PathBuf> {
+    if dir.join("required-server-files.json").is_file() && dir.join("BUILD_ID").is_file() {
+        return Some(dir.to_path_buf());
+    }
+    if depth == 0 {
+        return None;
+    }
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !matches!(e.file_name().to_str(), Some("node_modules" | ".git" | "standalone" | "public"))).map(|e| e.path()).collect();
+    dirs.sort();
+    dirs.iter().find_map(|d| deeper_dist(d, depth - 1))
+}
+
 /// The build's output is there: a standalone server, or a finished static export (deployed as a
 /// static site, next_export.rs).
 pub fn check(dir: &Path, named: &str) -> Result<()> {
@@ -758,6 +782,11 @@ pub fn check(dir: &Path, named: &str) -> Result<()> {
 
 fn read_dist(dir: &Path, named: &str) -> Result<Dist> {
     let Some(dist) = find_dist(dir, named) else {
+        // A workspace built from its top leaves it further down than the search goes.
+        if let Some(deep) = deeper_dist(dir, DEEPEST) {
+            let at = deep.strip_prefix(dir).unwrap_or(&deep).to_string_lossy().replace('\\', "/");
+            bail!("the build left no {NAME} output where it's looked for, but there's one in {at}: set `outputDirectory` to \"{at}\" in vercel.json, or the project's root directory to the app's folder");
+        }
         bail!("the build left no {NAME} output in {} (no .next/BUILD_ID): the build command must run `next build`", dir.display());
     };
     let name = dist.strip_prefix(dir).unwrap_or(&dist).to_string_lossy().replace('\\', "/");
@@ -3225,8 +3254,25 @@ mod tests {
         std::fs::create_dir_all(nx.path().join("dist/apps/web")).unwrap();
         std::fs::rename(nx.path().join(".next"), nx.path().join("dist/apps/web/.next")).unwrap();
         assert_eq!(find_dist(nx.path(), DIST), None);
+        // Without the name, the error says where it is.
+        let message = check(nx.path(), DIST).unwrap_err().to_string();
+        assert!(message.contains("there's one in dist/apps/web/.next: set `outputDirectory` to \"dist/apps/web/.next\""), "{message}");
         assert_eq!(find_dist(nx.path(), "dist/apps/web/.next"), Some(nx.path().join("dist/apps/web/.next")));
         assert_eq!(read_dist(nx.path(), "dist/apps/web/.next").unwrap().name, "dist/apps/web/.next");
+    }
+
+    #[test]
+    fn a_workspaces_top_without_next_names_its_next_app() {
+        let top = project("next-top");
+        std::fs::create_dir_all(top.path().join("apps/web")).unwrap();
+        std::fs::write(top.path().join("package.json"), r#"{"workspaces": ["apps/*"]}"#).unwrap();
+        std::fs::write(top.path().join("apps/web/package.json"), r#"{"dependencies": {"next": "16.4.5"}}"#).unwrap();
+        let message = installed(top.path()).unwrap_err().to_string();
+        assert!(message.contains("holds a Next.js app in apps/web") && message.contains("root directory"), "{message}");
+        // A Next project whose install didn't bring Next: that's what to say, whatever is below.
+        std::fs::write(top.path().join("package.json"), r#"{"dependencies": {"next": "16.4.5"}}"#).unwrap();
+        let message = installed(top.path()).unwrap_err().to_string();
+        assert!(message.contains("did the install command run?"), "{message}");
     }
 
     #[test]

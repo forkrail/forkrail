@@ -408,6 +408,9 @@ async fn watch(client: &Client, started: &Started, progress: &Progress, producti
             progress.ended(true, ended);
             progress.ready(&started.project, standing.target, &standing.urls);
             progress::print_urls(&standing.urls);
+            if standing.target == Some(Target::Production) && !progress::went_live(&started.project, &standing.urls) {
+                progress.say(&format!("   {}", deploy::not_live_note(&started.project, id)));
+            }
             if standing.target == Some(Target::Preview)
                 && let Ok(list) = client.get::<Deployments>(&format!("projects/{}/deployments", started.project)).await
             {

@@ -147,6 +147,8 @@ pub struct Target {
     pub protection: Option<Guard>,
     /// A Next.js deployment's shape and config (N3, `proxy/nextjs.rs`).
     pub next: Option<forkrail_common::routes::NextRef>,
+    /// Its queue consumers' routes (`queue.rs`): only deliveries reach them, as on Vercel.
+    pub consumer_paths: Vec<String>,
 }
 
 impl Target {
@@ -163,7 +165,17 @@ impl Target {
             project_routing: Arc::default(),
             protection: None,
             next: None,
+            consumer_paths: Vec::new(),
         }
+    }
+
+    /// Whether `path` (as the function would get it) is one of its queue consumers' routes.
+    pub fn is_consumer(&self, path: &str) -> bool {
+        let path = match path.trim_end_matches('/') {
+            "" => "/",
+            trimmed => trimmed,
+        };
+        self.consumer_paths.iter().any(|p| p == path)
     }
 
     /// Whether anything routes its requests before its function.
@@ -286,6 +298,11 @@ impl Registry {
         self.shield.subscribe()
     }
 
+    /// The routing table as it is now.
+    pub fn current_routes(&self) -> Arc<Routes> {
+        self.inner.lock().unwrap().routes.clone()
+    }
+
     /// The table's purges of the response cache by project, as the table changes.
     pub fn table_purges(&self) -> watch::Receiver<Arc<BTreeMap<String, Vec<forkrail_common::purge::Purge>>>> {
         self.purges.subscribe()
@@ -354,6 +371,44 @@ impl Registry {
             schedule,
             max_duration: Duration::from_secs(deployment.max_duration_s),
         })
+    }
+
+    /// Where `project`'s deployment `deployment` takes queue deliveries (`queue.rs`): its own host,
+    /// `<project>-<deployment>.<base>`, while the table still has it, and its consumers.
+    pub fn queue_target(&self, project: &str, deployment: &str) -> Option<crate::queue::QueueTarget> {
+        let host = format!("{project}-{deployment}.{}", self.base_domain.as_deref()?);
+        let inner = self.inner.lock().unwrap();
+        let entry = inner.routes.deployments.get(deployment)?;
+        if entry.project != project || !entry.has_function() || inner.routes.hosts.get(&host).map(String::as_str) != Some(deployment) {
+            return None;
+        }
+        Some(crate::queue::QueueTarget {
+            host,
+            consumers: entry.queues.clone(),
+            max_duration: Duration::from_secs(entry.max_duration_s),
+        })
+    }
+
+    /// Whether any deployment in the table takes queue deliveries. While none does, there is
+    /// nothing to deliver, and the router polls nothing (`Queues::poll`): an install whose apps
+    /// use no queue pays nothing for them.
+    pub fn takes_deliveries(&self) -> bool {
+        self.inner.lock().unwrap().routes.deployments.values().any(|d| !d.queues.is_empty())
+    }
+
+    /// The project and environment (what it was built as) of `deployment`.
+    pub fn deployment_scope(&self, deployment: &str) -> Option<(String, String)> {
+        let inner = self.inner.lock().unwrap();
+        let entry = inner.routes.deployments.get(deployment)?;
+        Some((entry.project.clone(), entry.target.clone().unwrap_or_default()))
+    }
+
+    /// `project`'s production deployment now (`<project>.<base>`'s).
+    pub fn production_of(&self, project: &str) -> Option<String> {
+        let host = format!("{project}.{}", self.base_domain.as_deref()?);
+        let inner = self.inner.lock().unwrap();
+        let (id, deployment) = inner.routes.lookup(&host)?;
+        (deployment.project == project).then(|| id.to_owned())
     }
 
     pub fn default_pool(&self) -> Option<&Arc<Pool>> {
@@ -495,6 +550,7 @@ impl Registry {
                 project_routing,
                 protection,
                 next: None,
+                consumer_paths: Vec::new(),
             };
         }
         let pool = match inner.pools.get(id) {
@@ -531,6 +587,7 @@ impl Registry {
         target.project_routing = project_routing;
         target.protection = protection;
         target.next = deployment.next.clone();
+        target.consumer_paths = deployment.queues.iter().map(|c| c.path.clone()).collect();
         if let Some(serving) = serving {
             target.environment = serving;
         }
@@ -826,6 +883,10 @@ impl Registry {
         if changed {
             crate::loops::set_own_hosts(crate::loops::own_hosts_of(&routes, self.base_domain.as_deref()));
             crate::budgets::budgets().set_table(&routes);
+            if let Some(stores) = crate::edge_config::get() {
+                stores.set_table(&routes);
+            }
+            crate::files::set_table(&routes);
         }
         if changed || !gone.is_empty() {
             info!(
@@ -848,6 +909,7 @@ impl Registry {
         let firewalls = crate::firewall::Refs {
             install: routes.firewall.clone(),
             projects: routes.projects.iter().filter_map(|(p, r)| Some((p.clone(), r.firewall.clone()?))).collect(),
+            defaults: crate::default_rules::choices(&routes),
         };
         self.firewalls.send_if_modified(|current| {
             let changed = *current != firewalls;
@@ -947,6 +1009,7 @@ mod tests {
             rules: None,
             images: None,
             schedules: Vec::new(),
+            queues: Vec::new(),
             created: None,
             skew_id: None,
             next: None,

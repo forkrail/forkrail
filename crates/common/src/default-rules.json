@@ -1,0 +1,217 @@
+[
+  {
+    "about": "Git, Subversion, Mercurial and Bazaar folders, which hold your source code and its history.",
+    "examples": [
+      "/.git/config",
+      "/.git/HEAD",
+      "/app/.git/index",
+      "/.svn/entries",
+      "/.hg/store/00manifest.i"
+    ],
+    "id": "version_control",
+    "log_id": "default_version_control",
+    "name": "Version control folders",
+    "on": true,
+    "pattern": "(^|/)\\.(git|svn|hg|bzr)(/|$)"
+  },
+  {
+    "about": ".env files and their copies, which hold API keys and database passwords.",
+    "examples": [
+      "/.env",
+      "/.env.local",
+      "/.env.production",
+      "/api/.env",
+      "/.env.bak",
+      "/.env.example",
+      "/.envrc"
+    ],
+    "id": "env_files",
+    "log_id": "default_env_files",
+    "name": "Environment files",
+    "on": true,
+    "pattern": "(^|/)\\.env([._-][^/]*)?$|(^|/)\\.envrc$"
+  },
+  {
+    "about": "Private keys, credential folders and the files that tools keep passwords and tokens in.",
+    "examples": [
+      "/.ssh/id_rsa",
+      "/id_ed25519",
+      "/.git-credentials",
+      "/.npmrc",
+      "/privkey.pem",
+      "/.docker/config.json",
+      "/.vscode/sftp.json",
+      "/credentials.json",
+      "/serviceAccountKey.json",
+      "/secrets.yml",
+      "/terraform.tfstate",
+      "/.aws/credentials"
+    ],
+    "id": "credentials",
+    "log_id": "default_credentials",
+    "name": "Keys and credentials",
+    "on": true,
+    "pattern": "(^|/)\\.(aws|ssh|gnupg|kube|docker|azure)(/|$)|(^|/)\\.config/gcloud(/|$)|(^|/)\\.(npmrc|yarnrc|yarnrc\\.yml|pypirc|netrc|pgpass|my\\.cnf|git-credentials|htpasswd|boto|s3cfg|dockercfg|ftpconfig)$|(^|/)\\.vscode/sftp\\.json$|(^|/)sftp-config\\.json$|(^|/)id_(rsa|dsa|ecdsa|ed25519)$|\\.ppk$|(^|/)(privkey|private[-_]?key|private|server)\\.key$|(^|/)(privkey|private[-_]?key|private)\\.pem$|(^|/)(credentials|secrets?|service[-_]?account[^/]*|serviceaccountkey|firebase-adminsdk[^/]*|application_default_credentials|client_secrets?[^/]*|gcp-credentials|google-credentials)\\.json$|(^|/)secrets?\\.ya?ml$|\\.tfstate(\\.backup)?$|(^|/)terraform\\.tfvars(\\.json)?$"
+  },
+  {
+    "about": "WordPress's wp-config.php and its copies, web server config files, and the files that list a folder's contents.",
+    "examples": [
+      "/wp-config.php",
+      "/wp-config.php.bak",
+      "/blog/wp-config.txt",
+      "/web.config",
+      "/.htaccess",
+      "/.DS_Store",
+      "/.idea/workspace.xml"
+    ],
+    "id": "server_config",
+    "log_id": "default_server_config",
+    "name": "Server config files",
+    "on": true,
+    "pattern": "(^|/)wp-config\\.[^/]*$|(^|/)(web\\.config|\\.htaccess|\\.ds_store)$|(^|/)\\.idea/(workspace|datasources|datasources\\.local|webservers|deployment)\\.xml$"
+  },
+  {
+    "about": "Copies that editors and people leave next to code and config files, which a server sends as plain text.",
+    "examples": [
+      "/index.php.bak",
+      "/config.php.old",
+      "/settings.py.orig",
+      "/.index.php.swp",
+      "/app.js~",
+      "/config.bak"
+    ],
+    "id": "backup_copies",
+    "log_id": "default_backup_copies",
+    "name": "Backup copies of code",
+    "on": true,
+    "pattern": "\\.(php\\d?|phtml|inc|asp|aspx|jsp|cgi|pl|py|rb|js|cjs|mjs|ts|json|ya?ml|toml|xml|ini|conf|cfg|config|env|sql|sh|properties)(\\.(bak|old|orig|save|swp|swo|backup|bkp|tmp|copy)|~)$|(^|/)(config|configuration|settings|database|db|web|app|application|local)\\.(bak|old|orig|backup|bkp)$"
+  },
+  {
+    "about": "Archives and database dumps under the names that backup tools and hosting panels give them.",
+    "examples": [
+      "/backup.zip",
+      "/backup.tar.gz",
+      "/wwwroot.rar",
+      "/public_html.zip",
+      "/dump.sql",
+      "/db.sql.gz"
+    ],
+    "id": "backup_archives",
+    "log_id": "default_backup_archives",
+    "name": "Site and database backups",
+    "on": true,
+    "pattern": "(^|/)(backups?|site[-_]?backup|full[-_]?backup|db[-_]?backup|database[-_]?backup|wwwroot|htdocs|httpdocs|public_html)\\.(zip|rar|7z|tar|tgz|gz|bz2|xz|tar\\.gz|tar\\.bz2|tar\\.xz|sql|sql\\.gz|sql\\.zip|bak)$|(^|/)(dump|db|database|mysql)\\.sql(\\.gz|\\.zip|\\.bz2|\\.xz)?$"
+  },
+  {
+    "about": "Pages and logs that print a server's settings, environment or errors, and the endpoints that known exploits call.",
+    "examples": [
+      "/phpinfo.php",
+      "/_profiler/phpinfo",
+      "/_ignition/execute-solution",
+      "/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php",
+      "/actuator/env",
+      "/actuator/heapdump",
+      "/debug.log",
+      "/storage/logs/laravel.log"
+    ],
+    "id": "debug_pages",
+    "log_id": "default_debug_pages",
+    "name": "Debug pages and logs",
+    "on": true,
+    "pattern": "(^|/)(phpinfo|php[-_]info)(\\.php)?$|(^|/)_profiler/phpinfo|(^|/)_ignition/|(^|/)_debugbar/|eval-stdin\\.php$|(^|/)actuator/(env|heapdump|threaddump|configprops|jolokia|logfile|shutdown|httptrace|httpexchanges|trace|beans|mappings|gateway)(/|$)|(^|/)(error_log|error\\.log|debug\\.log|laravel\\.log|php_errors\\.log|npm-debug\\.log|yarn-error\\.log|access\\.log|access_log)$"
+  },
+  {
+    "about": "Paths that climb out of the site's folder with ../, sent plain or encoded, to reach files such as /etc/passwd.",
+    "examples": [
+      "/../../etc/passwd",
+      "/static/..%2f..%2fetc/passwd",
+      "/%252e%252e/etc/passwd",
+      "/..;/admin",
+      "/images/..\\..\\windows/win.ini"
+    ],
+    "id": "path_traversal",
+    "log_id": "default_path_traversal",
+    "name": "Path traversal",
+    "on": true,
+    "pattern": "(^|/|\\\\)\\.\\.(/|\\\\|;|$)|%2e(%2e|\\.)|\\.%2e"
+  },
+  {
+    "about": "Paths of the metadata service that cloud servers answer inside, which bots try in case an app passes requests on to it.",
+    "examples": [
+      "/latest/meta-data/",
+      "/latest/user-data",
+      "/latest/api/token",
+      "/computeMetadata/v1/",
+      "/metadata/instance"
+    ],
+    "id": "metadata_probes",
+    "log_id": "default_metadata_probes",
+    "name": "Server metadata paths",
+    "on": true,
+    "pattern": "^/latest/(meta-data|user-data|api/token)(/|$)|^/computemetadata/v1(/|$)|^/metadata/(instance|identity/oauth2)(/|$)"
+  },
+  {
+    "about": "Any .php, .asp, .aspx, .jsp or .cgi path, and /cgi-bin. Turn it on when your app answers none of these, old links included.",
+    "examples": [
+      "/index.php",
+      "/admin/login.php",
+      "/default.aspx",
+      "/login.jsp",
+      "/cgi-bin/test.cgi"
+    ],
+    "id": "script_files",
+    "log_id": "default_script_files",
+    "name": "PHP, ASP, JSP and CGI scripts",
+    "on": false,
+    "pattern": "\\.(php\\d?|phtml|phar|asp|aspx|ashx|asmx|axd|jsp|jspx|cgi)$|\\.php\\d?/|^/cgi-bin(/|$)"
+  },
+  {
+    "about": "WordPress's folders and login, and database admin tools. Turn it on when your app isn't WordPress and keeps no WordPress links.",
+    "examples": [
+      "/wp-admin/",
+      "/wp-login.php",
+      "/wp-content/plugins/x/readme.txt",
+      "/xmlrpc.php",
+      "/phpmyadmin/",
+      "/adminer.php"
+    ],
+    "id": "wordpress_paths",
+    "log_id": "default_wordpress_paths",
+    "name": "WordPress and database admin paths",
+    "on": false,
+    "pattern": "(^|/)(wp-admin|wp-content|wp-includes|wp-json|wordpress)(/|$)|(^|/)(wp-login|xmlrpc|wp-cron|wp-signup|wp-trackback)\\.php$|(^|/)(phpmyadmin|pma|myadmin|mysqladmin|adminer|dbadmin)(/|\\.php|$)"
+  },
+  {
+    "about": "Spring Boot's /actuator, Laravel's Telescope and Horizon, Symfony's profiler, Tomcat's manager and Jolokia.",
+    "examples": [
+      "/actuator",
+      "/actuator/health",
+      "/telescope/requests",
+      "/horizon/api/stats",
+      "/_profiler/latest",
+      "/manager/html",
+      "/jolokia/list"
+    ],
+    "id": "framework_consoles",
+    "log_id": "default_framework_consoles",
+    "name": "Framework consoles",
+    "on": false,
+    "pattern": "(^|/)(actuator|telescope|horizon|_profiler|jolokia)(/|$)|(^|/)manager/html(/|$)"
+  },
+  {
+    "about": "Server frameworks' config files and package managers' lock files. Turn it on for an API that serves no files.",
+    "examples": [
+      "/application.yml",
+      "/config/database.yml",
+      "/settings.py",
+      "/appsettings.json",
+      "/composer.lock",
+      "/package-lock.json"
+    ],
+    "id": "app_files",
+    "log_id": "default_app_files",
+    "name": "App config and lock files",
+    "on": false,
+    "pattern": "(^|/)(application|bootstrap)(-[a-z0-9]+)?\\.(ya?ml|properties)$|(^|/)(parameters|database)\\.ya?ml$|(^|/)(local_)?settings\\.py$|(^|/)appsettings[^/]*\\.json$|(^|/)(composer\\.(json|lock)|package-lock\\.json|yarn\\.lock|pnpm-lock\\.yaml|gemfile(\\.lock)?|pipfile(\\.lock)?|poetry\\.lock|requirements\\.txt|go\\.sum|cargo\\.lock)$"
+  }
+]

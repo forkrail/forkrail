@@ -11,8 +11,10 @@ use forkrail_common::{APP_START_FAILED, InvokePayload, LOCAL_PAYLOAD_ENV, WarmRe
 use tokio::process::Command;
 use tracing::{info, warn};
 
-/// Longer than Lambda's 15-minute maximum, because a worker's invoke call stays open its whole life.
-pub const INVOKE_TIMEOUT: Duration = Duration::from_secs(16 * 60);
+/// Longer than Lambda's 30-minute maximum (15 before November 2026, and for deployments made
+/// before WebSockets), because a worker's invoke call stays open its whole life: one held open by a
+/// WebSocket past 15 minutes (`proxy/socket.rs`) is still billed and counted until it ends.
+pub const INVOKE_TIMEOUT: Duration = Duration::from_secs(31 * 60);
 /// A warm invocation answers within an environment's start (10 s at most) and its app's (9 s).
 const WARM_TIMEOUT: Duration = Duration::from_secs(20);
 

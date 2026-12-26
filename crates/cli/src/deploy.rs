@@ -20,6 +20,7 @@ use forkrail_common::routes::{Deployment, Routes, valid_id};
 use crate::build;
 use crate::buildlog::{self, Stream};
 use crate::git;
+use crate::install::upgrade::refuse_dashboard;
 use crate::lambda::{self, Lambda};
 use crate::package;
 use crate::publish::{self, Destination, Files, Published};
@@ -27,7 +28,7 @@ use crate::remote;
 use crate::report::{self, Echo, Report};
 use crate::retention;
 use crate::secrets::{self, Secrets};
-use crate::state::{self, DeploymentRecord, Project, ROUTES_KEY, Status, Store, Summary, Target, Via, now_rfc3339};
+use crate::state::{self, DeploymentRecord, Project, ROUTES_KEY, Status, Store, Summary, Target, Via, now_ms, now_rfc3339};
 use crate::warm;
 use crate::statics::Prepared;
 use crate::track::{self, Begin, Canceled};
@@ -56,6 +57,9 @@ pub struct Ctx {
     pub lambda: Lambda,
     /// Settings for clients in other regions.
     pub config: aws_config::SdkConfig,
+    /// The install's upgrade is what asks: it alone changes the dashboard while it runs
+    /// (install/upgrade.rs `dashboard_taken`).
+    pub upgrading: bool,
 }
 
 impl Ctx {
@@ -75,6 +79,7 @@ impl Ctx {
             lambda: Lambda { client: aws_sdk_lambda::Client::new(&config) },
             install,
             config,
+            upgrading: false,
         })
     }
 
@@ -134,6 +139,9 @@ pub async fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
     };
     check_project(&project)?;
     let target = if args.prod { Target::Production } else { Target::Preview };
+    if args.prod && !args.skip_domain {
+        refuse_dashboard(ctx, &project, now_ms()).await?;
+    }
     let opts = publish::Options { memory: args.memory, concurrent: args.concurrent, skip_domain: args.skip_domain, same_source: args.same_source, redeploy_of: None, no_cache: args.no_cache };
     // The commit first: a preview of a branch gets the branch's own preview values.
     let git = git::commit(&dir);
@@ -304,6 +312,9 @@ pub async fn redeploy(ctx: &Ctx, args: Redeploy) -> Result<Published> {
     let rec = record(ctx, &args.id).await?;
     rec.check_ready()?;
     let target = args.target.unwrap_or(rec.target);
+    if target == Target::Production && !args.skip_domain {
+        refuse_dashboard(ctx, &rec.project, now_ms()).await?;
+    }
     // Its build holds the preview's env vars (`built_with_env`), and there's no source here to
     // build it again with production's.
     if rec.target == Target::Preview && target == Target::Production && rec.built_with_env() {
@@ -362,6 +373,7 @@ pub async fn redeploy(ctx: &Ctx, args: Redeploy) -> Result<Published> {
         images: rec.images.clone(),
         kept_source: rec.kept_source.clone(),
         schedules: rec.schedules.clone(),
+        queues: rec.queues.clone(),
         functions: rec.functions.clone(),
         // Built as it was: its app is told what its build was.
         skew_protection: rec.skew_protection,
@@ -536,6 +548,7 @@ pub enum Promoted {
 /// preview env differs from production's is handled as `preview_env` says; `actor` is recorded if
 /// that publishes a new deployment.
 pub async fn promote(ctx: &Ctx, id: &str, preview_env: PreviewEnv, actor: Option<&str>, via: Via) -> Result<Promoted> {
+    let asked = now_ms();
     let record = record(ctx, id).await?;
     record.check_ready()?;
     let current = project_record(ctx, &record.project).await?;
@@ -579,7 +592,7 @@ pub async fn promote(ctx: &Ctx, id: &str, preview_env: PreviewEnv, actor: Option
                     if !published.live {
                         let fresh = self::record(ctx, &published.id).await?;
                         warm::deployment(ctx, &fresh).await;
-                        set_production(ctx, &published.project, &published.id, false).await?;
+                        set_production(ctx, &published.project, &published.id, false, asked).await?;
                         log(&format!("{}: production is {}", published.project, published.id));
                     }
                     return Ok(Promoted::Republished(Published { live: true, ..published }));
@@ -591,7 +604,7 @@ pub async fn promote(ctx: &Ctx, id: &str, preview_env: PreviewEnv, actor: Option
     if current.production.as_deref() != Some(id) {
         warm::deployment(ctx, &record).await;
     }
-    set_production(ctx, &record.project, id, false).await?;
+    set_production(ctx, &record.project, id, false, asked).await?;
     if record.has_function() {
         log(&format!("{}: production is {id} (version {})", record.project, record.version));
     } else {
@@ -603,6 +616,7 @@ pub async fn promote(ctx: &Ctx, id: &str, preview_env: PreviewEnv, actor: Option
 /// Point production back: at `to`, a deployment of the project that has been production, or by
 /// default the one before the current. Returns the deployment that is production now.
 pub async fn rollback(ctx: &Ctx, project: &str, to: Option<&str>) -> Result<String> {
+    let asked = now_ms();
     let p = project_record(ctx, project).await?;
     let current = p.production.clone().context("no production deployment to roll back from")?;
     let target = match to {
@@ -624,7 +638,7 @@ pub async fn rollback(ctx: &Ctx, project: &str, to: Option<&str>) -> Result<Stri
     // warmed meanwhile, for the requests after the first.
     let back_to = record(ctx, &target).await?;
     let moving = async {
-        set_production(ctx, project, &target, true).await?;
+        set_production(ctx, project, &target, true, asked).await?;
         log(&format!("{project}: rolled back from {current} to {target}"));
         Ok::<_, anyhow::Error>(())
     };
@@ -634,20 +648,23 @@ pub async fn rollback(ctx: &Ctx, project: &str, to: Option<&str>) -> Result<Stri
 }
 
 /// Repoint the production host and the custom domains, then record it. With `rollback`, the
-/// deployment rolled back from leaves the history, so a second rollback goes further back.
-async fn set_production(ctx: &Ctx, project: &str, id: &str, rollback: bool) -> Result<()> {
+/// deployment rolled back from leaves the history, so a second rollback goes further back. `asked`
+/// is when it was asked for (Unix ms): the dashboard's gives way to an upgrade since.
+async fn set_production(ctx: &Ctx, project: &str, id: &str, rollback: bool, asked: u64) -> Result<()> {
     let settings = ctx.store.settings().await?;
     let host = format!("{project}.{}", settings.base_domain);
     let rec = record(ctx, id).await?;
     // One built without the build cache puts the project's code caches behind a floor
     // (codecache.rs `on_production`), under the publish lock from before production moves: no
     // deployment publishing meanwhile starts with one of them, or takes production back after.
-    // Such a promote or rollback waits for a publish under way.
-    let lock = match crate::codecache::sets_floor(&rec) {
+    // Such a promote or rollback waits for a publish under way. So does an upgrade going back to
+    // the dashboard from before: one that was going live as it began is replaced, not left live.
+    let lock = match crate::codecache::sets_floor(&rec) || ctx.upgrading {
         true => Some(publish::Lock::acquire(ctx, project, id).await?),
         false => None,
     };
     let moved = async {
+        refuse_dashboard(ctx, project, asked).await?;
         crate::edge::update_routes(ctx, |routes| {
                 let mut routes = routes.unwrap_or_default();
                 match routes.deployments.get(id) {
@@ -1050,6 +1067,12 @@ pub fn preview_ready_note(project: &str, id: &str, has_production: bool, product
     if has_production { format!("{project}'s production is unchanged: {how}") } else { format!("{project} has no production deployment yet, so its domain answers nothing: {how}") }
 }
 
+/// What a terminal says once a production deployment is ready that didn't go live
+/// (`progress::went_live`): what puts it live, and where to read more, as its steps don't say why.
+pub fn not_live_note(project: &str, id: &str) -> String {
+    format!("Not live: {project}'s production is unchanged. `forkrail promote {id}` puts this deployment live; `forkrail inspect {id} --logs` has its build log")
+}
+
 /// The command that deploys production of what `forkrail DIR --project NAME` deployed:
 /// `forkrail --prod` in the folder it was run in, with the folder as it was named when it was
 /// another (`dir` is its full path), and the project when it isn't the folder's name.
@@ -1267,11 +1290,13 @@ mod tests {
             redeploy_of: None,
             kept_source: None,
             builder: None,
+            closing: None,
             upload: None,
             github_deployment: None,
             pinned: None,
             importer: None,
             schedules: Vec::new(),
+            queues: Vec::new(),
             deploy_hook: None,
             functions: Vec::new(),
             skew_protection: false,

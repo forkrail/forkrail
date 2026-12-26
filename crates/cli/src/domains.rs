@@ -507,6 +507,10 @@ fn check_domain(domain: &str, base: &str, renamed_to: Option<&str>) -> Result<()
     if psl::suffix_str(bare) == Some(bare) {
         bail!("{bare} is a public suffix (like co.uk), not a domain anyone registers");
     }
+    // The storage host is the routers' own, for every Files and Edge Config store (files.rs).
+    if domain == forkrail_common::files::storage_host(base) {
+        bail!("{domain} is where the install serves Files and Edge Config: no project can take it");
+    }
     // The names kept for forkrail's own site (`app.forkrail.com`) are the exception: no project
     // can take them as a name, so the site's projects take them as domains.
     let reserved = domain.strip_suffix(&format!(".{base}")).is_some_and(|label| RESERVED_NAMES.contains(&label) || Some(label) == renamed_to);
@@ -607,6 +611,7 @@ mod tests {
         assert!(check_domain("atlas.example.net", "forkrail.com", None).is_ok());
         assert!(check_domain("forkrail.com", "forkrail.com", None).is_err());
         assert!(check_domain("x.forkrail.com", "forkrail.com", None).is_err());
+        assert!(check_domain("storage.forkrail.com", "forkrail.com", Some("storage")).is_err(), "the storage host is the routers'");
         // A project renamed to x may take it; another name, or a deeper one, stays refused.
         assert!(check_domain("x.forkrail.com", "forkrail.com", Some("x")).is_ok());
         assert!(check_domain("y.forkrail.com", "forkrail.com", Some("x")).is_err());
@@ -668,6 +673,7 @@ mod tests {
             rules: None,
             images: None,
             schedules: Vec::new(),
+            queues: Vec::new(),
             created: None,
             skew_id: None,
             next: None,

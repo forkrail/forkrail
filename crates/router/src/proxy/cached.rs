@@ -975,12 +975,22 @@ pub(super) fn after(proxy: &Proxy, fill: Option<Fill>, response: Response<Respon
     if fill.next && parts.status == StatusCode::NOT_MODIFIED {
         nextjs_headers::not_modified_headers(&mut parts.headers);
     }
+    if fill.edge && nexts_page {
+        parts.extensions.insert(crate::edge_cache::Why("page"));
+    }
     let Some((hash, entry, limit)) = planned else { return Response::from_parts(parts, body) };
     // Kept here: CloudFront may keep it as long, when the request came through it.
-    if fill.edge
-        && let Some(keep) = edge_keep(&entry, cache::now_ms())
-    {
-        parts.extensions.insert(keep);
+    if fill.edge {
+        match edge_keep(&entry, cache::now_ms()) {
+            Some(keep) => {
+                parts.extensions.insert(keep);
+            }
+            None => {
+                if let Some(why) = edge_why(&entry) {
+                    parts.extensions.insert(why);
+                }
+            }
+        }
     }
     let (guard, from) = fill.keep.map_or((None, None), |k| (k.guard, k.from));
     // Nothing more to come (a HEAD's answer): kept now, as it is.
@@ -1239,11 +1249,22 @@ fn background(log: &AccessLog, pool: &Pool) -> AccessLog {
 /// those by path and tag), nor of an answer with cache tags: a purge by tag reaches the routers'
 /// copies, not CloudFront's.
 fn edge_keep(entry: &Entry, now: u64) -> Option<crate::edge_cache::Keep> {
-    if entry.page || cache::tags_in(&entry.headers).next().is_some() {
+    if edge_why(entry).is_some() {
         return None;
     }
     let seconds = entry.fresh_until?.saturating_sub(now) / 1000;
     (seconds > 0).then_some(crate::edge_cache::Keep::For(seconds))
+}
+
+/// Why CloudFront may keep nothing of a kept answer, for the access log: a page, or cache tags.
+fn edge_why(entry: &Entry) -> Option<crate::edge_cache::Why> {
+    if entry.page {
+        Some(crate::edge_cache::Why("page"))
+    } else if cache::tags_in(&entry.headers).next().is_some() {
+        Some(crate::edge_cache::Why("tags"))
+    } else {
+        None
+    }
 }
 
 /// A kept page or answer, served.
@@ -1253,6 +1274,7 @@ fn serve(cache: &ResponseCache, entry: &Entry, label: Status, method: &Method, r
     log.cache = Some(label.as_str());
     // A fresh copy is everyone's for the time it has left (a stale one is being made again).
     log.edge_keep = (label == Status::Hit).then(|| edge_keep(entry, cache::now_ms())).flatten();
+    log.edge_why = edge_why(entry);
     log.bytes_out = if *method == Method::HEAD || response.status() == StatusCode::NOT_MODIFIED { 0 } else { entry.body.len() as u64 };
     log_now(log, response, "cache")
 }
