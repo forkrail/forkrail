@@ -10,8 +10,7 @@
 <h1 align="center">forkrail</h1>
 
 <p align="center">
-  The open-source Vercel and Netlify alternative that runs in your own AWS account.<br>
-  Push to deploy, a preview for every branch, rollbacks in seconds, request logs, a firewall and hard spend limits.
+  Open source Vercel and Netlify alternative that runs on your own AWS account or VPS
 </p>
 
 <p align="center">
@@ -42,21 +41,30 @@
 
 ## Why forkrail
 
-Hosting platforms made deploying a web app a `git push`. forkrail gives you that same workflow on infrastructure you own. One command installs it into your AWS account, and from then on it works the way you'd expect: connect a GitHub repository, push, open the preview link, promote it to production, roll back if something looks wrong.
+Hosting platforms made deploying a web app a `git push`. forkrail gives you that same workflow on infrastructure you own. One command sets it up, and from then on it works the way you'd expect: connect a GitHub repository, push, open the preview link, promote it to production, roll back if something looks wrong.
 
-Your functions, files, logs and data stay in your account. You pay AWS's own prices with nothing added, and there are no limits on projects, deployments or teammates. Projects that already run on Vercel move over as they are: forkrail reads `vercel.json` and the framework's own Vercel output.
+Your apps, files, logs and data stay with you. forkrail costs nothing and adds nothing to what your server or AWS costs, and there are no limits on projects, deployments or teammates. Projects that already run on Vercel move over as they are: forkrail reads `vercel.json` and the framework's own Vercel output.
 
-It's built for production from the start: routers in every region you choose with automatic failover, instant rollbacks, a firewall in front of every project, and spend limits that pause a project within seconds instead of sending you a surprise bill.
+You choose where it runs. The dashboard, the CLI and the way you deploy are the same on both:
+
+| | On your own server (VPS) | In your AWS account |
+|---|---|---|
+| **Needs** | One Linux server from any provider, with Ubuntu 24.04 or Debian 12 and newer. No AWS account and no Docker. | An AWS account and a domain on Cloudflare |
+| **Setup** | About 2 minutes, with or without a domain | About 15 minutes |
+| **Costs** | The server's price, whatever it does | About $55 a month for the fixed parts, then what your apps use |
+| **Many visitors at once** | As many as the server has time for, then a line or a second address of yours | AWS Lambda starts more functions |
+| **Databases** | Postgres on the server, or any other | Neon, Supabase and others, or any you run |
+| **Regions** | Where the server is | Any region of AWS, or several with automatic failover |
 
 ## Features
 
 | | |
 |---|---|
-| **Git deploys** | Every push builds in your own account. Every branch gets its own preview URL, posted as a comment on the pull request. |
+| **Git deploys** | Every push builds on your server or in your AWS account. Every branch gets its own preview URL, posted as a comment on the pull request. |
 | **Instant rollbacks** | Every deployment is kept. Promote any of them, or roll production back, in about five seconds. |
 | **The frameworks you use** | Next.js, SvelteKit, Astro, Nuxt, TanStack Start, React Router, Remix, Vite and static sites. FastAPI, Django, Flask, Express, Hono, Go and Rust APIs. |
 | **Fast cold starts** | Node APIs ship only the npm files they read, and production deployments get a code cache made at deploy, so a cold start loads and compiles less. |
-| **Concurrent compute** | One function instance serves many requests at once, so ten requests in flight are billed as one function, not ten. |
+| **Concurrent compute** | On AWS, one function instance serves many requests at once, so ten requests in flight are billed as one function, not ten. |
 | **WebSockets** | Functions take WebSocket connections as on Vercel: `ws`, Socket.IO, Hono, `upgradeWebSocket()` and FastAPI work unchanged. |
 | **Domains** | Add a domain and its certificate is issued and renewed for you. Redirects, wildcards and per-branch domains. |
 | **Logs** | Every request with everything your app printed for it. Search, filter and follow it live. |
@@ -64,11 +72,12 @@ It's built for production from the start: routers in every region you choose wit
 | **Web Analytics** | Cookieless page views and custom events. Apps that already use `@vercel/analytics` need no change. |
 | **Drains** | Send a project's logs or Web Analytics events to your own HTTPS endpoint within seconds, in Vercel's drain format and signed the same way, so existing receivers work unchanged. |
 | **Firewall** | Custom rules, rate limits, bot challenges, IP blocks and an attack mode. New projects start with rules that stop scans for secrets and server files. Vercel firewall rules import as they are. |
-| **Files and Edge Config** | File storage on your own S3 for apps that use `@vercel/blob`, and feature flags read from memory with `@vercel/edge-config`. Both packages work unchanged. |
-| **Databases** | Postgres, Redis and SQLite made in your own Neon, Supabase, Prisma, Upstash or Turso account, or any database you already run. Connect one and a project gets the env vars Vercel's integrations write. |
-| **Spend limits** | One monthly budget for the team and one per project. Owners hear at 50%, 75% and 100%, and a project at its limit pauses until you resume it. |
+| **Files and Edge Config** | File storage on your server or your own S3 for apps that use `@vercel/blob`, and feature flags read from memory with `@vercel/edge-config`. Both packages work unchanged. |
+| **Databases** | On a server, Postgres is built in. On both, Postgres, Redis and SQLite made in your own Neon, Supabase, Prisma, Upstash or Turso account, or any database you already run. Connect one and a project gets the env vars Vercel's integrations write. |
+| **Spend limits** | On AWS, one monthly budget for the team and one per project. Owners hear at 50%, 75% and 100%, and a project at its limit pauses until you resume it. |
+| **Backups and moving** | A server backs itself up every night, encrypted, to any S3-compatible storage, and one command moves everything to another server. |
 | **Upgrades** | Upgrade from the dashboard or with `forkrail upgrade` while your apps keep serving, and go back with one click. Only releases signed with forkrail's key are taken. |
-| **Queues and workflows** | Vercel Queues and the Workflow SDK run as they are, with the messages and runs kept in your account. The dashboard shows each one, and can send a message again or cancel a run. |
+| **Queues and workflows** | Vercel Queues and the Workflow SDK run as they are, with the messages and runs kept on your side. The dashboard shows each one, and can send a message again or cancel a run. |
 | **Coding agents and chat apps** | `forkrail mcp` for Claude Code, Codex, Cursor and others, and an address on your own install for Claude and ChatGPT. A failed build comes with a prompt an agent can fix it from. |
 | **Everything else** | Cron jobs from `vercel.json`, encrypted environment variables per environment and branch, password-protected previews, and GitHub sign-in for your team. |
 
@@ -152,6 +161,8 @@ As with `vercel`, no command means deploy: `forkrail` is `forkrail deploy`, and 
 
 ## How it works
 
+In your AWS account:
+
 ```mermaid
 flowchart LR
   visitors([Visitors]) --> r1[Router]
@@ -170,19 +181,18 @@ flowchart LR
 - **The dashboard** is itself a forkrail project. Changes it makes (promote, roll back, settings) go through a control function that checks who asked.
 - **Logs and analytics** go to ClickHouse on one small instance, and are exported to S3 every 10 minutes.
 
-## On a server of your own
+On a server of your own, the same router, the store, the build queue and the logs are a few small programs on that one machine, about 50 MB of memory together. The dashboard is an app on it like yours:
 
-forkrail also runs on one Linux server from any provider, with no AWS account and no Docker:
+- **Each app** runs in a locked box of its own, made by systemd and the kernel, with no Docker. It wakes when somebody visits and takes no processor time when nobody does.
+- **Files, settings and queues** are in SQLite and folders on the server, in place of S3 and the other AWS services.
+- **Builds** wait in a queue, and as many run at once as the server has room for, at a lower priority than your apps.
+- **Postgres, disks for files and programs that always run** are there for the apps that want them.
 
-```bash
-curl -fsSL https://forkrail.com/server | sudo sh
-```
-
-You get the same dashboard, CLI and deploys, each app in a locked box of its own, and Postgres, backups and always-on programs besides. [docs/server.md](docs/server.md) explains it.
+[docs/server.md](docs/server.md) explains all of it.
 
 ## What it costs
 
-The software is free and open source. In your AWS account, the parts that are always on (the router, the log server, disks and addresses) cost about $55 a month. Routers in more regions add to that. Everything else is usage at AWS's own prices, and the dashboard shows it item by item. Spend limits keep it within the budget you set.
+The software is free and open source. On a server you pay for the server and nothing else. In your AWS account, the parts that are always on (the router, the log server, disks and addresses) cost about $55 a month. Routers in more regions add to that. Everything else is usage at AWS's own prices, and the dashboard shows it item by item. Spend limits keep it within the budget you set.
 
 ## What's in this repository
 
@@ -192,13 +202,16 @@ This is all of forkrail except the dashboard, which is [forkrail/dashboard](http
 |---|---|
 | `crates/cli` | The `forkrail` command, and the library the control function and the builder share with it: installing, building, deploying, domains, projects. The CloudFormation templates and runtime files it installs are built into it. |
 | `crates/router` | The routers: TLS and certificates, routing, the cache, the firewall, request logs, and scheduling requests onto functions. |
-| `crates/runtime` | What runs in each function: it connects to a router and serves your Node.js, Next.js or Python app. |
+| `crates/runtime` | What runs in each function or box: it connects to a router and serves your Node.js, Next.js or Python app. |
 | `crates/control` | The control function, which makes the changes the dashboard asks for (promote, roll back, redeploy, settings) with the CLI's code. |
 | `crates/builder` | The builder function, which builds one deployment per run. |
+| `crates/server`, `crates/local`, `crates/logs` | On a server, what AWS does otherwise: the store, the queues, the build queue, backups and the logs. |
+| `crates/helper` | The one part of a server install that runs as root: it makes the boxes apps and builds run in. |
 | `crates/guard` | Spend protection's second check: pauses a project whose budget AWS's own numbers show is used up. |
 | `crates/common` | Types and helpers the others share. |
 | `deploy/install` | The CloudFormation templates `forkrail install` applies, and the routers' boot scripts. |
 | `deploy/aws` | Scripts for building a release and running an install by hand. |
+| `deploy/server` | The installer for a server, and the languages and tools its apps and builds use. |
 | `deploy/release` | Publishing releases, and the install scripts (`install.sh`, `install.ps1`). |
 | `deploy/macos` | The Mac app. |
 | `packages/analytics` | `@forkrail/analytics`, Web Analytics for apps on forkrail. |
