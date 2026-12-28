@@ -3,6 +3,15 @@
 What changed in each forkrail release, in plain words. Every release is on
 [GitHub](https://github.com/forkrail/forkrail/releases).
 
+## 0.4.1
+
+A small fix on top of 0.4.0. Like 0.4.0, it needs CLI 0.4.0 or later wherever forkrail is used with
+AWS credentials, and coming from 0.3.0 your apps don't need a new deployment.
+
+- `forkrail logs -n` shows at most 5,000 rows, and says so when asked for more. Up to 10,000 were
+  allowed before, but anything over about 5,200 failed every time with "the log store didn't answer".
+  For more, ask for one stretch of time after another with `--since` and `--until`.
+
 ## 0.4.0
 
 **Before you upgrade.** This release needs CLI 0.4.0 wherever forkrail is used with AWS credentials:

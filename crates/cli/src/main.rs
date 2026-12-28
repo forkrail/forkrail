@@ -613,8 +613,8 @@ enum Command {
         /// One hostname.
         #[arg(long)]
         host: Option<String>,
-        /// The newest N rows.
-        #[arg(long, short = 'n', default_value_t = 100)]
+        /// The newest N rows, at most 5000.
+        #[arg(long, short = 'n', default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=observe::MAX_ROWS))]
         limit: u32,
         /// Keep printing new rows as they come (every 2 seconds).
         #[arg(long, short)]
@@ -2515,6 +2515,18 @@ mod tests {
         let cli = Cli::try_parse_from(["forkrail", "limits", "harbor", "--max-workers", "60"]).unwrap();
         assert!(matches!(cli.command, Command::Limits { max_workers: Some(MaxWorkers(Some(60))), .. }));
         assert!(Cli::try_parse_from(["forkrail", "limits", "harbor", "--max-workers", "0"]).is_err());
+    }
+
+    /// More rows than the log store counts lines for are refused before anything is asked.
+    #[test]
+    fn logs_shows_at_most_5000_rows() {
+        let limit = |n: &str| match Cli::try_parse_from(["forkrail", "logs", "harbor", "-n", n]).map(|cli| cli.command) {
+            Ok(Command::Logs { limit, .. }) => Some(limit),
+            _ => None,
+        };
+        assert_eq!(limit("5000"), Some(5000));
+        assert_eq!(limit("5001"), None);
+        assert_eq!(limit("0"), None);
     }
 
     #[test]

@@ -2,12 +2,8 @@
   "monthly_usd": 55,
   "min_cli": "0.4.0",
   "notes": [
-    "Usage: every cost your account pays, item by item, with fixed costs apart, what Concurrent compute saved, and your AWS bill to compare.",
-    "New project: drop a folder or a zip in the browser, start from a template, or import a repository. forkrail finds the app's folder and its framework.",
-    "Build settings: a project's own build command, install command and output folder, in the dashboard and the CLI.",
-    "Fix with AI: a failed build's error, ready to paste into Claude Code, Cursor, Claude or ChatGPT, with secrets hidden.",
-    "Claude and ChatGPT: connect either to your own install, with a member's rights at most. Settings > Agents & CLI has the address.",
-    "Safer agents: an agent can redeploy production only when it's asked to.",
-    "After upgrading, update the CLI on every computer that deploys with AWS credentials: this release needs CLI 0.4.0. Coming from 0.3.0, your apps need no new deployment."
+    "forkrail logs -n shows at most 5000 rows and says so when asked for more. Over about 5200 it always failed before.",
+    "Coming from 0.3.0 or older, this also brings everything in 0.4.0: the new Usage page, New project, build settings and the AI agent parts. The changelog has the list.",
+    "After upgrading from 0.3.0 or older, update the CLI on every computer that deploys with AWS credentials: this release needs CLI 0.4.0. Coming from 0.3.0, your apps need no new deployment."
   ]
 }

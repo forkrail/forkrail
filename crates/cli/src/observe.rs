@@ -23,6 +23,9 @@ const FOLLOW_EVERY: Duration = Duration::from_secs(2);
 /// Rows can arrive this late (Vector's 2 s batches, two routers): `--follow` looks back this far
 /// and skips what it has shown.
 const FOLLOW_OVERLAP_US: i64 = 20_000_000;
+/// The most rows `logs -n` shows. Their request ids go back in one parameter (`line_counts`), and
+/// ClickHouse refuses one over 128 KiB, about 5,200 ids. The dashboard's API has the same limit.
+pub const MAX_ROWS: i64 = 5000;
 
 // AWS list prices, us-east-1, checked 2026-11-04 to 11-07. Estimates, not a bill.
 const LAMBDA_GB_SECOND: f64 = 0.000_013_333_4; // arm64
