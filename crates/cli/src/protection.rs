@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::deploy::{Ctx, project_record};
 use crate::secrets::Secrets;
-use crate::state::ROUTES_KEY;
+use crate::state::{Ports, ROUTES_KEY};
 
 /// The system env var a project's chosen bypass secret reaches its deployments as: one only
 /// protection sets (`deploy::SYSTEM_ENV`).
@@ -351,7 +351,9 @@ fn public_of(pem: &str) -> Result<String> {
 /// A team member's access token for `host`, for an hour: what `forkrail curl` sends, made with
 /// the install's own key (AWS credentials that may read it; signed in, the dashboard makes it).
 pub async fn member_token(ctx: &Ctx, host: &str) -> Result<String> {
-    let host = normalize_host(host);
+    // On a server without a domain, a port of its address.
+    let settings = ctx.store.settings().await?;
+    let host = normalize_host(&Ports::named(settings.ports.as_ref(), host));
     let routes = ctx.store.get_value::<Routes>(ROUTES_KEY).await?.unwrap_or_default();
     let project = project_of(&routes, &host).with_context(|| format!("{host} isn't a host of this install"))?;
     let pem = Secrets::new(ctx).get_secret(KEY_PARAM).await?.context("no signing key yet: `forkrail --aws protection setup`")?;
@@ -398,7 +400,7 @@ pub fn print_view(v: &View) {
     }
     println!("  bypass secrets {}", p.bypass.len());
     if !v.ready {
-        println!("\n  not set up: run `forkrail --aws protection setup --login https://<dashboard>` (until then a protected URL lets in only bypass secrets and trusted ways)");
+        println!("\n  not set up: run `{}` (until then a protected URL lets in only bypass secrets and trusted ways)", crate::place::say("forkrail --aws protection setup --login https://<dashboard>", "forkrail upgrade"));
     }
 }
 

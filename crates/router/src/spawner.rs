@@ -27,6 +27,8 @@ pub enum Spawner {
     /// (`FORKRAIL_APP_DIR`, `FORKRAIL_APP_ENTRY`) is cleared first, so a deployment without
     /// them runs the echo app.
     Local { bin: PathBuf, env: Vec<(String, String)>, isolated: bool },
+    /// Runs the deployment in locked boxes on this server (`boxes.rs`).
+    Boxes { boxes: Arc<crate::boxes::Boxes>, spec: Arc<crate::boxes::Spec> },
 }
 
 /// Lambda clients: the router's own region's, and one for each other region it has had to invoke
@@ -78,13 +80,13 @@ pub struct InvokeFailure {
 }
 
 impl InvokeFailure {
-    fn other(message: impl ToString) -> Self {
+    pub fn other(message: impl ToString) -> Self {
         Self { throttled: false, message: message.to_string(), app: None }
     }
 
     /// An invocation that returned an error: `kind` is Lambda's word for it (`Unhandled`), `body`
     /// the runtime's `{"errorType", "errorMessage"}`.
-    fn returned(kind: &str, body: &str) -> Self {
+    pub fn returned(kind: &str, body: &str) -> Self {
         Self { throttled: false, message: format!("{kind}: {body}"), app: app_failed(body) }
     }
 }
@@ -116,6 +118,7 @@ impl Spawner {
                 invoke_lambda(client, function, qualifier.as_deref(), json).await
             }
             Spawner::Local { bin, env, isolated } => run_local(bin, env, *isolated, json).await,
+            Spawner::Boxes { boxes, spec } => boxes.invoke(spec, json).await,
         };
         let secs = started.elapsed().as_secs_f64();
         match &outcome {
@@ -137,6 +140,7 @@ impl Spawner {
             match self {
                 Spawner::Lambda { client, function, qualifier } => invoke_lambda(client, function, qualifier.as_deref(), json).await,
                 Spawner::Local { bin, env, isolated } => run_local(bin, env, *isolated, json).await,
+                Spawner::Boxes { boxes, spec } => boxes.invoke(spec, json).await,
             }
         };
         match tokio::time::timeout(WARM_TIMEOUT, sent).await {

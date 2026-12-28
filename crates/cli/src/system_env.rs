@@ -23,6 +23,8 @@ pub struct Deployment<'a> {
     pub id: &'a str,
     pub target: Target,
     pub base_domain: &'a str,
+    /// Where its hosts are reached, on a server without a domain for its apps.
+    pub ports: Option<&'a crate::state::Ports>,
     pub git: Option<&'a GitCommit>,
     /// Its branch's host, `<project>-git-<branch>.<base>`, when it takes one: a preview of a
     /// pushed branch other than the production branch.
@@ -37,8 +39,9 @@ pub struct Deployment<'a> {
 /// What the app sees.
 pub fn runtime(d: &Deployment) -> BTreeMap<String, String> {
     let target = d.target.as_str();
-    let own_host = hosts_for(d.project, d.id, d.base_domain, false).remove(0);
-    let production = format!("{}.{}", d.project, d.base_domain);
+    let reached = |host: &str| crate::state::Ports::reached(d.ports, host);
+    let own_host = reached(&hosts_for(d.project, d.id, d.base_domain, false).remove(0));
+    let production = reached(&format!("{}.{}", d.project, d.base_domain));
     let mut env = BTreeMap::new();
     let mut both = |vercel: &str, forkrail: Option<&str>, value: String| {
         if let Some(name) = forkrail {
@@ -55,7 +58,7 @@ pub fn runtime(d: &Deployment) -> BTreeMap<String, String> {
     both("VERCEL_PROJECT_ID", None, d.project.to_owned());
     both("VERCEL_PROJECT_NAME", Some("FORKRAIL_PROJECT_NAME"), d.name.to_owned());
     if let Some(branch_url) = d.branch_url {
-        both("VERCEL_BRANCH_URL", Some("FORKRAIL_BRANCH_URL"), branch_url.to_owned());
+        both("VERCEL_BRANCH_URL", Some("FORKRAIL_BRANCH_URL"), reached(branch_url));
     }
     if d.skew {
         both(crate::skew::ENV, Some(crate::skew::FORKRAIL_ENV), "1".to_owned());
@@ -121,7 +124,7 @@ mod tests {
             author: Some("Ada Lovelace".into()),
         };
         let user: BTreeMap<String, String> = [(BYPASS_SECRET_ENV.to_owned(), "s3cret".to_owned())].into();
-        let d = Deployment { project: "shop", name: "shop", id: "a1b2c3d4", target: Target::Preview, base_domain: "example.dev", git: Some(&git), branch_url: Some("shop-git-feature-cart.example.dev"), user: &user, skew: true };
+        let d = Deployment { project: "shop", name: "shop", id: "a1b2c3d4", target: Target::Preview, base_domain: "example.dev", ports: None, git: Some(&git), branch_url: Some("shop-git-feature-cart.example.dev"), user: &user, skew: true };
         let env = runtime(&d);
         assert_eq!((env["VERCEL"].as_str(), env["VERCEL_ENV"].as_str(), env["FORKRAIL_ENV"].as_str()), ("1", "preview", "preview"));
         assert_eq!(env["VERCEL_URL"], "shop-a1b2c3d4.example.dev");
@@ -145,6 +148,11 @@ mod tests {
         assert!(!plain.contains_key("VERCEL_SKEW_PROTECTION_ENABLED"), "only when it's on, as on Vercel");
         assert_eq!(plain["VERCEL_ENV"], "production");
         // Renamed: the app is told its new name; its id and addresses stay the first name's.
+        // On a server without a domain: where a visitor really gets to it.
+        let ports = crate::state::Ports { address: "203.0.113.7".into(), of: [("shop-a1b2c3d4.forkrail.internal".to_owned(), 20_000), ("shop.forkrail.internal".to_owned(), 5001)].into() };
+        let env = runtime(&Deployment { ports: Some(&ports), base_domain: "forkrail.internal", ..d });
+        assert_eq!((env["VERCEL_URL"].as_str(), env["VERCEL_PROJECT_PRODUCTION_URL"].as_str()), ("203.0.113.7:20000", "203.0.113.7:5001"));
+        assert_eq!(env["VERCEL_BRANCH_URL"], "shop-git-feature-cart.example.dev", "no port, no address");
         let renamed = runtime(&Deployment { name: "store", ..d });
         assert_eq!((renamed["VERCEL_PROJECT_NAME"].as_str(), renamed["FORKRAIL_PROJECT_NAME"].as_str(), renamed["VERCEL_PROJECT_ID"].as_str()), ("store", "store", "shop"));
         assert_eq!((renamed["VERCEL_URL"].as_str(), renamed["VERCEL_PROJECT_PRODUCTION_URL"].as_str()), ("shop-a1b2c3d4.example.dev", "shop.example.dev"));

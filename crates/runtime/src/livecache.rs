@@ -35,13 +35,12 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::codecache::{Mode, mode};
+use forkrail_common::own_cert::AUTHORITIES;
 
 /// The whole download: one that takes longer is no use to the start it's for.
 const TIMEOUT: Duration = Duration::from_secs(3);
 /// The most a cache may be, as stored and unzipped: twice what the control function writes.
 const MAX_BYTES: usize = 2 * forkrail_common::codecache::MAX_LIVE_BYTES;
-/// The system's certificate authorities: Lambda's own image, then Debian's place for them.
-const AUTHORITIES: [&str; 2] = ["/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/certs/ca-certificates.crt"];
 
 /// Whether the download has ended, whatever came of it. None while there's none to make.
 static ENDED: OnceLock<watch::Receiver<bool>> = OnceLock::new();

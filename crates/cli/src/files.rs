@@ -25,7 +25,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use forkrail_common::boxes::{HOST_ADDRESS, ROUTER_PORT};
 use forkrail_common::files::{self as wire, Access, CONTROL_TOKEN, StoreRef, TOKEN_KEY_PARAM};
+use forkrail_common::ports::storage_at;
 use forkrail_common::routes::Routes;
 use hyper::Method;
 use hyper::body::Bytes;
@@ -239,14 +241,21 @@ impl FilesOp {
     }
 }
 
+/// The install's storage host: its name in the routing table, and where people and apps reach it
+/// (its port on the server's address, on a server of one's own without a domain).
+pub struct StorageHost {
+    pub name: String,
+    pub at: String,
+}
+
 /// The install's storage host, where the routers serve Files and Edge Config's reads from outside:
 /// the routing table's, or for the first store `storage.<base domain>`, which the base domain's
 /// wildcard record and certificate already cover. Refused while a project or a custom domain holds
 /// that name, since the routers would answer it as storage and the project's visitors would lose it.
-pub async fn storage_host(ctx: &Ctx) -> Result<String> {
+pub async fn storage_host(ctx: &Ctx) -> Result<StorageHost> {
     let routes = table(ctx).await?;
-    if let Some(host) = routes.storage_host.filter(|h| !h.is_empty()) {
-        return Ok(host);
+    if let Some(name) = routes.storage_host.clone().filter(|h| !h.is_empty()) {
+        return Ok(StorageHost { at: storage_at(&routes, &name), name });
     }
     let base = ctx.store.settings().await?.base_domain;
     if base.is_empty() {
@@ -259,27 +268,27 @@ pub async fn storage_host(ctx: &Ctx) -> Result<String> {
     if routes.domains.contains_key(&host) {
         bail!("{host} is a custom domain of a project, and it's where Files and Edge Config are served: remove it first");
     }
-    Ok(host)
+    Ok(StorageHost { at: storage_at(&routes, &host), name: host })
 }
 
 /// [`storage_host`], named in the routing table now if it isn't yet (Edge Config's tokens and
-/// connections: their connection strings are at it).
+/// connections: their connection strings are at it); where it's reached.
 pub async fn claimed_storage_host(ctx: &Ctx) -> Result<String> {
     let host = storage_host(ctx).await?;
     if host_of(&table(ctx).await?).is_none() {
         crate::edge::update_routes(ctx, |routes| {
             let mut routes = routes.unwrap_or_default();
-            claim_host(&mut routes, Some(&host));
+            claim_host(&mut routes, Some(&host.name));
             Ok(routes)
         })
         .await?;
     }
-    Ok(host)
+    Ok(host.at)
 }
 
-/// The storage host as the routing table has it: none until the first store names it.
+/// Where the storage host the routing table has is reached: none until the first store names it.
 fn host_of(routes: &Routes) -> Option<String> {
-    routes.storage_host.clone().filter(|h| !h.is_empty())
+    routes.storage_host.as_deref().filter(|h| !h.is_empty()).map(|name| storage_at(routes, name))
 }
 
 /// The key tokens are made with, kept five minutes between invocations.
@@ -366,19 +375,27 @@ pub fn claim_host(routes: &mut Routes, host: Option<&str>) {
 struct Api {
     http: Http,
     base: String,
+    /// The storage host, where `base` doesn't say it: a server's router is asked directly.
+    host: Option<String>,
     auth: String,
 }
 
 impl Api {
     async fn new(ctx: &Ctx, id: &str) -> Result<Self> {
-        let host = host_of(&table(ctx).await?).context("Files has no address yet: make a store first")?;
+        let routes = table(ctx).await?;
+        let at = host_of(&routes).context("Files has no address yet: make a store first")?;
         let key = token_key(ctx).await?;
-        Ok(Api { http: Http::new()?, base: wire::api_url(&host), auth: format!("Bearer {}", wire::rw_token(&key, id, CONTROL_TOKEN)) })
+        let (base, host) = match crate::place::on_server() {
+            true => (format!("http://{HOST_ADDRESS}:{ROUTER_PORT}{}", wire::API_PATH), routes.storage_host),
+            false => (wire::api_url(&at), None),
+        };
+        Ok(Api { http: Http::new()?, base, host, auth: format!("Bearer {}", wire::rw_token(&key, id, CONTROL_TOKEN)) })
     }
 
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
         let url = format!("{}{path}", self.base);
-        let headers = [("authorization", self.auth.as_str()), ("x-api-version", wire::API_VERSION), ("content-type", "application/json")];
+        let mut headers = vec![("authorization", self.auth.as_str()), ("x-api-version", wire::API_VERSION), ("content-type", "application/json")];
+        headers.extend(self.host.as_deref().map(|host| ("host", host)));
         let (status, text) = self.http.exchange(method, &url, &headers, body.map(|b| Bytes::from(b.to_string()))).await.context("the install's routers didn't answer")?;
         let answer: Value = serde_json::from_slice(&text).unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
@@ -437,8 +454,8 @@ pub async fn run(ctx: &Ctx, team: Option<u64>, op: FilesOp, actor: Option<&str>)
             if !ctx.store.create(&store_key(&id), &store).await? {
                 bail!("{id} is taken: try again");
             }
-            publish(ctx, &store, Some(&host)).await?;
-            Ok(store.summary(Some(&host), false))
+            publish(ctx, &store, Some(&host.name)).await?;
+            Ok(store.summary(Some(&host.at), false))
         }
         FilesOp::Get { id } => {
             let store = read_store(ctx, &id, team).await?;
@@ -511,8 +528,8 @@ pub async fn run(ctx: &Ctx, team: Option<u64>, op: FilesOp, actor: Option<&str>)
             let token = wire::rw_token(&key, &id, &token_id);
             let made = token_record(&token_id, &token, label.as_deref().unwrap_or("Read-write token"), actor);
             let saved = add_token(ctx, &id, team, made.clone()).await?;
-            publish(ctx, &saved, Some(&host)).await?;
-            Ok(json!({"id": made.id, "token": token, "label": made.label, "apiUrl": wire::api_url(&host)}))
+            publish(ctx, &saved, Some(&host.name)).await?;
+            Ok(json!({"id": made.id, "token": token, "label": made.label, "apiUrl": wire::api_url(&host.at)}))
         }
         FilesOp::TokenDelete { id, token } => {
             let store = read_store(ctx, &id, team).await?;
@@ -635,7 +652,7 @@ async fn connect(ctx: &Ctx, team: Option<u64>, id: &str, project: &str, prefix: 
     let api_url = !wire::API_URL_ENV.iter().any(|e| has(e));
     if api_url {
         for e in wire::API_URL_ENV {
-            values.insert(e.to_owned(), wire::api_url(&host));
+            values.insert(e.to_owned(), wire::api_url(&host.at));
         }
     }
     crate::env::set(ctx, project, &values, &ALL_TARGETS, None, false).await?;
@@ -650,7 +667,7 @@ async fn connect(ctx: &Ctx, team: Option<u64>, id: &str, project: &str, prefix: 
             Ok(s)
         })
         .await?;
-    publish(ctx, &saved, Some(&host)).await?;
+    publish(ctx, &saved, Some(&host.name)).await?;
     Ok(json!({"id": id, "project": project, "env": env, "apiUrlSet": api_url, "connected": true, "redeploy": true}))
 }
 

@@ -173,7 +173,7 @@ impl Found {
         if languages.len() > 1 {
             let list: Vec<String> = languages.iter().map(|(l, files)| format!("{} ({})", l.name(), files.join(", "))).collect();
             bail!(
-                "api/ has functions in more than one language: {}. forkrail runs a project's functions in one Lambda function, on one language's runtime, so far: move one language's into a project of its own",
+                "api/ has functions in more than one language: {}. forkrail runs a project's functions together, on one language's runtime, so far: move one language's into a project of its own",
                 list.join("; ")
             );
         }

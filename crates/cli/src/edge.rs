@@ -144,7 +144,9 @@ where
         .store
         .update::<Routes, _>(ROUTES_KEY, |routes| {
             before = routes.clone();
-            change(routes)
+            let mut routes = change(routes)?;
+            forkrail_common::ports::keep(before.as_ref().unwrap_or(&Routes::default()), &mut routes, crate::retention::now());
+            Ok(routes)
         })
         .await?;
     let tags = changes(&before.unwrap_or_default(), &after);

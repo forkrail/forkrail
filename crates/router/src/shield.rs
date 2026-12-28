@@ -9,6 +9,11 @@
 //!   its new connections are closed when accepted, and requests on connections it already has get
 //!   429 with `connection: close`. A block is renewed while the address keeps sending. Measured
 //!   2026-11-14 over 7 days: the busiest legitimate client sent 391 in 10 s, scanners up to 2,708.
+//! - **All connections together:** at most `FORKRAIL_SHIELD_OPEN`, on a server of one's own by default
+//!   as many as take a quarter of its memory (`most_for`), else no limit. Many addresses, each within
+//!   its own limit, would else leave the server without memory. Once half of the places are taken, the
+//!   addresses' own limit falls with those that are left, to `LEAST_SHARE`: a visitor's few still fit
+//!   when somebody's hundreds don't.
 //! - An IPv6 client counts by its /64, which is what one subscriber usually holds.
 //!
 //! What it refuses isn't written to the access log one request at a time (at flood rates that would
@@ -29,7 +34,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -47,6 +52,10 @@ pub(crate) const WINDOW_S: u64 = 10;
 pub const TICK: Duration = Duration::from_secs(10);
 /// Refused requests and connections in a minute that make an "attack detected" warning.
 const ATTACK_ALERT: u64 = 10_000;
+/// What an address may always have open, while there's any room: a browser opens six at once.
+const LEAST_SHARE: u32 = 8;
+/// About what an open connection takes that has been answered once (measured: 40 to 80 KB).
+const CONNECTION_KB: u64 = 64;
 const ALERT_EVERY_S: u64 = 600;
 
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +63,24 @@ pub struct Settings {
     pub connections: u32,
     pub requests: u32,
     pub block_for: Duration,
+    /// Open at once from all addresses together.
+    pub open: u32,
+}
+
+/// The most connections for a server with `memory_mb`: a quarter of it, and no more than the router
+/// has descriptors for (`LimitNOFILE`) beside its other ones.
+pub fn most_for(memory_mb: u64) -> u32 {
+    (memory_mb * 1024 / 4 / CONNECTION_KB).clamp(2_000, 50_000) as u32
+}
+
+/// What one address may have open where `limit` is its most, with `open` of `most` places taken.
+fn share(limit: u32, open: u32, most: u32) -> u32 {
+    let half = most / 2;
+    if open <= half {
+        return limit;
+    }
+    let left = u64::from(limit) * u64::from(most.saturating_sub(open)) / u64::from(most - half);
+    (left as u32).max(LEAST_SHARE.min(limit))
 }
 
 impl Default for Settings {
@@ -62,6 +89,7 @@ impl Default for Settings {
             connections: SHIELD_DEFAULTS.connections.unwrap_or(256),
             requests: SHIELD_DEFAULTS.requests.unwrap_or(5_000),
             block_for: Duration::from_secs(SHIELD_DEFAULTS.block_s.unwrap_or(600).into()),
+            open: u32::MAX,
         }
     }
 }
@@ -73,6 +101,7 @@ impl Settings {
             connections: limits.connections.unwrap_or(self.connections),
             requests: limits.requests.unwrap_or(self.requests),
             block_for: limits.block_s.map_or(self.block_for, |s| Duration::from_secs(s.into())),
+            open: self.open,
         }
     }
 }
@@ -171,10 +200,16 @@ impl Policy {
 pub enum Refused {
     Blocked,
     TooManyConnections,
+    /// The server has no place for another, whoever's.
+    Full,
 }
 
 pub struct Shield {
     settings: RwLock<Settings>,
+    /// Connections open now, from every address.
+    open: AtomicU32,
+    /// Refused for want of a place since the last summary.
+    full_now: AtomicU64,
     shards: Box<[Mutex<HashMap<u128, Client>>]>,
     per_shard: usize,
     policy: RwLock<Arc<Policy>>,
@@ -194,6 +229,7 @@ pub struct Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
+        self.shield.open.fetch_sub(1, Ordering::Relaxed);
         if let Some(key) = self.key {
             let mut map = self.shield.shard(key).lock().unwrap();
             if let Some(c) = map.get_mut(&key) {
@@ -213,6 +249,8 @@ impl Shield {
     pub fn new(settings: Settings) -> Self {
         Self {
             settings: RwLock::new(settings),
+            open: AtomicU32::new(0),
+            full_now: AtomicU64::new(0),
             shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             per_shard: MAX_TRACKED.div_ceil(SHARDS),
             policy: RwLock::new(Arc::default()),
@@ -255,12 +293,19 @@ impl Shield {
     fn admit_at(self: &Arc<Self>, ip: IpAddr, now: u64) -> Result<Conn, Refused> {
         let policy = self.policy();
         let exempt = policy.paused(now) || policy.install.contains(ip);
-        let limit = crate::project_shield::accept_limit(&policy, self.settings.read().unwrap().with(&policy.limits)); // the most a project allows
+        let settings = self.settings.read().unwrap().with(&policy.limits);
+        let open = self.open.load(Ordering::Relaxed);
+        if open >= settings.open {
+            self.full_now.fetch_add(1, Ordering::Relaxed);
+            return Err(Refused::Full);
+        }
+        let limit = share(crate::project_shield::accept_limit(&policy, settings), open, settings.open); // the most a project allows
         let key = key(ip);
         let mut map = self.shard(key).lock().unwrap();
         if !map.contains_key(&key) && map.len() >= self.per_shard {
             map.retain(|_, c| !c.idle(now));
             if map.len() >= self.per_shard {
+                self.open.fetch_add(1, Ordering::Relaxed);
                 return Ok(Conn { shield: self.clone(), key: None });
             }
         }
@@ -281,6 +326,7 @@ impl Shield {
             }
         }
         client.conns += 1;
+        self.open.fetch_add(1, Ordering::Relaxed);
         Ok(Conn { shield: self.clone(), key: Some(key) })
     }
 
@@ -407,6 +453,10 @@ impl Shield {
             map.retain(|_, c| !c.idle(now));
         }
         if report {
+            let full = self.full_now.swap(0, Ordering::Relaxed);
+            if full > 0 {
+                warn!(refused = full, open = self.open.load(Ordering::Relaxed), most = self.settings.read().unwrap().open, "every place for a visitor's connection was taken in the last minute");
+            }
             let refused = self.refused_now.swap(0, Ordering::Relaxed);
             let blocks = self.blocks_now.swap(0, Ordering::Relaxed);
             let last = self.alerted_at.load(Ordering::Relaxed);
@@ -489,6 +539,25 @@ mod tests {
     }
 
     #[test]
+    fn a_full_server_has_places_for_those_with_few() {
+        assert_eq!((most_for(1_900), most_for(400), most_for(64_000)), (7_600, 2_000, 50_000));
+        assert_eq!([0, 50, 75, 99, 100].map(|open| share(256, open, 100)), [256, 256, 128, 8, 8]);
+        assert_eq!((share(256, 1_000_000, u32::MAX), share(4, 99, 100)), (256, 4));
+        let s = shield(Settings { connections: 60, open: 100, ..Settings::default() });
+        let from = |n: u8| IpAddr::from([203, 0, 113, n]);
+        // One takes all it may, and another what's left to it.
+        let one: Vec<Conn> = (0..60).map_while(|_| s.admit(from(1)).ok()).collect();
+        let other: Vec<Conn> = (0..60).map_while(|_| s.admit(from(2)).ok()).collect();
+        assert!((50..60).contains(&one.len()) && (20..45).contains(&other.len()), "{} {}", one.len(), other.len());
+        // A visitor's few still fit, until there's no place at all.
+        let visitors: Vec<Conn> = (3..=40).map_while(|n| s.admit(from(n)).ok()).collect();
+        assert_eq!(one.len() + other.len() + visitors.len(), 100);
+        assert_eq!(s.admit(from(99)).err(), Some(Refused::Full));
+        drop(one);
+        assert!(s.admit(from(99)).is_ok());
+    }
+
+    #[test]
     fn connections_from_one_address_are_capped_and_given_back() {
         let s = shield(Settings { connections: 3, ..Settings::default() });
         let ip: IpAddr = "192.0.2.1".parse().unwrap();
@@ -547,7 +616,7 @@ mod tests {
 
     #[test]
     fn the_installs_limits_take_the_place_of_the_routers_own() {
-        let s = shield(Settings { requests: 5, connections: 2, block_for: Duration::from_secs(600) });
+        let s = shield(Settings { requests: 5, connections: 2, block_for: Duration::from_secs(600), ..Default::default() });
         let ip: IpAddr = "192.0.2.9".parse().unwrap();
         let raised = routes(serde_json::json!({"mitigations": {"limits": {"connections": 4, "requests": 20, "block_s": 60}}}));
         *s.policy.write().unwrap() = Arc::new(Policy::from_routes(&raised));

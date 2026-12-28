@@ -1,0 +1,36 @@
+[package]
+name = "forkrail-local"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+base64 = "0.22.1"
+bytes = "1.12.1"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+chrono-tz = { version = "0.10.4", default-features = false, features = ["std"] }
+forkrail-common = { version = "0.1.0", path = "../common", features = ["boxes"] }
+http-body-util = "0.1.5"
+hyper = { version = "1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+libc = "0.2.191"
+# S3's ETags. The AWS SDK brings it in anyway.
+md-5 = "0.11"
+ring = "0.17.14"
+rusqlite = { version = "0.44", features = ["backup", "bundled", "fallible_uint"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tracing = "0.1.44"
+zip = { version = "9.3.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+aws-config = "1.13.0"
+aws-sdk-dynamodb = "1.139.0"
+aws-sdk-kms = "1.131.0"
+aws-sdk-lambda = "1.156.0"
+aws-sdk-s3 = "1.157.0"
+aws-sdk-scheduler = "1.122.0"
+aws-sdk-sqs = "1.121.0"
+aws-sdk-ssm = "1.133.0"
+aws-sdk-sts = "1.124.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }

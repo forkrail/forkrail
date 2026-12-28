@@ -74,7 +74,11 @@ pub fn log_key(project: &str, id: &str) -> String {
 
 /// Where the dashboard takes deployment `id`'s lines, if the install has a dashboard.
 pub fn endpoint_url(dashboard: Option<&str>, id: &str) -> Option<String> {
-    let base = std::env::var(DASHBOARD_ENV).ok().filter(|u| !u.trim().is_empty()).or_else(|| dashboard.map(str::to_owned))?;
+    use forkrail_common::boxes::{BUILD_API_PORT, HOST_ADDRESS};
+    // A server's own build queue takes them there: not by way of the dashboard's address, which has
+    // a certificate that nobody knows until the first real one.
+    let here = || crate::place::on_server().then(|| format!("http://{HOST_ADDRESS}:{BUILD_API_PORT}"));
+    let base = std::env::var(DASHBOARD_ENV).ok().filter(|u| !u.trim().is_empty()).or_else(here).or_else(|| dashboard.map(str::to_owned))?;
     Some(format!("{}/api/builds/{id}/log", base.trim().trim_end_matches('/')))
 }
 
@@ -155,6 +159,8 @@ async fn insert(ctx: &Ctx, dest: &Destination, id: &str, how: Begin) -> Result<(
         importer: None,
         schedules: Vec::new(),
         queues: Vec::new(),
+        daemons: Vec::new(),
+        background: false,
         functions: Vec::new(),
         deploy_hook: how.deploy_hook,
         skew_protection: false,
@@ -221,6 +227,27 @@ pub async fn ended(ctx: &Ctx, project: &str, id: &str, status: Status, failure: 
     Ok(())
 }
 
+/// Deployment `id` waits for a builder, or has one from now on: on a server, where one builds after
+/// another. Whether it still has to be built.
+pub async fn set_waiting(ctx: &Ctx, id: &str, waiting: bool) -> Result<bool> {
+    let status = if waiting { Status::Queued } else { Status::Building };
+    let record = ctx
+        .store
+        .update::<DeploymentRecord, _>(&state::deployment_key(id), |current| {
+            let mut r = current.with_context(|| format!("deployment {id}'s record is gone"))?;
+            if r.status.in_progress() {
+                r.status = status;
+                r.building_at = (!waiting).then(now_rfc3339_ms);
+            }
+            Ok(r)
+        })
+        .await?;
+    if record.status.in_progress() {
+        set_summary_status(ctx, &record.project, id, status).await?;
+    }
+    Ok(record.status.in_progress())
+}
+
 /// The project's list entry for a deployment still in progress, set to `status`.
 pub async fn set_summary_status(ctx: &Ctx, project: &str, id: &str, status: Status) -> Result<()> {
     ctx.store
@@ -256,7 +283,7 @@ pub async fn finish(ctx: &Ctx, tracked: &Tracked, end: End) -> Result<()> {
     let kept = match async { ctx.store.put_bytes(&key, report::gzip_lines(&closed.lines)?, "application/gzip").await }.await {
         Ok(()) => Some(key),
         Err(e) => {
-            eprintln!("warning: the build log couldn't be kept in S3: {e:#}");
+            eprintln!("warning: the build log couldn't be kept: {e:#}");
             None
         }
     };

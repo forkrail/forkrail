@@ -7,13 +7,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use forkrail_common::websocket::MAX_PER_WORKER;
 use forkrail_common::{Inflight, InflightGuard, InvokePayload, Preface, WorkerReport, random_hex};
+use http_body_util::BodyExt;
 use hyper::client::conn::http2::SendRequest;
 use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
 
 use crate::logs::{self, Follow, LogLimiter};
 use crate::proxy::ProxyBody;
+use crate::gate::{Gate, Line, Place};
 use crate::spawner::{InvokeFailure, Spawner};
 use crate::wire;
 
@@ -34,6 +37,12 @@ const REPLACE_LEAD: Duration = Duration::from_secs(30);
 /// Back-off after failed spawns: doubles from the first value up to the second.
 const BACKOFF_MIN: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// The same for a daemon that ends by itself: until one has run for `STEADY`.
+const AGAIN_MIN: Duration = Duration::from_secs(1);
+const AGAIN_MAX: Duration = Duration::from_secs(60);
+const STEADY: Duration = Duration::from_secs(60);
+/// What a daemon's runtime may take beyond the program's grace, to send its last lines and report.
+const LAST_WORDS: Duration = Duration::from_secs(5);
 /// Beyond this many waiting requests, new ones fail at once instead of queueing.
 const MAX_WAITING: usize = 1000;
 /// Headroom is at least this share of one worker's slots.
@@ -65,6 +74,19 @@ const DEFAULT_ROUTE_CPU: u64 = 100;
 const MIN_ROUTE_CPU: u64 = 1;
 /// Lambda gives a function one vCPU at this memory size, and CPU in proportion below and above it.
 const MB_PER_VCPU: u64 = 1769;
+/// On a server, from how much of a processor on a copy of an app counts as busy, in thousandths: a
+/// Node or Python program runs its own code on one, and its requests queue up well before all of it.
+const COPY_BUSY: u64 = 800;
+/// WebSockets one copy of an app holds there: each is an open file of its box's, twice.
+const MAX_SOCKETS_ON_SERVER: usize = 4000;
+/// How long every copy has to be busy before another one starts: an app's first pages after a
+/// start, or one large page, take a second of it too.
+const COPY_AFTER: Duration = Duration::from_secs(2);
+/// A request that has waited so long for an app's first copy to start goes to its other address, when
+/// it has one.
+const NONE_UP: Duration = Duration::from_secs(10);
+/// What a visitor of a busy app is told to wait before the next try.
+const BUSY_FOR: Duration = Duration::from_secs(5);
 /// Retry budget: each request earns a tenth of a retry, so retries add at most about 10% load.
 const RETRY_EARN: f64 = 0.1;
 const RETRY_MAX: f64 = 10.0;
@@ -120,6 +142,12 @@ pub struct PoolConfig {
     /// Address workers dial, as reachable from Lambda.
     pub tunnel_addr: String,
     pub cert_sha256: String,
+    /// On a server of one's own (`boxes.rs`): a worker is a copy of the app that runs there as any
+    /// program does. It takes every request there is, `max_inflight` being only a last bound, and
+    /// another one starts, up to `max_workers`, when those there are keep a processor busy each.
+    /// Lambda's sums, which start a worker for what one's memory might not hold, would fill a small
+    /// server with copies that a few slow answers asked for.
+    pub on_server: bool,
     /// How long a request may wait for a free worker.
     pub acquire_timeout: Duration,
     /// Give up on a spawned worker that hasn't connected by then.
@@ -155,6 +183,28 @@ pub struct PoolConfig {
     pub entry: String,
     /// Egress targets the deployment's apps may reach through the router, by name.
     pub egress: Vec<String>,
+    /// Its workers are a program's that always runs (`keep_running`), not an app's.
+    pub keep: Option<Keep>,
+}
+
+/// On a server: what becomes of the requests that an app's copies there have no time for
+/// (`forkrail_common::busy`).
+#[derive(Clone)]
+pub struct Outlet {
+    /// How long one may stand in line.
+    pub wait: Duration,
+    /// Where else the app runs, when its project says so.
+    pub address: Option<Arc<crate::overflow::Address>>,
+}
+
+/// One of a deployment's daemons (`forkrail_common::daemons`), whose pool is named
+/// `<deployment>~<name>`.
+#[derive(Clone)]
+pub struct Keep {
+    /// How many run at once.
+    pub copies: usize,
+    /// How long one may take to end when it's told to.
+    pub grace: Duration,
 }
 
 pub struct Pool {
@@ -172,6 +222,10 @@ pub struct Pool {
     log_limiter: Arc<LogLimiter>,
     /// Connected workers by id, retired ones included until they're gone, for egress requests.
     connected: Mutex<HashMap<String, Weak<Worker>>>,
+    /// On a server: the requests that wait for a copy with time for them, and what else may become of
+    /// them.
+    line: Arc<Line>,
+    outlet: Mutex<Outlet>,
 }
 
 struct State {
@@ -187,6 +241,8 @@ struct State {
     waiting_sockets: usize,
     /// Learned CPU shares of the waiting requests, in thousandths of a core.
     waiting_cpu: u64,
+    /// On a server: since when each copy of the app has kept its processor busy.
+    busy_since: Option<Instant>,
     /// Failed spawns in a row, and when the next spawn may start.
     spawn_failures: u32,
     next_spawn: Option<Instant>,
@@ -203,6 +259,8 @@ struct State {
     /// Most invocations open at once lately: about how many environments Lambda still has, so
     /// `live` below it means some are probably frozen, and a new invoke would thaw one.
     envs: Peak,
+    /// When a worker last connected.
+    connected_at: Option<Instant>,
     /// When demand was last above zero.
     last_demand: Instant,
     /// Workers whose invocation is open, retired ones still draining included.
@@ -364,8 +422,16 @@ pub struct Worker {
     /// Its runtime takes WebSockets (`websocket.rs`): an older one's deployment gets upgrades as
     /// plain requests, as before.
     pub sockets_ok: bool,
+    /// Most of them at once (`Pool::max_sockets`).
+    max_sockets: usize,
     /// Its open WebSockets, which hold no request slot but keep it from retiring as idle.
     sockets: AtomicUsize,
+    /// On a server: the processor time its box takes, and how much of a processor that was when
+    /// last looked at, in thousandths.
+    cpu: Option<crate::boxes::Cpu>,
+    busy: AtomicU64,
+    /// And how many requests it works on at once.
+    gate: Arc<Gate>,
     /// When its invocation reaches Lambda's deadline, as its runtime said when it connected.
     pub ends_at: Option<Instant>,
 }
@@ -412,7 +478,11 @@ impl Worker {
             edge_config: false,
             unread: Some(crate::buffers::Unread::new(crate::relay::LEFT_UNREAD, crate::relay::LEFT_UNREAD_OF_ONE)),
             sockets_ok: false,
+            max_sockets: MAX_PER_WORKER,
             sockets: AtomicUsize::new(0),
+            cpu: None,
+            busy: AtomicU64::new(0),
+            gate: Arc::new(Gate::wide(Instant::now())),
             ends_at: None,
         })
     }
@@ -449,7 +519,7 @@ impl Worker {
     /// Whether it may take another WebSocket: one whose runtime doesn't take them takes the
     /// upgrade as the plain request it was before (`websocket.rs`).
     fn socket_room(&self) -> bool {
-        !self.sockets_ok || self.sockets() < forkrail_common::websocket::MAX_PER_WORKER
+        !self.sockets_ok || self.sockets() < self.max_sockets
     }
 
     /// Count a WebSocket open on it, until the hold drops. The hold keeps the worker, and so its
@@ -515,12 +585,21 @@ pub struct Lease {
     admitted_alone: bool,
     /// Nothing else may join the worker while this lease lasts.
     exclusive: bool,
+    /// On a server: its place among those its copy works on, until the answer begins.
+    place: Mutex<Option<Place>>,
     _guard: InflightGuard,
 }
 
 impl Lease {
     pub fn sender(&self) -> SendRequest<ProxyBody> {
         self.worker.sender.clone()
+    }
+
+    /// The worker has begun to answer.
+    pub fn answered(&self) {
+        if let Some(place) = self.place.lock().unwrap().take() {
+            place.answered();
+        }
     }
 }
 
@@ -538,16 +617,32 @@ impl Drop for Lease {
     }
 }
 
+/// What a request asks of the worker it gets, and what becomes of it when none has time.
+#[derive(Default)]
+struct Asks {
+    /// To itself.
+    alone: bool,
+    /// For a WebSocket.
+    socket: bool,
+    /// It's from one of the app's own copies.
+    own: bool,
+    may_leave: bool,
+}
+
 /// No worker could take the request in time, or too many are waiting, or the app couldn't start.
 pub struct Unavailable {
     pub retry_after: Duration,
     /// The app couldn't start (`Crash`): the request's answer is that, at once.
     pub crash: Option<Arc<Crash>>,
+    /// The app runs, and had no time for the request.
+    pub busy: bool,
+    /// Nor will it for a while: the app's other address may answer it (`Pool::acquire_for`).
+    pub elsewhere: bool,
 }
 
 impl Unavailable {
     fn later(retry_after: Duration) -> Self {
-        Self { retry_after, crash: None }
+        Self { retry_after, crash: None, busy: false, elsewhere: false }
     }
 }
 
@@ -628,6 +723,7 @@ impl Drop for Expected {
 
 impl Pool {
     pub fn new(cfg: PoolConfig, spawner: Spawner) -> Arc<Self> {
+        let log_limiter = Arc::new(LogLimiter::new(if cfg.name.is_empty() { "default" } else { &cfg.name }));
         let state = State {
             workers: Vec::new(),
             starting: HashMap::new(),
@@ -637,6 +733,7 @@ impl Pool {
             waiting_avoiding: 0,
             waiting_sockets: 0,
             waiting_cpu: 0,
+            busy_since: None,
             spawn_failures: 0,
             next_spawn: None,
             crash: None,
@@ -646,6 +743,7 @@ impl Pool {
             retry_tokens: RETRY_MAX,
             peak: Peak::new(PEAK_WINDOW),
             envs: Peak::new(ENVS_WINDOW),
+            connected_at: None,
             last_demand: Instant::now(),
             live: 0,
             capped_at: None,
@@ -656,7 +754,6 @@ impl Pool {
             next_expecting: 0,
             thaw_connect: None,
         };
-        let log_limiter = Arc::new(LogLimiter::new(if cfg.name.is_empty() { "default" } else { &cfg.name }));
         Arc::new(Self {
             cfg,
             spawner,
@@ -666,6 +763,8 @@ impl Pool {
             alone_admitted: AtomicU64::new(0),
             log_limiter,
             connected: Mutex::new(HashMap::new()),
+            line: Arc::default(),
+            outlet: Mutex::new(Outlet { wait: Duration::from_secs(forkrail_common::busy::WAIT_S.into()), address: None }),
         })
     }
 
@@ -713,6 +812,7 @@ impl Pool {
             || state.starting.len() > state.waiting
             || state.next_spawn.is_some_and(|at| now < at)
             || state.workers.iter().any(|w| w.inflight.count() < max && w.healthy() && !self.aging(w, now))
+            || (self.cfg.on_server && !state.starting.is_empty())
         {
             return None;
         }
@@ -734,8 +834,23 @@ impl Pool {
     /// Lease a slot for a request on `route`, on any worker not in `avoid`. With
     /// `alone`, the request gets a worker to itself, so if it is what kills workers,
     /// it kills nothing else.
+    #[cfg(test)]
     pub async fn acquire(self: &Arc<Self>, route: &str, avoid: &[String], alone: bool) -> Result<Lease, Unavailable> {
-        self.acquire_as(route, avoid, alone, false).await
+        self.acquire_as(route, avoid, Asks { alone, ..Asks::default() }).await
+    }
+
+    /// The same for `client`'s request. One of the app's own copies neither stands in line nor is kept
+    /// waiting at the door (`gate.rs`): a request that has a place there may be waiting for this one.
+    /// One that `may_leave` is told to go to the app's other address before it stands in line
+    /// (`Unavailable::elsewhere`).
+    pub async fn acquire_for(self: &Arc<Self>, client: &str, route: &str, avoid: &[String], alone: bool, may_leave: bool) -> Result<Lease, Unavailable> {
+        self.acquire_as(route, avoid, Asks { alone, own: self.is_own(client), may_leave, ..Asks::default() }).await
+    }
+
+    /// Whether the address is that of one of its copies on this server.
+    fn is_own(&self, client: &str) -> bool {
+        let Some(client) = client.parse().ok().filter(|_| self.cfg.on_server) else { return false };
+        self.state.lock().unwrap().workers.iter().any(|w| w.cpu.as_ref().is_some_and(|cpu| cpu.is_at(client)))
     }
 
     /// A slot for a WebSocket's upgrade (`websocket.rs`), on a worker of this router's own (never
@@ -746,10 +861,10 @@ impl Pool {
         if let Some(slot) = &self.cfg.relay {
             avoid.push(crate::relay::id(slot.region()));
         }
-        self.acquire_as(route, &avoid, false, true).await
+        self.acquire_as(route, &avoid, Asks { socket: true, ..Asks::default() }).await
     }
 
-    async fn acquire_as(self: &Arc<Self>, route: &str, avoid: &[String], alone: bool, socket: bool) -> Result<Lease, Unavailable> {
+    async fn acquire_as(self: &Arc<Self>, route: &str, avoid: &[String], Asks { alone, socket, own, may_leave }: Asks) -> Result<Lease, Unavailable> {
         // A paused project starts nothing, a retry of a request its stopped worker had included.
         if crate::budgets::paused(&self.cfg.project).is_some() {
             return Err(Unavailable::later(Duration::from_secs(60)));
@@ -759,7 +874,8 @@ impl Pool {
         }
         let deadline = tokio::time::Instant::now() + self.cfg.acquire_timeout;
         let asked = Instant::now();
-        let mut waiting = Waiting { pool: self, counted: false, alone, avoiding: !avoid.is_empty(), socket, cpu: 0, since: asked };
+        let mut waiting = Waiting { pool: self, counted: false, alone, avoiding: !avoid.is_empty(), socket, cpu: 0, since: asked, own, full: false, called: false };
+        let mut line_until = None;
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -774,10 +890,68 @@ impl Pool {
                 }
                 return Ok(lease);
             }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return Err(Unavailable::later(retry_after(&self.state.lock().unwrap())));
+            if std::mem::take(&mut waiting.full) {
+                if may_leave {
+                    return Err(Unavailable { elsewhere: true, ..Unavailable::later(BUSY_FOR) });
+                }
+                let until = *line_until.get_or_insert_with(|| tokio::time::Instant::now() + self.outlet.lock().unwrap().wait);
+                let called = match self.line.stand(waiting.called) {
+                    Some(turn) => tokio::time::timeout_at(until, turn).await.is_ok(),
+                    None => false,
+                };
+                if !called {
+                    crate::overflow::busy(&self.cfg.project, self.outlet.lock().unwrap().address.is_some());
+                    return Err(Unavailable { busy: true, ..Unavailable::later(BUSY_FOR) });
+                }
+                waiting.called = true;
+                continue;
+            }
+            let until = if may_leave { deadline.min((asked + NONE_UP).into()) } else { deadline };
+            if tokio::time::timeout_at(until, notified).await.is_err() {
+                return Err(Unavailable { elsewhere: may_leave, ..Unavailable::later(retry_after(&self.state.lock().unwrap())) });
             }
         }
+    }
+
+    /// What may become of requests that its copies on the server have no time for.
+    pub fn set_outlet(&self, outlet: Outlet) {
+        *self.outlet.lock().unwrap() = outlet;
+    }
+
+    pub fn outlet(&self) -> Outlet {
+        self.outlet.lock().unwrap().clone()
+    }
+
+    /// On a server, at each tick: how busy each copy is and how many requests it gets, who in line
+    /// has a turn.
+    fn look(&self, state: &mut State, now: Instant) {
+        let (mut held, line) = (false, !self.line.is_empty());
+        for w in &state.workers {
+            let Some(share) = w.cpu.as_ref().and_then(|cpu| cpu.share(now)) else { continue };
+            w.busy.store(share.used, Ordering::Relaxed);
+            held |= w.gate.look(self.load(share), line, share.past, now);
+        }
+        if line {
+            match state.workers.iter().any(|w| w.healthy()) {
+                true => self.line.call_in(state.workers.iter().filter(|w| w.healthy()).map(|w| &*w.gate)),
+                // They ask for a new one.
+                false => self.line.call(usize::MAX),
+            }
+        }
+        if held {
+            info!(pool = %self.cfg.name, "the app is busy: it gets as many requests at once as it can work on");
+        }
+    }
+
+    /// How much of the processor time it can use a copy uses or waits for, in thousandths: a Node
+    /// or Python program's own code runs on one processor, others' on all.
+    fn load(&self, share: crate::boxes::Share) -> u64 {
+        let one = self.cfg.runtime.starts_with("nodejs") || self.cfg.runtime.starts_with("python");
+        let load = match one {
+            true => share.used + share.waited,
+            false => (share.used / processors()).max(share.waited),
+        };
+        load.min(1000)
     }
 
     /// The link to the router that runs this deployment (`relay.rs`), if it has one, it's up, and
@@ -816,15 +990,35 @@ impl Pool {
         let cpu = state.route_cpu.get(route).copied().unwrap_or(DEFAULT_ROUTE_CPU);
         // Pack: the busiest worker that still has room, so the others drain and retire.
         // Workers about to be replaced come last, so they drain too.
-        let best = state
-            .workers
-            .iter()
-            .filter(|w| !avoid.contains(&w.id) && w.has_room(max, cost_kb, cpu, alone) && (!waiting.socket || w.socket_room()))
-            .max_by_key(|w| (!self.aging(w, now), w.inflight.count()))
-            .cloned();
-        let lease = best.map(|worker| lease(worker, route, cost_kb, cpu, alone));
+        let candidates = state.workers.iter().filter(|w| !avoid.contains(&w.id) && (!waiting.socket || w.socket_room()));
+        let best = if self.cfg.on_server {
+            // The same among those with processor time to spare; else the one with the least to do.
+            // One that's full takes only so many (`gate.rs`), and first those that waited longest.
+            let others_first = !alone && !waiting.called && !self.line.is_empty();
+            candidates
+                .filter(|w| w.healthy() && if alone { w.inflight.count() == 0 } else { w.inflight.count() < max })
+                .filter(|w| {
+                    let open = alone || waiting.own || !others_first && w.gate.open();
+                    waiting.full |= !open;
+                    open
+                })
+                .max_by_key(|w| {
+                    let (count, spare) = (w.inflight.count() as i64, w.busy.load(Ordering::Relaxed) < COPY_BUSY);
+                    (!self.aging(w, now), spare, if spare { count } else { -count })
+                })
+                .cloned()
+        } else {
+            candidates.filter(|w| w.has_room(max, cost_kb, cpu, alone)).max_by_key(|w| (!self.aging(w, now), w.inflight.count())).cloned()
+        };
+        let mut lease = best.map(|worker| lease(worker, route, cost_kb, cpu, alone));
+        if let Some(lease) = lease.as_mut().filter(|_| self.cfg.on_server) {
+            lease.place = Mutex::new(Some(Place::take(lease.worker.gate.clone(), self.line.clone())));
+        }
+        waiting.full &= lease.is_none();
         match (&lease, waiting.counted) {
-            (Some(_), true) => {
+            // It waits in line then, for none to start.
+            (None, false) if waiting.full => {}
+            (Some(_), true) | (None, true) if lease.is_some() || waiting.full => {
                 state.waiting -= 1;
                 state.waiting_alone -= usize::from(alone);
                 state.waiting_avoiding -= usize::from(waiting.avoiding);
@@ -844,11 +1038,11 @@ impl Pool {
             }
             _ => {}
         }
-        waiting.counted = lease.is_none();
-        if lease.is_none()
+        waiting.counted = lease.is_none() && !waiting.full;
+        if waiting.counted
             && let Some(crash) = self.crashed(&state, waiting.since, now)
         {
-            return Err(Unavailable { retry_after: Duration::ZERO, crash: Some(crash) });
+            return Err(Unavailable { crash: Some(crash), ..Unavailable::later(Duration::ZERO) });
         }
         self.scale(&mut state, now);
         Ok(lease)
@@ -866,23 +1060,18 @@ impl Pool {
         (crash.at >= since || held_back).then(|| crash.clone())
     }
 
+    /// Most WebSockets a worker holds at once. Lambda's 1,024 open files hold back no server's.
+    fn max_sockets(&self) -> usize {
+        if self.cfg.on_server { MAX_SOCKETS_ON_SERVER } else { MAX_PER_WORKER }
+    }
+
     fn aging(&self, worker: &Worker, now: Instant) -> bool {
         now - worker.connected_at >= self.cfg.max_age.saturating_sub(REPLACE_LEAD)
     }
 
     /// Start workers for waiting requests and for pre-spawn headroom, unless spawning is backing off.
     fn scale(self: &Arc<Self>, state: &mut State, now: Instant) {
-        let connect_timeout = self.cfg.connect_timeout;
-        let expired: Vec<String> = state
-            .starting
-            .iter()
-            .filter(|(_, s)| now - s.since >= connect_timeout)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in expired {
-            state.starting.remove(&id);
-            self.spawn_failed(state, &id, "never connected");
-        }
+        self.expire(state, now);
         let demand = demand(state);
         state.peak.record(demand, now);
         state.envs.record(state.live, now);
@@ -891,6 +1080,9 @@ impl Pool {
         }
         if state.next_spawn.is_some_and(|at| now < at) {
             return;
+        }
+        if self.cfg.on_server {
+            return self.scale_on_server(state, now);
         }
         let per_worker = self.per_worker(state);
         // Connected workers with nothing in flight count like starting ones: a waiting request is
@@ -930,12 +1122,57 @@ impl Pool {
         }
     }
 
+    /// Give up on starts that didn't connect in time.
+    fn expire(&self, state: &mut State, now: Instant) {
+        let connect_timeout = self.cfg.connect_timeout;
+        let expired: Vec<String> = state
+            .starting
+            .iter()
+            .filter(|(_, s)| now - s.since >= connect_timeout)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            state.starting.remove(&id);
+            self.spawn_failed(state, &id, "never connected");
+        }
+    }
+
+    /// The same on a server of one's own (`PoolConfig::on_server`): one copy of the app, another
+    /// for a request that must have a copy to itself or can't have the one there is (a retry), and
+    /// more once those there are have been busy for a while and the server has memory for it.
+    fn scale_on_server(self: &Arc<Self>, state: &mut State, now: Instant) {
+        let taking = || state.workers.iter().filter(|w| w.healthy() && !self.aging(w, now));
+        let up = taking().count();
+        let busy = up > 0 && taking().all(|w| w.busy.load(Ordering::Relaxed) >= COPY_BUSY);
+        state.busy_since = busy.then(|| state.busy_since.unwrap_or(now));
+        if !state.starting.is_empty() {
+            return;
+        }
+        // Who waits is about to take a copy that has room for it: it just connected, or a request on
+        // it just ended. Not so one that must have a copy to itself, or one that was refused where
+        // it asked: they get theirs beyond the cap.
+        let max = self.cfg.max_inflight as usize;
+        let room = taking().any(|w| w.inflight.count() < max && (state.waiting_sockets == 0 || w.socket_room()));
+        let apart = (state.waiting_alone > 0 || state.waiting_avoiding > 0) && !taking().any(|w| w.inflight.count() == 0 && now - w.connected_at < COPY_AFTER);
+        if (state.waiting > 0 && !room) || apart {
+            if up < self.cfg.max_workers + usize::from(apart) {
+                self.spawn(state, now, false, false);
+            }
+        } else if up < self.cfg.max_workers && state.busy_since.is_some_and(|at| now - at >= COPY_AFTER) {
+            state.busy_since = None;
+            if crate::boxes::has_memory_to_spare() {
+                self.spawn(state, now, false, false);
+            }
+        }
+    }
+
     /// Spawns that seem stuck in a cold start and have no second invoke beside them yet, oldest
     /// first; at most as many as there are probably frozen environments for another invoke to
     /// thaw, and none if there are none.
     fn stuck(&self, state: &State, now: Instant) -> Vec<String> {
         let frozen = state.envs.get().saturating_sub(state.live);
-        if frozen == 0 {
+        // A box is never a guess: it was thawed if there was one.
+        if frozen == 0 || matches!(self.spawner, Spawner::Boxes { .. }) {
             return Vec::new();
         }
         let after = hedge_after(state.thaw_connect);
@@ -968,7 +1205,7 @@ impl Pool {
     /// than there are, would fall below the headroom for `demand`. Zero demand needs none.
     fn short_of_headroom(&self, state: &State, now: Instant, fewer: usize, demand: usize, max: usize) -> bool {
         let pct = self.cfg.headroom_pct as usize;
-        if pct == 0 || demand == 0 || self.closed.load(Ordering::Relaxed) {
+        if pct == 0 || demand == 0 || self.cfg.on_server || self.closed.load(Ordering::Relaxed) {
             return false;
         }
         let fresh = state.workers.iter().filter(|w| !self.aging(w, now)).count().saturating_sub(fewer);
@@ -983,7 +1220,9 @@ impl Pool {
         if crate::budgets::paused(&self.cfg.project).is_some() {
             return false;
         }
-        if state.live >= self.cfg.max_workers || !self.cfg.budget.try_take() {
+        // On a server `scale_on_server` has seen to the cap: a copy that finishes its last requests
+        // doesn't count there.
+        if (state.live >= self.cfg.max_workers && !self.cfg.on_server) || !self.cfg.budget.try_take() {
             if state.capped_at.is_none_or(|at| now - at >= CAP_WARN_EVERY) {
                 warn!(
                     pool = %self.cfg.name,
@@ -1015,7 +1254,8 @@ impl Pool {
             router_addr: self.cfg.tunnel_addr.clone(),
             token,
             cert_sha256: self.cfg.cert_sha256.clone(),
-            max_inflight: self.cfg.max_inflight,
+            // Its runtime takes this many and `MAX_PER_WORKER` sockets, by their streams' number.
+            max_inflight: self.cfg.max_inflight + (self.max_sockets() - MAX_PER_WORKER) as u32,
             idle_ms: (self.cfg.idle + WORKER_IDLE_GRACE).as_millis() as u64,
             max_duration_s: Some(self.cfg.max_duration.as_secs()),
             own_hosts: Some(crate::loops::own_hosts().to_vec()),
@@ -1041,9 +1281,7 @@ impl Pool {
     }
 
     fn spawn_failed(&self, state: &mut State, worker_id: &str, reason: &str) {
-        state.spawn_failures += 1;
-        let backoff = BACKOFF_MIN.saturating_mul(1 << (state.spawn_failures - 1).min(16)).min(BACKOFF_MAX);
-        state.next_spawn = Some(Instant::now() + backoff);
+        let backoff = self.back_off(state);
         warn!(
             worker = %worker_id,
             reason,
@@ -1051,6 +1289,15 @@ impl Pool {
             backoff_ms = backoff.as_millis() as u64,
             "spawn failed"
         );
+    }
+
+    /// One more start that came to nothing: when the next may be.
+    fn back_off(&self, state: &mut State) -> Duration {
+        let (min, max) = if self.cfg.keep.is_some() { (AGAIN_MIN, AGAIN_MAX) } else { (BACKOFF_MIN, BACKOFF_MAX) };
+        state.spawn_failures += 1;
+        let backoff = min.saturating_mul(1 << (state.spawn_failures - 1).min(16)).min(max);
+        state.next_spawn = Some(Instant::now() + backoff);
+        backoff
     }
 
     /// Check a connecting worker's preface. Each token works once.
@@ -1067,8 +1314,11 @@ impl Pool {
         if let Some(life) = state.lives.get_mut(worker_id) {
             life.connect_ms = Some(since.as_millis() as u64);
         }
-        state.spawn_failures = 0;
-        state.next_spawn = None;
+        // A daemon hasn't shown yet that it stays (`daemon_ended`).
+        if self.cfg.keep.is_none() {
+            state.spawn_failures = 0;
+            state.next_spawn = None;
+        }
         // Its app started: the deployment's requests wait for workers again.
         let crash = state.crash.take();
         drop(state);
@@ -1082,7 +1332,8 @@ impl Pool {
         // The app runs one thread, so CPU past one core doesn't speed up its requests.
         let cores_milli = (preface.limit_kb * 1000 / (MB_PER_VCPU * 1024)).min(1000);
         let cpu_budget = cores_milli * u64::from(self.cfg.cpu_target_pct) / 100;
-        let deployment = if self.cfg.name.is_empty() { "default" } else { &self.cfg.name };
+        let cpu = socket.as_ref().filter(|_| self.cfg.on_server).and_then(crate::boxes::Cpu::of);
+        let deployment = self.deployment();
         let (start, early_used) = {
             let mut state = self.state.lock().unwrap();
             let life = state.lives.get(&preface.worker_id);
@@ -1108,6 +1359,10 @@ impl Pool {
             let ident = crate::cache::next::Ident { worker: preface.worker_id.clone(), project: self.cfg.project.clone(), environment: self.cfg.environment.clone(), deployment: self.cfg.name.clone() };
             next.follow(&sender, &preface.token, ident)
         });
+        let gate = match cpu {
+            Some(_) => Gate::beside(self.state.lock().unwrap().workers.iter().filter(|w| w.healthy()).map(|w| &*w.gate), Instant::now()),
+            None => Gate::wide(Instant::now()),
+        };
         let worker = Arc::new(Worker {
             id: preface.worker_id.clone(),
             sender,
@@ -1132,7 +1387,11 @@ impl Pool {
             edge_config: preface.config,
             unread: None,
             sockets_ok: preface.sockets,
+            max_sockets: self.max_sockets(),
             sockets: AtomicUsize::new(0),
+            cpu,
+            busy: AtomicU64::new(0),
+            gate: Arc::new(gate),
             ends_at: preface.left_ms.map(|ms| Instant::now() + Duration::from_millis(ms)),
         });
         {
@@ -1148,8 +1407,12 @@ impl Pool {
             life.socket = socket;
         }
         state.workers.push(worker.clone());
+        state.connected_at = Some(worker.connected_at);
         state.cpu_budget = cpu_budget;
         drop(state);
+        if self.cfg.keep.is_some() {
+            logs::note(&self.cfg.project, deployment, &worker.id, "stdout", "forkrail: the program starts");
+        }
         self.changed.notify_waiters();
         worker
     }
@@ -1188,6 +1451,10 @@ impl Pool {
     /// Let every worker go now, requests in flight with them: the project is paused. The pool
     /// stays, for when it's resumed.
     pub fn stop_all(&self, reason: &'static str) {
+        // A daemon's have the time to end (`keep_running`, which sees the pause too).
+        if self.cfg.keep.is_some() {
+            return self.changed.notify_waiters();
+        }
         let mut state = self.state.lock().unwrap();
         let workers = std::mem::take(&mut state.workers);
         for w in &workers {
@@ -1207,7 +1474,12 @@ impl Pool {
     /// region its functions run in.
     pub fn spend_owner(&self) -> crate::spend::Owner {
         let region = if self.cfg.region.is_empty() { crate::spend::ledger().region() } else { &self.cfg.region };
-        crate::spend::Owner::new(&self.cfg.project, &self.cfg.name, region)
+        crate::spend::Owner::new(&self.cfg.project, forkrail_common::daemons::split(&self.cfg.name).0, region)
+    }
+
+    /// The deployment its workers' logs belong to.
+    fn deployment(&self) -> &str {
+        if self.cfg.name.is_empty() { "default" } else { forkrail_common::daemons::split(&self.cfg.name).0 }
     }
 
     /// The deployment's project, for the access log; empty for the default pool.
@@ -1241,6 +1513,9 @@ impl Pool {
         }
         state.live -= 1;
         self.cfg.budget.give_back();
+        if self.cfg.keep.is_some() {
+            return self.daemon_ended(state, worker_id, secs, &outcome, life);
+        }
         // Written once the lock is released: the crash this one replaces, if no request took it,
         // and this one, if none is waiting for it.
         let (mut log_crash, mut replaced) = (None, None);
@@ -1259,7 +1534,7 @@ impl Pool {
                     at: Instant::now(),
                     at_secs: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()),
                     project: self.cfg.project.clone(),
-                    deployment: if self.cfg.name.is_empty() { "default".to_owned() } else { self.cfg.name.clone() },
+                    deployment: self.deployment().to_owned(),
                     limiter: self.log_limiter.clone(),
                     logged: AtomicBool::new(false),
                 });
@@ -1288,6 +1563,25 @@ impl Pool {
             crate::spend::ledger().add(&self.spend_owner(), forkrail_common::prices::Meter::FnEgressBytes, None, tail);
         }
         self.log_invocation(worker_id, secs, &outcome, life);
+    }
+
+    /// The same for a daemon's worker. Unless it was told to end, another one starts, the later the
+    /// more of them ended soon after their start.
+    fn daemon_ended(&self, mut state: std::sync::MutexGuard<'_, State>, worker_id: &str, secs: f64, outcome: &Result<Option<WorkerReport>, InvokeFailure>, mut life: Life) {
+        state.starting.remove(worker_id);
+        state.workers.retain(|w| w.id != worker_id);
+        let again = (life.retired.is_none() && !self.closed.load(Ordering::Relaxed)).then(|| {
+            if secs >= STEADY.as_secs_f64() {
+                state.spawn_failures = 0;
+            }
+            self.back_off(&mut state)
+        });
+        drop(state);
+        drop(life.count_tunnel());
+        let line = daemon_end(outcome, self.cfg.memory_mb, again);
+        info!(worker = worker_id, project = %self.cfg.project, ran_s = secs as u64, retired = life.retired, again_s = again.map(|d| d.as_secs()), %line, "daemon ended");
+        logs::note(&self.cfg.project, self.deployment(), worker_id, if again.is_some() { "stderr" } else { "stdout" }, &line);
+        self.changed.notify_waiters();
     }
 
     /// One line per invocation, with what the router and the worker know about it.
@@ -1442,9 +1736,77 @@ impl Pool {
         true
     }
 
+    /// A daemon's pool: as many copies as it asks for run, and one that ended starts again. They're
+    /// told to end when the project is paused and when the deployment isn't production any more.
+    async fn keep_running(self: Arc<Self>, keep: Keep) {
+        let mut tick = tokio::time::interval(REAP_INTERVAL);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = self.changed.notified() => {}
+            }
+            self.log_limiter.tick();
+            let now = Instant::now();
+            let closed = self.closed.load(Ordering::Relaxed);
+            let mut state = self.state.lock().unwrap();
+            self.expire(&mut state, now);
+            if closed || crate::budgets::paused(&self.cfg.project).is_some() {
+                // One that's still starting finds that nobody waits for it, and runs nothing.
+                state.starting.retain(|_, s| s.claimed);
+                self.tell_to_end(&mut state, keep.grace, if closed { "closing" } else { "paused" });
+                state.spawn_failures = 0;
+                state.next_spawn = None;
+            } else {
+                let due = state.next_spawn.is_none_or(|at| now >= at);
+                while due && state.workers.len() + state.starting.len() < keep.copies && self.spawn(&mut state, now, false, false) {}
+            }
+            if closed && state.workers.is_empty() && state.starting.is_empty() {
+                info!(pool = %self.cfg.name, ending = state.live, "pool closed");
+                return;
+            }
+        }
+    }
+
+    /// Have every copy of a daemon end by itself. Its tunnel stays up meanwhile, for its last lines.
+    fn tell_to_end(self: &Arc<Self>, state: &mut State, grace: Duration, reason: &'static str) {
+        for worker in std::mem::take(&mut state.workers) {
+            if let Some(life) = state.lives.get_mut(&worker.id) {
+                life.retired = Some(reason);
+            }
+            info!(worker = %worker.id, reason, "a daemon is told to end");
+            let pool = self.clone();
+            tokio::spawn(async move {
+                let request = hyper::Request::get(format!("http://forkrail-worker{}", forkrail_common::daemons::STOP_PATH))
+                    .version(hyper::Version::HTTP_2)
+                    .header(forkrail_common::LOGS_TOKEN_HEADER, &worker.token)
+                    .body(http_body_util::Empty::new().map_err(|never| match never {}).boxed())
+                    .expect("a valid request");
+                let mut sender = worker.sender.clone();
+                let ended = async {
+                    let _ = sender.send_request(request).await;
+                    while pool.state.lock().unwrap().lives.contains_key(&worker.id) {
+                        tokio::time::sleep(REAP_INTERVAL).await;
+                    }
+                };
+                if tokio::time::timeout(grace + LAST_WORDS, ended).await.is_err() {
+                    warn!(worker = %worker.id, "a daemon didn't end in its time");
+                    worker.stop.notify_one();
+                }
+            });
+        }
+    }
+
+    /// How many of its workers are still there, those that were told to end too.
+    pub fn open(&self) -> usize {
+        self.state.lock().unwrap().live
+    }
+
     /// Retire workers that are older than `max_age`, or idle for `idle` and not
     /// needed as a spare. Also starts spawns that waited out a back-off.
     pub async fn reap(self: Arc<Self>) {
+        if let Some(keep) = self.cfg.keep.clone() {
+            return self.keep_running(keep).await;
+        }
         let mut tick = tokio::time::interval(REAP_INTERVAL);
         let spare_max_idle = self.cfg.idle + WORKER_IDLE_GRACE - RETIRE_BEFORE_WORKER;
         // With a short `idle`, a worker retires when its `idle` runs out, not at the next tick:
@@ -1490,6 +1852,9 @@ impl Pool {
                 self.log_limiter.tick();
             }
             let mut state = self.state.lock().unwrap();
+            if by_tick && self.cfg.on_server {
+                self.look(&mut state, now);
+            }
             // Spares ride out dips in demand, but once there has been none for `idle`,
             // the pool drops to zero: a frozen environment costs nothing and thaws in
             // tens of milliseconds, while a hot spare is billed every second. Demand now
@@ -1572,6 +1937,32 @@ impl Pool {
     }
 }
 
+/// How many processors the server has.
+fn processors() -> u64 {
+    static HAS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get() as u64))
+}
+
+/// What a daemon's log says of its end, and of when it starts `again` unless it was told to end.
+fn daemon_end(outcome: &Result<Option<WorkerReport>, InvokeFailure>, memory_mb: u32, again: Option<Duration>) -> String {
+    let how = match outcome {
+        Ok(report) => match report.as_ref().and_then(|r| r.exit.as_deref()) {
+            Some(how) => format!("the program ended ({how})"),
+            None => "the program ended".to_owned(),
+        },
+        // Its deployment was replaced while it started.
+        Err(_) if again.is_none() => "the program ended before it had started".to_owned(),
+        Err(e) if e.message.contains(crate::boxes::OVER_LIMIT) => format!("the program went over its memory limit of {memory_mb} MB and was stopped. The limit is its \"resources\" in vercel.json"),
+        Err(e) if e.message.contains(crate::boxes::NO_MEMORY) => "the server ran out of memory, and the program was stopped. What runs at the same time needs more memory than the server has".to_owned(),
+        Err(e) => format!("the program couldn't run: {}", e.message),
+    };
+    match again {
+        // The word that has the log store and drains take a line for an error.
+        Some(again) => format!("forkrail: {}{how}. It starts again in {} s", if how.contains("(exit code 0)") { "" } else { "error: " }, again.as_secs()),
+        None => format!("forkrail: {how}, as it was told to"),
+    }
+}
+
 /// When a spawn that hasn't connected is taken for a cold start, given how long the pool's thaws
 /// take to connect lately.
 fn hedge_after(thaw_connect: Option<Duration>) -> Duration {
@@ -1633,6 +2024,7 @@ fn lease(worker: Arc<Worker>, route: &str, cost_kb: u64, cpu: u64, exclusive: bo
         cpu,
         admitted_alone,
         exclusive,
+        place: Mutex::new(None),
         _guard: guard,
     }
 }
@@ -1656,6 +2048,12 @@ struct Waiting<'a> {
     cpu: u64,
     /// When it began waiting.
     since: Instant,
+    /// One of the app's own copies asks (`Pool::acquire_for`).
+    own: bool,
+    /// On a server: the copies there are have no time for it, as was found last; and it stood in
+    /// line for them, and has its turn.
+    full: bool,
+    called: bool,
 }
 
 impl Drop for Waiting<'_> {
@@ -1692,6 +2090,7 @@ pub(crate) mod tests {
             idle_auto: false,
             max_age: Duration::from_secs(780),
             headroom_pct: 0,
+            on_server: false,
             tunnel_addr: "127.0.0.1:1".into(),
             cert_sha256: String::new(),
             acquire_timeout: Duration::from_secs(2),
@@ -1709,6 +2108,7 @@ pub(crate) mod tests {
             runtime: String::new(),
             entry: String::new(),
             egress: Vec::new(),
+            keep: None,
         }
     }
 
@@ -1803,6 +2203,154 @@ pub(crate) mod tests {
         assert!(pool.claim("someone-else.0123456789abcdef", &p.token).is_none(), "a slot that doesn't exist");
         assert!(pool.claim(&p.worker_id, &p.token).is_some());
         assert!(pool.claim(&p.worker_id, &p.token).is_none(), "once only");
+    }
+
+    /// On a server one copy of the app takes all its requests, however many wait on something, and
+    /// another one starts only when it has kept its processor busy for a while.
+    #[tokio::test]
+    async fn on_a_server_one_copy_takes_every_request_until_its_processor_is_busy() {
+        let (spawner, dir) = hanging_spawner();
+        let pool = Pool::new(PoolConfig { on_server: true, max_inflight: 800, max_workers: 2, ..single() }, spawner);
+        let connect = |pool: Arc<Pool>| async move {
+            let p = spawned(&pool).remove(0);
+            pool.claim(&p.worker_id, &p.token).unwrap();
+            pool.register(&p, tunnel().await, None)
+        };
+        let ask = |pool: &Arc<Pool>| {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.acquire("/slow", &[], false).await.unwrap() })
+        };
+        let waiting: Vec<_> = (0..40).map(|_| ask(&pool)).collect();
+        settle().await;
+        assert_eq!(counts(&pool), (1, 1, 0, 40), "one start for all of them");
+        let first = connect(pool.clone()).await;
+        let mut held = Vec::new();
+        for w in waiting {
+            held.push(w.await.unwrap());
+        }
+        assert_eq!((first.inflight(), counts(&pool)), (40, (1, 0, 1, 0)));
+
+        let later = |secs: f64| {
+            let mut state = pool.state.lock().unwrap();
+            pool.scale(&mut state, Instant::now() + Duration::from_secs_f64(secs));
+        };
+        first.busy.store(790, Ordering::Relaxed);
+        later(0.0);
+        later(9.0);
+        assert_eq!(counts(&pool).1, 0, "it still has time to spare");
+        first.busy.store(990, Ordering::Relaxed);
+        later(0.0);
+        later(1.0);
+        assert_eq!(counts(&pool).1, 0, "a busy moment starts nothing");
+        first.busy.store(100, Ordering::Relaxed);
+        later(1.5);
+        first.busy.store(990, Ordering::Relaxed);
+        later(1.6);
+        later(3.0);
+        assert_eq!(counts(&pool).1, 0, "nor two with a pause between them");
+        later(3.7);
+        assert_eq!(counts(&pool).1, 1);
+        later(9.0);
+        assert_eq!(counts(&pool).1, 1, "one at a time");
+
+        let second = connect(pool.clone()).await;
+        held.push(ask(&pool).await.unwrap());
+        assert_eq!((first.inflight(), second.inflight()), (40, 1), "the one with time to spare");
+        second.busy.store(900, Ordering::Relaxed);
+        held.push(ask(&pool).await.unwrap());
+        assert_eq!((first.inflight(), second.inflight()), (40, 2), "else the one with less to do");
+        later(0.0);
+        later(9.0);
+        assert_eq!(counts(&pool).1, 0, "no more copies than `max_workers`");
+        // A request that failed on both gets one more, which isn't held up by the cap.
+        let retry = {
+            let (pool, avoid) = (pool.clone(), [first.id.clone(), second.id.clone()]);
+            tokio::spawn(async move { pool.acquire("/slow", &avoid, false).await })
+        };
+        settle().await;
+        assert_eq!(counts(&pool), (3, 1, 2, 1));
+        retry.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An app on a server with one copy, which has its worker, and what `busy` says for the rest.
+    async fn app_on_server(wait: Duration) -> (Arc<Pool>, Arc<Worker>, PathBuf) {
+        let (spawner, dir) = hanging_spawner();
+        let pool = Pool::new(PoolConfig { on_server: true, max_inflight: 800, max_workers: 1, ..single() }, spawner);
+        pool.set_outlet(Outlet { wait, address: None });
+        let first = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.acquire("/", &[], false).await.unwrap() }
+        });
+        settle().await;
+        let worker = connect_one(&pool).await;
+        drop(first.await.unwrap());
+        (pool, worker, dir)
+    }
+
+    async fn connect_one(pool: &Arc<Pool>) -> Arc<Worker> {
+        let p = spawned(pool).remove(0);
+        pool.claim(&p.worker_id, &p.token).unwrap();
+        pool.register(&p, tunnel().await, None)
+    }
+
+    fn ask(pool: &Arc<Pool>) -> tokio::task::JoinHandle<Result<Lease, Unavailable>> {
+        let pool = pool.clone();
+        tokio::spawn(async move { pool.acquire("/", &[], false).await })
+    }
+
+    /// A full app's requests stand in line and get their turns in order, or hear that it's busy.
+    #[tokio::test]
+    async fn on_a_server_a_full_apps_requests_stand_in_line() {
+        let (pool, worker, dir) = app_on_server(Duration::from_millis(300)).await;
+        worker.gate.hold(2);
+        let (one, two) = (ask(&pool).await.unwrap().unwrap(), ask(&pool).await.unwrap().unwrap());
+        let third = ask(&pool);
+        settle().await;
+        let mut fourth = ask(&pool);
+        settle().await;
+        assert_eq!((worker.inflight(), counts(&pool)), (2, (1, 0, 1, 0)), "no other copy starts for them");
+        one.answered();
+        let third = third.await.unwrap().unwrap();
+        assert_eq!(worker.inflight(), 3, "the first still sends its answer, but its place is free");
+        settle().await;
+        assert!(!fourth.is_finished());
+        let busy = (&mut fourth).await.unwrap().err().expect("its time in line is over");
+        assert!(busy.busy && busy.crash.is_none());
+        // A place is free and nobody waits: the next one gets it at once.
+        drop((one, two, third));
+        assert!(ask(&pool).await.unwrap().is_ok());
+        // The app asks itself, for a request that it works on: that one would wait for it for ever.
+        worker.gate.hold(0);
+        assert!(pool.acquire_as("/", &[], Asks { own: true, ..Asks::default() }).await.is_ok());
+        // Its copy ends: who stands in line asks for a new one.
+        worker.gate.hold(0);
+        let waits = ask(&pool);
+        settle().await;
+        pool.remove(&worker.id);
+        pool.look(&mut pool.state.lock().unwrap(), Instant::now());
+        settle().await;
+        assert_eq!(counts(&pool).3, 1);
+        connect_one(&pool).await;
+        assert!(waits.await.unwrap().is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Those a full app has no time for are told to leave, if they may, before they stand in line.
+    #[tokio::test(start_paused = true)]
+    async fn on_a_server_what_a_full_app_has_no_time_for_may_leave() {
+        let (pool, worker, dir) = app_on_server(Duration::from_millis(100)).await;
+        let asks = |may_leave| pool.acquire_for("203.0.113.9", "/", &[], false, may_leave);
+        assert!(asks(true).await.is_ok(), "it stays here while the app has time");
+        worker.gate.hold(0);
+        let told = asks(true).await.err().unwrap();
+        assert!(told.elsewhere && !told.busy);
+        let busy = asks(false).await.err().unwrap();
+        assert!(busy.busy && !busy.elsewhere);
+        // No copy is up, and the new one takes long.
+        pool.remove(&worker.id);
+        assert!(asks(true).await.err().unwrap().elsewhere);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Work an app does behind an answer keeps its worker: for the next request, and until the
@@ -2290,5 +2838,36 @@ pub(crate) mod tests {
         assert!(unavailable.crash.is_none());
         assert!(started.elapsed() >= Duration::from_millis(400));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A daemon that ends at once starts again a second later, then after two, and no more once its
+    /// deployment isn't production any more.
+    #[tokio::test]
+    async fn a_daemon_that_ends_starts_again_later_each_time() {
+        let (spawner, dir) = failing_spawner(0.0, "");
+        let pool = Pool::new(PoolConfig { name: "d~worker".into(), on_server: true, keep: Some(Keep { copies: 2, grace: Duration::from_secs(1) }), ..single() }, spawner);
+        let kept = tokio::spawn(pool.clone().reap());
+        let failures = || pool.state.lock().unwrap().spawn_failures;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!((failures(), pool.open()), (2, 0), "both copies, once");
+        assert!(pool.state.lock().unwrap().next_spawn.is_some_and(|at| at > Instant::now() + Duration::from_secs(1)));
+        pool.close();
+        tokio::time::timeout(Duration::from_secs(1), kept).await.expect("its pool closes").unwrap();
+        assert_eq!(pool.deployment(), "d");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_daemons_log_says_how_it_ended() {
+        let report = |exit: Option<&str>| {
+            let report = serde_json::json!({"worker_id": "d~w.1", "env_id": "e", "env_invocations": 1, "requests": 0, "connect_ms": 1, "active_ms": 0, "end_reason": "app_exited", "rss_peak_kb": 1, "mem_total_kb": 1, "mem_available_kb": 1, "exit": exit});
+            Ok(Some(serde_json::from_value(report).unwrap()))
+        };
+        let again = Some(Duration::from_secs(4));
+        assert_eq!(daemon_end(&report(Some("exit code 1")), 512, again), "forkrail: error: the program ended (exit code 1). It starts again in 4 s");
+        assert_eq!(daemon_end(&report(Some("exit code 0")), 512, again), "forkrail: the program ended (exit code 0). It starts again in 4 s");
+        assert_eq!(daemon_end(&report(Some("SIGTERM")), 512, None), "forkrail: the program ended (SIGTERM), as it was told to");
+        let over = Err(InvokeFailure::other(format!("box 3501: {}", crate::boxes::OVER_LIMIT)));
+        assert!(daemon_end(&over, 512, again).contains("memory limit of 512 MB"));
     }
 }

@@ -288,13 +288,13 @@ fn go_safe(name: &str) -> String {
     name.replace('[', "p_").replace(']', "_")
 }
 
-/// The Go functions in `dir` (`files`, from `discover`), built into one program for Linux arm64
+/// The Go functions in `dir` (`files`, from `discover`), built into one program for Linux
 /// from a copy of the project in `work`. Returns the program.
 pub fn build_go(dir: &Path, files: &[String], work: &Path, cache: &Path, env: &BTreeMap<String, String>, log: &dyn BuildLog) -> Result<PathBuf> {
     log.step(buildlog::BUILDING);
     let (copy, built) = prepare_go(dir, files, work, log)?;
     let mut env = env.clone();
-    for (k, v) in [("GOOS", "linux"), ("GOARCH", "arm64"), ("CGO_ENABLED", "0"), ("GOTOOLCHAIN", "auto")] {
+    for (k, v) in [("GOOS", "linux"), ("GOARCH", crate::place::processor().go), ("CGO_ENABLED", "0"), ("GOTOOLCHAIN", "auto")] {
         env.entry(k.to_owned()).or_insert_with(|| v.to_owned());
     }
     env.entry("GOCACHE".to_owned()).or_insert_with(|| cache.join("go-build").display().to_string());

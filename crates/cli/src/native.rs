@@ -7,6 +7,7 @@
 //! - **Rust:** a `Cargo.toml` with one binary (or `default-run`), built with `cargo zigbuild` for
 //!   Linux arm64 with Amazon Linux 2023's glibc, here and in the builder alike: zig is the linker
 //!   and the C compiler for crates with C in them, which Lambda's images (the builder's) haven't got.
+//!   A server's builder has a compiler for the very system its apps run on, and uses `cargo build`.
 //!
 //! Vercel's own Go and Rust support is a function per file in `api/` (`api/*.go`, `api/*.rs`):
 //! that's forkrail's C18, refused here by name until then.
@@ -22,6 +23,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 use crate::buildlog::{self, BuildLog};
+use crate::place::{in_servers_builder, processor};
 use crate::vercel::Language;
 
 /// Where in the app's folder the program goes. The runtime runs `FORKRAIL_APP_ENTRY`, relative to
@@ -31,7 +33,6 @@ pub const BIN_DIR: &str = ".forkrail";
 pub const RUNTIME: &str = "provided.al2023";
 /// Amazon Linux 2023's glibc, which a Rust program built away from it must not need more of.
 const GLIBC: &str = "2.34";
-const RUST_TARGET: &str = "aarch64-unknown-linux-gnu";
 
 /// A Go or Rust server in a project.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,7 +239,7 @@ fn build_go(dir: &Path, server: &Server, cache: &Path, env: &BTreeMap<String, St
     let program = out.join(&server.name);
     let _ = std::fs::remove_file(&program);
     let mut env = env.clone();
-    for (k, v) in [("GOOS", "linux"), ("GOARCH", "arm64"), ("CGO_ENABLED", "0")] {
+    for (k, v) in [("GOOS", "linux"), ("GOARCH", processor().go), ("CGO_ENABLED", "0")] {
         env.entry(k.to_owned()).or_insert_with(|| v.to_owned());
     }
     env.entry("GOCACHE".to_owned()).or_insert_with(|| cache.join("go-build").display().to_string());
@@ -255,7 +256,7 @@ fn build_go(dir: &Path, server: &Server, cache: &Path, env: &BTreeMap<String, St
     }
     let mut command = Command::new("go");
     command.args(["build", "-trimpath"]).args(&flags).arg("-o").arg(&program).arg(&server.target).current_dir(dir);
-    log.info(&format!("go build -trimpath {} -o {} {}  (GOOS=linux GOARCH=arm64 CGO_ENABLED={})", flags.join(" "), server.entry(), server.target, env["CGO_ENABLED"]));
+    log.info(&format!("go build -trimpath {} -o {} {}  (GOOS=linux GOARCH={} CGO_ENABLED={})", flags.join(" "), server.entry(), server.target, env["GOARCH"], env["CGO_ENABLED"]));
     buildlog::run(&mut command, "go build", &env, log).map_err(|e| missing_tool(e, "go", "Go"))?;
     check_program(&program)?;
     Ok(program)
@@ -266,8 +267,8 @@ fn build_rust(dir: &Path, server: &Server, cache: &Path, env: &BTreeMap<String, 
     Ok(programs.remove(0))
 }
 
-/// Build the crate's binaries `bins` for Linux arm64, natively on the builder (Amazon Linux 2023
-/// on arm64, Lambda's own) or with cargo-zigbuild elsewhere; returns their programs, in order.
+/// Build the crate's binaries `bins` for Linux, natively on the builder (Amazon Linux 2023, as
+/// deployments run on) or with cargo-zigbuild elsewhere; returns their programs, in order.
 /// Cargo's registry and its target folder are under `cache`, which the builder keeps.
 pub fn build_rust_bins(dir: &Path, bins: &[String], cache: &Path, env: &BTreeMap<String, String>, log: &dyn BuildLog) -> Result<Vec<PathBuf>> {
     let mut env = env.clone();
@@ -276,7 +277,7 @@ pub fn build_rust_bins(dir: &Path, bins: &[String], cache: &Path, env: &BTreeMap
     if std::env::var_os("AWS_LAMBDA_FUNCTION_NAME").is_some() {
         env.entry("CARGO_HOME".to_owned()).or_insert_with(|| cache.join("cargo-home").display().to_string());
     }
-    // The builder's image has no C compiler: zig's `cc` for build scripts, for Cargo alone.
+    // The builder has its C compiler (zig's; a server's builder, GCC) for Cargo alone.
     if let Some(cc) = std::env::var_os("FORKRAIL_RUST_CC").filter(|d| Path::new(d).is_dir()) {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let joined = std::env::join_paths(std::iter::once(PathBuf::from(cc)).chain(std::env::split_paths(&path)))?;
@@ -285,9 +286,10 @@ pub fn build_rust_bins(dir: &Path, bins: &[String], cache: &Path, env: &BTreeMap
     // Plain output, without colours meant for a terminal.
     env.entry("CARGO_TERM_COLOR".to_owned()).or_insert_with(|| "never".to_owned());
     let target_dir = PathBuf::from(&env["CARGO_TARGET_DIR"]);
-    let mut args: Vec<String> = ["zigbuild", "--release", "--target"].map(str::to_owned).to_vec();
-    args.push(format!("{RUST_TARGET}.{GLIBC}"));
-    let out = target_dir.join(RUST_TARGET).join("release");
+    let target = format!("{}-unknown-linux-gnu", processor().machine);
+    let (build, asked) = if in_servers_builder() { ("build", target.clone()) } else { ("zigbuild", format!("{target}.{GLIBC}")) };
+    let mut args = vec![build.to_owned(), "--release".to_owned(), "--target".to_owned(), asked];
+    let out = target_dir.join(target).join("release");
     // A lockfile is kept to; without one cargo picks today's versions.
     if dir.join("Cargo.lock").is_file() {
         args.push("--locked".to_owned());
@@ -344,14 +346,10 @@ pub fn missing_tool(error: anyhow::Error, tool: &str, language: &str) -> anyhow:
     }
 }
 
-/// The program must be a Linux arm64 executable, or every worker would fail to start it.
+/// The program must be a Linux executable for where it runs, or every worker would fail to start it.
 pub fn check_program(path: &Path) -> Result<()> {
-    let mut head = [0u8; 20];
-    std::fs::File::open(path)
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
-        .with_context(|| format!("the build left no program at {}", path.display()))?;
-    if &head[..4] != b"\x7fELF" || head[4] != 2 || u16::from_le_bytes([head[18], head[19]]) != 183 {
-        bail!("{} isn't a Linux arm64 program", path.display());
+    if !processor().runs(path).with_context(|| format!("the build left no program at {}", path.display()))? {
+        bail!("{} isn't a Linux {} program", path.display(), processor().name);
     }
     Ok(())
 }

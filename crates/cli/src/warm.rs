@@ -31,6 +31,7 @@ use forkrail_common::{WarmReport, WarmRequest};
 use serde::Serialize;
 
 use crate::deploy::{Ctx, log, warn};
+use crate::place;
 use crate::state::{DeploymentRecord, ROUTES_KEY};
 
 /// Environments warmed in each region for a deployment that packs requests onto its workers:
@@ -167,7 +168,8 @@ async fn paused(ctx: &Ctx, project: &str) -> bool {
 /// once. Never an error: what didn't work is logged as a warning.
 pub async fn versions(ctx: &Ctx, project: &str, function: &str, versions: &[(String, String)], concurrent: bool) -> Warmed {
     let each = count(concurrent, std::env::var(COUNT_ENV).ok().as_deref());
-    if each == 0 || versions.is_empty() {
+    // On a server the router starts an app's box for its first visitor, in about 0.3 s.
+    if each == 0 || versions.is_empty() || place::on_server() {
         return Warmed::default();
     }
     let started = Instant::now();

@@ -27,6 +27,9 @@
 // default to its own), and its role allows no more. Locally, `node index.mjs serve [port]`
 // answers the same JSON over HTTP, with a folder of the bucket's layout (FORKRAIL_IMAGE_DIR, the
 // router's FORKRAIL_STATIC_DIR) in place of the bucket.
+//
+// On a server of one's own (serve.mjs) it has neither: the router sends the source's bytes, and
+// keeps the result itself, which always comes back whole, with `keptWith`, its metadata.
 
 import dns from 'node:dns/promises'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
@@ -338,6 +341,7 @@ async function store(key, body, contentType, meta) {
     await storeClient.send(new PutObjectCommand({ Bucket: STORE_BUCKET, Key: key, Body: body, ContentType: contentType, Metadata: metadata }))
     return
   }
+  if (!DIR) return
   const file = path.join(DIR, key)
   await mkdir(path.dirname(file), { recursive: true })
   // Written aside and renamed, so the router never reads half of one.
@@ -409,8 +413,10 @@ export async function handler(event) {
     const fixed = !fetched && immutable(cacheControl)
     const meta = { 'forkrail-created': created, 'forkrail-expires': expires, 'forkrail-max-age': age, 'forkrail-revalidate': fetched ? 0 : 1, 'forkrail-immutable': fixed ? 1 : 0, 'forkrail-optimized': optimized ? 1 : 0 }
     await store(event.store, out, contentType, meta)
+    const stored = Boolean(STORE_BUCKET || DIR)
     const answer = { ok: true, contentType, bytes: out.length, maxAge: age, revalidate: !fetched, immutable: fixed, expires, created, optimized }
-    if (out.length <= MAX_INLINE) answer.body = out.toString('base64')
+    if (!stored) answer.keptWith = Object.fromEntries(Object.entries(meta).map(([k, v]) => [k, String(v)]))
+    if (!stored || out.length <= MAX_INLINE) answer.body = out.toString('base64')
     return answer
   } catch (e) {
     if (e instanceof Refused) return { ok: false, status: e.status, code: e.code, message: e.message }
@@ -419,11 +425,8 @@ export async function handler(event) {
   }
 }
 
-// `node index.mjs serve [port]`: the router's FORKRAIL_IMAGE_URL for local runs, the same JSON
-// over HTTP. FORKRAIL_IMAGE_DIR is the router's FORKRAIL_STATIC_DIR.
-if (import.meta.url === `file://${process.argv[1]}` && process.argv[2] === 'serve') {
-  if (!DIR && !BUCKET) throw new Error('set FORKRAIL_IMAGE_DIR to the router\'s FORKRAIL_STATIC_DIR')
-  const port = Number(process.argv[3] ?? 3090)
+/// The same JSON over HTTP, on the loopback address.
+export function serve(port) {
   http
     .createServer(async (req, res) => {
       const chunks = []
@@ -443,5 +446,12 @@ if (import.meta.url === `file://${process.argv[1]}` && process.argv[2] === 'serv
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify(answer))
     })
-    .listen(port, '127.0.0.1', () => console.error(`forkrail-image on http://127.0.0.1:${port}/ (${DIR ?? BUCKET})`))
+    .listen(port, '127.0.0.1', () => console.error(`forkrail-image on http://127.0.0.1:${port}/ (${DIR ?? BUCKET ?? 'the router keeps the images'})`))
+}
+
+// `node index.mjs serve [port]`: the router's FORKRAIL_IMAGE_URL for local runs. FORKRAIL_IMAGE_DIR
+// is the router's FORKRAIL_STATIC_DIR.
+if (import.meta.url === `file://${process.argv[1]}` && process.argv[2] === 'serve') {
+  if (!DIR && !BUCKET) throw new Error('set FORKRAIL_IMAGE_DIR to the router\'s FORKRAIL_STATIC_DIR')
+  serve(Number(process.argv[3] ?? 3090))
 }

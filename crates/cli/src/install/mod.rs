@@ -1,4 +1,6 @@
-//! `forkrail install`: forkrail in an AWS account, from nothing, with one command.
+//! `forkrail install`: forkrail in an AWS account or on a server of one's own, from nothing, with one
+//! command. It asks which, unless it's said (`forkrail install aws`, `forkrail install server`). A server's
+//! part is in crates/cli/src/server_install.rs and server_setup.rs; this is AWS's:
 //!
 //! 1. Who the credentials are, and what the account holds already: an install the installer
 //!    started is continued from its record ([`record`]); one set up by hand is left alone.
@@ -34,7 +36,8 @@ use anyhow::{Context, Result, bail};
 use aws_config::{BehaviorVersion, Region, SdkConfig};
 use tokio::sync::mpsc;
 
-use crate::aws_signin;
+use crate::{aws_signin, server_install, server_setup};
+use page::Place;
 use checks::{Check, Verdict};
 use problem::Problem;
 use record::{Found, RECORD_KEY, ROUTES_KEY, Record};
@@ -49,6 +52,11 @@ pub const TOKEN_ENV: &str = "FORKRAIL_CLOUDFLARE_TOKEN";
 /// What the install's two machines and what comes with them cost a day, before apps' traffic: a
 /// t4g.small and a t4g.medium, their disks, two public addresses, two keys (us-east-1 prices).
 pub const PRICE_PER_DAY: &str = "about $1.80 a day";
+
+/// Whether forkrail can go on this very computer: it runs on Linux.
+pub const HERE: bool = cfg!(target_os = "linux");
+/// What sets a server up from its own shell.
+pub const SERVER_COMMAND: &str = "curl -fsSL https://forkrail.com/server | sudo sh";
 
 /// The regions offered, with their names: every region a new account has on (no opt-in ones).
 pub const REGIONS: &[(&str, &str)] = &[
@@ -102,6 +110,8 @@ pub fn who(arn: &str) -> String {
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    /// Where forkrail goes, when that was said; asked otherwise.
+    pub place: Option<Place>,
     pub profile: Option<String>,
     pub region: Option<String>,
     pub domain: Option<String>,
@@ -114,8 +124,16 @@ pub struct Options {
     pub terminal: bool,
     /// The release to install from: a folder with the binaries and packages (`forkrail release`
     /// makes one), uploaded from here. Without it, the account copies the published release for
-    /// this CLI's version itself.
+    /// this CLI's version itself. For a server, a release's file.
     pub release: Option<PathBuf>,
+}
+
+impl Options {
+    /// Where it goes, by what else was said: some of it is only for AWS, and so was all of it once.
+    fn said(&self) -> Option<Place> {
+        let aws = self.yes || self.email.is_some() || self.region.is_some() || self.profile.is_some() || self.release.as_ref().is_some_and(|r| r.is_dir());
+        self.place.or(aws.then_some(Place::Aws))
+    }
 }
 
 /// What happens, as the person sees it: the terminal prints these, the page shows them.
@@ -268,28 +286,146 @@ pub fn now_ms() -> u64 {
 
 /// `forkrail install`.
 pub async fn install(options: Options) -> Result<()> {
-    let (sender, receiver) = mpsc::unbounded_channel();
-    let report = Reporter::new(sender);
     // A page in the browser where there is one to open; the terminal otherwise (and as well).
     let page = if options.terminal || options.yes || options.check_only || !page::desktop() { None } else { page::Page::open().await };
-    if let Some(page) = &page
-        && !page::in_window()
-    {
+    if let Some(page) = page {
+        return on_page(options, &page).await;
+    }
+    let place = match options.said() {
+        Some(place) => place,
+        // Nobody to ask: as it was before there were servers.
+        None if !std::io::stdin().is_terminal() => Place::Aws,
+        None => match ask_place()? {
+            Some(place) => place,
+            None => return server_install::install_here(on_a_server(&options, String::new())?).await,
+        },
+    };
+    if place == Place::Aws {
+        return on_aws(options, None).await;
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("say which server, as ssh takes it: `forkrail install root@203.0.113.7`");
+    }
+    eprintln!("Your server, as ssh takes it: its address, with the user's name in front.");
+    let mut server = ask("Server (root@203.0.113.7)", None)?;
+    if server.is_empty() {
+        bail!("nothing was changed");
+    }
+    if !server.contains('@') && server.contains(['.', ':']) {
+        server.insert_str(0, "root@");
+    }
+    server_install::install(on_a_server(&options, server)?).await
+}
+
+/// What the terminal's way to a server takes, with the one question it has.
+fn on_a_server(options: &Options, server: String) -> Result<server_install::Options> {
+    let domain = match &options.domain {
+        None if !options.check_only => {
+            eprintln!("A domain is optional: without one, your apps are at ports of the server's address, and it can come later.");
+            Some(ask("Domain for your apps, such as apps.example.com (Enter for none)", Some(""))?).filter(|d| !d.is_empty())
+        }
+        given => given.clone(),
+    };
+    Ok(server_install::Options { server, domain, check_only: options.check_only, release: options.release.clone(), for_move: false })
+}
+
+/// Ask in the terminal where forkrail goes. None is this very machine.
+fn ask_place() -> Result<Option<Place>> {
+    let mut places = vec![("A server of yours (VPS), over SSH", Some(Place::Server)), ("Your AWS account", Some(Place::Aws))];
+    if HERE {
+        places[0].0 = "Another server of yours (VPS), over SSH";
+        places.insert(0, ("This machine", None));
+    }
+    eprintln!("Where should forkrail run?");
+    for (n, (place, _)) in places.iter().enumerate() {
+        eprintln!("  {}  {place}", n + 1);
+    }
+    loop {
+        let picked = ask("Its number", None)?;
+        match picked.parse::<usize>().ok().and_then(|n| places.get(n.checked_sub(1)?)) {
+            Some((_, place)) => return Ok(*place),
+            None if picked.is_empty() => bail!("nothing was changed"),
+            None => eprintln!("  Type a number from 1 to {}.", places.len()),
+        }
+    }
+}
+
+/// With the page. Until something changes, another place can be picked there.
+async fn on_page(options: Options, page: &page::Page) -> Result<()> {
+    if !page::in_window() {
         eprintln!("The installer's page is open in your browser: {}", page.url);
     }
-    let printer = tokio::spawn(print(receiver, page.clone()));
-    let result = run(options, report, page.as_ref()).await;
-    // The printer ends once every sender is gone, and every event is the page's then.
-    let _ = printer.await;
-    if let Some(page) = &page {
-        page.finish();
-        // The page shows the end before the installer goes: a page that isn't in front may look
-        // for news only now and then (browsers and macOS slow hidden pages down), and one that
-        // looks after the installer has gone shows it stopped halfway. In the Mac app's window
-        // it may wait long; the app knows it can close (page::ENDED_LINE).
-        let longest = if page::in_window() { std::time::Duration::from_secs(3600) } else { std::time::Duration::from_secs(60) };
-        page.shown(longest).await;
+    let mut place = options.said();
+    let work = async {
+        loop {
+            let picked = page.place(place.take()).await.context("the page closed")?;
+            let work = async {
+                match picked {
+                    Place::Aws => on_aws(options.clone(), Some(page)).await,
+                    Place::Server => server_setup::on_page(page, server_setup::Options { domain: options.domain.clone(), release: options.release.clone() }).await,
+                }
+            };
+            tokio::select! {
+                result = work => break result,
+                () = page.left() => {}
+            }
+        }
+    };
+    let result = tokio::select! {
+        result = work => result,
+        // What it held is gone by here: the connection to a server, and the script there.
+        () = stopped() => std::process::exit(130),
+    };
+    page.finish();
+    // The page shows the end before the installer goes: a page that isn't in front may look
+    // for news only now and then (browsers and macOS slow hidden pages down), and one that
+    // looks after the installer has gone shows it stopped halfway. In the Mac app's window
+    // it may wait long; the app knows it can close (page::ENDED_LINE).
+    let longest = if page::in_window() { std::time::Duration::from_secs(3600) } else { std::time::Duration::from_secs(60) };
+    page.shown(longest).await;
+    result
+}
+
+/// Somebody ends this: Ctrl+C, a closed terminal, or the Mac app.
+#[cfg(unix)]
+async fn stopped() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let on = |kind: SignalKind| async move {
+        match signal(kind) {
+            Ok(mut ended) => drop(ended.recv().await),
+            Err(_) => std::future::pending().await,
+        }
+    };
+    // An app that was killed says nothing: its installer has another parent then.
+    let alone = async {
+        let parent = std::os::unix::process::parent_id();
+        while !page::in_window() || std::os::unix::process::parent_id() == parent {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    };
+    tokio::select! {
+        () = on(SignalKind::interrupt()) => {}
+        () = on(SignalKind::terminate()) => {}
+        () = on(SignalKind::hangup()) => {}
+        () = alone => {}
     }
+}
+
+#[cfg(not(unix))]
+async fn stopped() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// In an AWS account.
+async fn on_aws(options: Options, page: Option<&page::Page>) -> Result<()> {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let report = Reporter::new(sender);
+    // (Gone with this, when the person picks another place meanwhile.)
+    let mut printer = tokio::task::JoinSet::new();
+    printer.spawn(print(receiver, page.cloned()));
+    let result = run(options, report, page).await;
+    // The printer ends once every sender is gone, and every event is the page's then.
+    let _ = printer.join_next().await;
     result
 }
 

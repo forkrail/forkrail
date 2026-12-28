@@ -38,6 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::buildlog::BuildLog;
 use crate::framework::{Framework, Output};
 use crate::package::{self, Entry, Source, TempDir};
+use crate::place::processor;
 
 /// For the user, and in a deployment's record.
 pub const NAME: &str = "Next.js";
@@ -2140,28 +2141,27 @@ fn check_size(entries: &BTreeMap<String, Entry>, dist: &Dist, prerender_bytes: u
         }
         largest.push((size, name));
     }
-    if total <= package::MAX_UNZIPPED {
+    if total <= package::max_unzipped() {
         return Ok(());
     }
     largest.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
     let mb = |bytes: u64| bytes as f64 / 1_048_576.0;
     let top: Vec<String> = largest.iter().take(3).map(|(size, name)| format!("{name} ({:.0} MB)", mb(*size))).collect();
     bail!(
-        "this {NAME} app's server is {:.0} MB unzipped, over the 250 MB a Lambda function's package may hold: node_modules {:.0} MB, {}/server {:.0} MB{}, the rest {:.0} MB; its largest files are {}. forkrail runs Next's server as one function for now: an app this large needs functions packaged as container images, which aren't supported yet",
+        "this {NAME} app's server is {:.0} MB unzipped, over {}: node_modules {:.0} MB, {}/server {:.0} MB{}, the rest {:.0} MB; its largest files are {}{}",
         mb(total),
+        package::limit_words(),
         mb(modules),
         dist.name,
         mb(server),
         if seeded || prerender_bytes == 0 { String::new() } else { format!(" (prerendered pages {:.0} MB of it)", mb(prerender_bytes)) },
         mb(total.saturating_sub(modules + server)),
-        top.join(", ")
+        top.join(", "),
+        crate::place::say(". forkrail runs Next's server as one function for now: an app this large needs functions packaged as container images, which aren't supported yet", "")
     )
 }
 
 // ---- sharp ----
-
-/// What Lambda runs: sharp's own name for it.
-const LAMBDA_PLATFORM: &str = "linux-arm64";
 
 /// A path's `@img/sharp-<platform>` or `@img/sharp-libvips-<platform>` folder, as (the path up to
 /// and with `@img/`, whether it's libvips, the platform, what follows the folder).
@@ -2180,25 +2180,28 @@ fn sharp_binary(name: &str) -> Option<(&str, bool, &str, &str)> {
     Some((&name[..at + "@img/".len()], libvips, platform, rest))
 }
 
-/// Put Linux arm64's sharp where the build machine's is, so Next's image optimizer works on
+/// Put the sharp of where the app runs in the place of the build machine's, so Next's image optimizer works on
 /// Lambda. In forkrail's builder the install is Lambda's already and nothing is done; elsewhere
 /// (`--local` on a Mac) the two packages are fetched from npm at the versions the project has.
 /// A failure is only warned of: everything but `/_next/image` works without.
 fn fix_sharp(entries: &mut BTreeMap<String, Entry>, fetch: FetchSharp, log: &dyn BuildLog) {
-    let foreign: Vec<String> = entries.keys().filter(|n| sharp_binary(n).is_some_and(|(_, _, platform, _)| platform != LAMBDA_PLATFORM)).cloned().collect();
+    let own = processor().sharp();
+    let foreign: Vec<String> = entries.keys().filter(|n| sharp_binary(n).is_some_and(|(_, _, platform, _)| platform != own)).cloned().collect();
     if foreign.is_empty() {
         return;
     }
     match swap_sharp(entries, &foreign, fetch, log) {
         Ok(()) => {}
         Err(e) => log.info(&format!(
-            "warning: sharp for Linux arm64 couldn't be put in the package ({e:#}): the app's own image optimizer (/_next/image) won't work on Lambda with this machine's sharp; build in the builder (deploy without --local) to have it"
+            "warning: sharp for Linux {} couldn't be put in the package ({e:#}): the app's own image optimizer (/_next/image) won't work on Lambda with this machine's sharp; build in the builder (deploy without --local) to have it",
+            processor().name
         )),
     }
 }
 
 fn swap_sharp(entries: &mut BTreeMap<String, Entry>, foreign: &[String], fetch: FetchSharp, log: &dyn BuildLog) -> Result<()> {
-    let package_of = |libvips: bool| format!("sharp-{}{LAMBDA_PLATFORM}", if libvips { "libvips-" } else { "" });
+    let own = processor().sharp();
+    let package_of = |libvips: bool| format!("sharp-{}{own}", if libvips { "libvips-" } else { "" });
     // Every place the build machine's packages are: a real folder gets Linux's files at the
     // version it had (a project may hold two), a link is pointed at the Linux folder beside what
     // it pointed at.
@@ -2238,7 +2241,7 @@ fn swap_sharp(entries: &mut BTreeMap<String, Entry>, foreign: &[String], fetch: 
     Ok(())
 }
 
-/// `@img/<package>` (sharp's Linux arm64 binary, or its libvips) at `version`, from npm, kept in
+/// `@img/<package>` (sharp's Linux binary, or its libvips) at `version`, from npm, kept in
 /// forkrail's cache folder for the next build: the package's own folder.
 fn fetch_sharp(package: &str, version: &str, log: &dyn BuildLog) -> Result<PathBuf> {
     if !version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')) {
@@ -2254,7 +2257,8 @@ fn fetch_sharp(package: &str, version: &str, log: &dyn BuildLog) -> Result<PathB
     std::fs::create_dir_all(&building)?;
     let mut npm = Command::new("npm");
     // The package alone: its own optional dependency (libvips) is fetched at the project's version.
-    npm.args(["install", "--force", "--no-save", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=optional", "--os=linux", "--cpu=arm64", "--libc=glibc", "--prefix"]).arg(&building);
+    npm.args(["install", "--force", "--no-save", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=optional", "--os=linux", "--libc=glibc"]);
+    npm.arg(format!("--cpu={}", processor().node)).arg("--prefix").arg(&building);
     npm.arg(format!("@img/{package}@{version}"));
     let output = npm.stdin(std::process::Stdio::null()).output().context("running npm")?;
     if !output.status.success() || !building.join("node_modules/@img").join(package).is_dir() {
@@ -3293,7 +3297,7 @@ mod tests {
         check_size(&entries, &dist, 0, false).unwrap();
         entries.insert("node_modules/bigger/index.node".to_owned(), sized("c", 60));
         let error = check_size(&entries, &dist, 150 << 20, false).unwrap_err().to_string();
-        assert!(error.contains("300 MB unzipped, over the 250 MB a Lambda function's package may hold"), "{error}");
+        assert!(error.contains("300 MB unzipped, over Lambda's 250 MB"), "{error}");
         assert!(error.contains("node_modules 100 MB") && error.contains(".next/server 200 MB (prerendered pages 150 MB of it)"), "{error}");
         assert!(error.contains("page_client-reference-manifest.js (200 MB)") && error.contains("container images"), "{error}");
     }

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs the forkrail CLI: the newest release's program for this computer, checked against its
-# SHA-256, into ~/.local/bin (or FORKRAIL_BIN). Then `forkrail install` sets forkrail up in your
-# own AWS account.
+# SHA-256, into ~/.local/bin (or FORKRAIL_BIN). Then `forkrail install` sets forkrail up, on a
+# server of your own or in your AWS account.
 #
 #   curl -fsSL https://forkrail.com/install | sh
 #

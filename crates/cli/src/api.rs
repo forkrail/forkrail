@@ -61,6 +61,11 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 impl Client {
+    /// `url`, which the API may give as a path at its own address.
+    fn absolute(&self, url: String) -> String {
+        if url.starts_with('/') { format!("{}{url}", self.base) } else { url }
+    }
+
     pub fn new(saved: &Saved) -> Result<Self> {
         Ok(Self { http: Http::new()?, base: saved.api.trim_end_matches('/').to_owned(), authorization: format!("Bearer {}", saved.token) })
     }
@@ -343,7 +348,7 @@ pub async fn begin_deploy(client: &Client, args: RemoteDeploy, progress: &Progre
     let dir = deploy::project_dir(&args.dir)?;
     let production = deploy::production_command(&args.dir, &dir, args.project.as_deref());
     // Read here too, so a vercel.json the builder would refuse fails before anything's uploaded.
-    let spec = vercel::read(&dir)?;
+    let spec = vercel::read_for_elsewhere(&dir)?;
     let project = match args.project {
         Some(name) => name,
         None => deploy::project_from_dir(&dir)?,
@@ -386,7 +391,7 @@ async fn upload(client: &Client, dir: &Path, project: &str, progress: &Progress)
         progress.done(&zipped.uploaded(false));
         return Ok(zipped.archive);
     }
-    let url = place.url.context("the API gave no address to upload to")?;
+    let url = client.absolute(place.url.context("the API gave no address to upload to")?);
     let body = Bytes::from(tokio::fs::read(&zipped.path).await.context("reading the zipped source")?);
     // The length goes with the body; the other headers are what the address was signed with.
     let headers: Vec<(&str, &str)> = place.headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case("content-length")).map(|(n, v)| (n.as_str(), v.as_str())).collect();
@@ -463,6 +468,7 @@ async fn follow(client: &Client, id: &str, progress: &Progress) -> Result<Option
                     continue;
                 }
                 let status = page.deployment.status;
+                progress.queued(status == Status::Queued);
                 if !status.in_progress() {
                     // Its last lines and its kept copy come a moment after it's recorded as ended.
                     let since = ended.get_or_insert_with(Instant::now).elapsed();
@@ -576,10 +582,10 @@ pub async fn delete_project(client: &Client, project: &str) -> Result<()> {
     check_project(project)?;
     let done: crate::project::Deleted = client.post(&format!("projects/{project}/delete"), json!({ "confirm": project })).await?;
     log(&format!(
-        "deleted {project}: {} deployments, {} domains, its function in {}",
+        "deleted {project}: {} deployments, {} domains{}",
         done.deployments,
         done.domains.len(),
-        if done.functions.is_empty() { "no region".to_owned() } else { done.functions.join(", ") }
+        if done.functions.is_empty() { String::new() } else { format!(", its function in {}", done.functions.join(", ")) }
     ));
     Ok(())
 }
@@ -658,6 +664,15 @@ struct ProjectSettings {
     /// than the setting, `Some(None)` for the router's default.
     #[serde(default, deserialize_with = "present")]
     max_inflight: Option<Option<u32>>,
+    /// The copies of it a server runs at most; absent from a dashboard that isn't a server's.
+    #[serde(default, deserialize_with = "present")]
+    copies: Option<Option<u32>>,
+    /// The size of its disk on a server; absent likewise.
+    #[serde(default, deserialize_with = "present")]
+    disk_gb: Option<Option<u32>>,
+    /// What it does when it's busy on a server; absent likewise.
+    #[serde(default)]
+    busy: Option<crate::busy::View>,
     #[serde(default)]
     role: Option<String>,
     #[serde(default)]
@@ -710,7 +725,7 @@ pub async fn project_settings(client: &Client, project: &str, change: &Change) -
     if change.role.is_some() || change.egress.is_some() {
         bail!("a project's IAM role and egress targets are the install's administrator's to change, with its AWS credentials: add --aws");
     }
-    change.check()?;
+    change.check_anywhere()?;
     let path = format!("projects/{project}/settings");
     // A change is answered with the settings as they are after it.
     let s: ProjectSettings = if change.is_empty() {
@@ -730,6 +745,21 @@ pub async fn project_settings(client: &Client, project: &str, change: &Change) -
         if let Some(v) = change.max_inflight {
             body.insert("max_inflight".into(), json!(v));
         }
+        if let Some(v) = change.copies {
+            body.insert("copies".into(), json!(v));
+        }
+        if let Some(v) = change.disk_gb {
+            body.insert("disk_gb".into(), json!(v));
+        }
+        if let Some(v) = change.busy.priority {
+            body.insert("priority".into(), json!(v));
+        }
+        if let Some(v) = change.busy.wait_s {
+            body.insert("wait_s".into(), json!(v));
+        }
+        if let Some(v) = &change.busy.overflow {
+            body.insert("overflow".into(), json!(v));
+        }
         if let Some(v) = &change.framework {
             body.insert("framework".into(), json!(v));
         }
@@ -741,6 +771,9 @@ pub async fn project_settings(client: &Client, project: &str, change: &Change) -
         }
         if let Some(v) = change.auto_assign_domains {
             body.insert("auto_assign_domains".into(), json!(v));
+        }
+        if let Some(v) = change.builds_on_github {
+            body.insert("builds_on_github".into(), json!(v));
         }
         // Skew protection, as control's `settings` names it.
         let skew = &change.skew;
@@ -778,6 +811,15 @@ pub async fn project_settings(client: &Client, project: &str, change: &Change) -
     if change.max_inflight.is_some() && s.max_inflight.is_none() {
         bail!("this dashboard doesn't know requests per worker yet, so they didn't change: it needs a newer release, or add --aws");
     }
+    if change.copies.is_some() && s.copies.is_none() {
+        bail!("copies are for an app on a server of one's own, and this dashboard isn't one's (or it's older than the setting), so nothing of it changed");
+    }
+    if change.disk_gb.is_some() && s.disk_gb.is_none() {
+        bail!("a disk is for an app on a server of one's own, and this dashboard isn't one's (or it's older than the setting), so nothing of it changed");
+    }
+    if !change.busy.is_empty() && s.busy.is_none() {
+        bail!("priority, waiting in line and overflow are for an app on a server of one's own, and this dashboard isn't one's (or it's older than the settings), so nothing of them changed");
+    }
     if change.keep_warm.is_some() && s.keep_warm.is_none() {
         bail!("this dashboard doesn't know keep-warm yet, so nothing of it changed: it needs a newer release, or add --aws");
     }
@@ -788,18 +830,25 @@ pub async fn project_settings(client: &Client, project: &str, change: &Change) -
         bail!("this dashboard doesn't know skew protection yet, so nothing of it changed: it needs a newer release, or add --aws");
     }
     let or_default = |v: Option<String>, default: &str| v.unwrap_or_else(|| format!("default ({default})"));
-    println!("memory:       {}", or_default(s.memory_mb.map(|m| format!("{m} MB")), "640 MB"));
-    println!("maxDuration:  {}", or_default(s.max_duration_s.map(|s| format!("{s} s")), "300 s"));
-    println!("concurrent:   {}", or_default(s.concurrent.map(|f| f.to_string()), "true"));
-    if let Some(max_inflight) = s.max_inflight {
-        println!("per worker:   {}", or_default(max_inflight.map(|n| format!("up to {n} requests at once")), "up to 10"));
+    if let Some(copies) = s.copies {
+        println!("{}", crate::project::on_server_lines(s.memory_mb, s.max_duration_s, copies, s.disk_gb.flatten()));
+        if let Some(busy) = &s.busy {
+            println!("{}", busy.lines());
+        }
+    } else {
+        println!("memory:       {}", or_default(s.memory_mb.map(|m| format!("{m} MB")), "640 MB"));
+        println!("maxDuration:  {}", or_default(s.max_duration_s.map(|s| format!("{s} s")), "300 s"));
+        println!("concurrent:   {}", or_default(s.concurrent.map(|f| f.to_string()), "true"));
+        if let Some(max_inflight) = s.max_inflight {
+            println!("per worker:   {}", or_default(max_inflight.map(|n| format!("up to {n} requests at once")), "up to 10"));
+        }
+        if let Some(regions) = &s.regions {
+            let home = s.home_region.clone().unwrap_or_else(|| forkrail_common::install::DEFAULT_HOME_REGION.to_owned());
+            println!("regions:      {}", if regions.is_empty() { format!("default (where production runs; {} for a new project)", crate::regions::describe(&[home])) } else { crate::regions::describe(regions) });
+        }
+        println!("role:         {}", s.role.unwrap_or_else(|| "default (forkrail-worker)".to_owned()));
+        println!("egress:       {}", if s.egress.is_empty() { "none".to_owned() } else { s.egress.join(", ") });
     }
-    if let Some(regions) = &s.regions {
-        let home = s.home_region.clone().unwrap_or_else(|| forkrail_common::install::DEFAULT_HOME_REGION.to_owned());
-        println!("regions:      {}", if regions.is_empty() { format!("default (where production runs; {} for a new project)", crate::regions::describe(&[home])) } else { crate::regions::describe(regions) });
-    }
-    println!("role:         {}", s.role.unwrap_or_else(|| "default (forkrail-worker)".to_owned()));
-    println!("egress:       {}", if s.egress.is_empty() { "none".to_owned() } else { s.egress.join(", ") });
     println!("framework:    {}", s.framework.as_deref().unwrap_or("auto (found from the project's files)"));
     for (label, value) in s.build.iter().flat_map(|b| b.shown()) {
         println!("{label:<14}{value}");
@@ -820,6 +869,15 @@ pub async fn project_settings(client: &Client, project: &str, change: &Change) -
             return Ok(());
         }
     }
+    if let Some(on) = change.builds_on_github {
+        println!("build on:     {}", crate::on_github::words(on));
+        if on {
+            log(&format!("the workflow that GitHub needs for it is in the project's settings, under Git, and `forkrail project {project} --build-on github` on the server prints it"));
+        }
+        if change.only_builds_on_github() {
+            return Ok(());
+        }
+    }
     if change.only_skew() {
         log("skew protection applies at once; builds and apps are told it's on (VERCEL_SKEW_PROTECTION_ENABLED) from the next deploy");
         return Ok(());
@@ -830,16 +888,16 @@ pub async fn project_settings(client: &Client, project: &str, change: &Change) -
     }
     if let Some(max_inflight) = change.max_inflight {
         log(&format!("{project}: deployments running concurrent compute take {}; the routers apply it within seconds", crate::project::inflight_words(max_inflight)));
-        if change.only_max_inflight() {
-            return Ok(());
-        }
+    }
+    if change.only_caps() {
+        return Ok(());
     }
     if change.auto_assign_domains.is_some() && change.framework.is_none() && !change.sets_build() && change.memory_mb.is_none() && change.max_duration_s.is_none() && change.concurrent.is_none() && change.regions.is_none() {
         log(&auto_assign_note(s.auto_assign_domains.unwrap_or(true)));
         return Ok(());
     }
     if !change.is_empty() {
-        log("takes effect on the next deploy or redeploy; a deployment's vercel.json wins over memory, maxDuration, concurrent compute (its `fluid`), regions and the build settings");
+        log(crate::project::next_deploy_note(s.copies.is_some()));
     }
     Ok(())
 }

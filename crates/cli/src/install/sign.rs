@@ -42,11 +42,16 @@ fn tar_name(version: &str) -> String {
 /// once `signature` (the `.sig` file's text) is the release key's over it, and the file names
 /// this version's release.
 pub fn verify(version: &str, sha256_file: &[u8], signature: &str) -> Result<String> {
-    let key = public_key().context("this build has no release key, so it can't check a release's signature")?;
-    verify_with(&key, version, sha256_file, signature)
+    verify_named(&tar_name(version), sha256_file, signature)
 }
 
-fn verify_with(key: &[u8], version: &str, sha256_file: &[u8], signature: &str) -> Result<String> {
+/// The same for another of a release's files, which its `.sha256` calls `named`.
+pub fn verify_named(named: &str, sha256_file: &[u8], signature: &str) -> Result<String> {
+    let key = public_key().context("this build has no release key, so it can't check a release's signature")?;
+    verify_with(&key, named, sha256_file, signature)
+}
+
+fn verify_with(key: &[u8], named: &str, sha256_file: &[u8], signature: &str) -> Result<String> {
     let signature = base64::engine::general_purpose::STANDARD.decode(signature.trim()).context("the release's signature isn't base64")?;
     UnparsedPublicKey::new(&ED25519, key)
         .verify(sha256_file, &signature)
@@ -55,8 +60,8 @@ fn verify_with(key: &[u8], version: &str, sha256_file: &[u8], signature: &str) -
     let mut words = text.split_whitespace();
     let (Some(sha256), Some(name)) = (words.next(), words.next()) else { bail!("the release's .sha256 says nothing") };
     let name = name.trim_start_matches('*');
-    if name != tar_name(version) {
-        bail!("the signed .sha256 is {name}'s, not {}'s", tar_name(version));
+    if name != named {
+        bail!("the signed .sha256 is {name}'s, not {named}'s");
     }
     if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         bail!("the signed .sha256 holds no SHA-256");
@@ -143,10 +148,10 @@ mod tests {
         let sha = "ab".repeat(32);
         let file = format!("{sha}  forkrail-release-0.2.0.tar\n");
         let sig = signed(&pair, &file);
-        assert_eq!(verify_with(pair.public_key().as_ref(), "0.2.0", file.as_bytes(), &sig).unwrap(), sha);
+        assert_eq!(verify_with(pair.public_key().as_ref(), &tar_name("0.2.0"), file.as_bytes(), &sig).unwrap(), sha);
         // shasum's binary mark.
         let starred = format!("{sha} *forkrail-release-0.2.0.tar\n");
-        assert_eq!(verify_with(pair.public_key().as_ref(), "0.2.0", starred.as_bytes(), &signed(&pair, &starred)).unwrap(), sha);
+        assert_eq!(verify_with(pair.public_key().as_ref(), &tar_name("0.2.0"), starred.as_bytes(), &signed(&pair, &starred)).unwrap(), sha);
     }
 
     #[test]
@@ -156,16 +161,16 @@ mod tests {
         let file = format!("{sha}  forkrail-release-0.2.0.tar\n");
         let key = pair.public_key().as_ref();
         // Another key's signature.
-        assert!(verify_with(key, "0.2.0", file.as_bytes(), &signed(&other, &file)).is_err());
+        assert!(verify_with(key, &tar_name("0.2.0"), file.as_bytes(), &signed(&other, &file)).is_err());
         // A changed file.
         let changed = format!("{}  forkrail-release-0.2.0.tar\n", "cd".repeat(32));
-        assert!(verify_with(key, "0.2.0", changed.as_bytes(), &signed(&pair, &file)).is_err());
+        assert!(verify_with(key, &tar_name("0.2.0"), changed.as_bytes(), &signed(&pair, &file)).is_err());
         // An older release's signed file, offered as a newer one's.
-        assert!(verify_with(key, "0.3.0", file.as_bytes(), &signed(&pair, &file)).is_err());
+        assert!(verify_with(key, &tar_name("0.3.0"), file.as_bytes(), &signed(&pair, &file)).is_err());
         // Not a SHA-256.
         let short = "abc  forkrail-release-0.2.0.tar\n";
-        assert!(verify_with(key, "0.2.0", short.as_bytes(), &signed(&pair, short)).is_err());
-        assert!(verify_with(key, "0.2.0", file.as_bytes(), "not base64!").is_err());
+        assert!(verify_with(key, &tar_name("0.2.0"), short.as_bytes(), &signed(&pair, short)).is_err());
+        assert!(verify_with(key, &tar_name("0.2.0"), file.as_bytes(), "not base64!").is_err());
     }
 
     #[test]
@@ -188,6 +193,6 @@ mod tests {
         assert!(!dir.path().join("forkrail-release-0.2.0.tar.sha256.sig").exists());
         let pair = Ed25519KeyPair::from_pkcs8(&std::fs::read(dir.path().join("release-key.pk8")).unwrap()).unwrap();
         let sig = signature(&pair, &std::fs::read(&file).unwrap());
-        assert_eq!(verify_with(&key, "0.2.0", &std::fs::read(&file).unwrap(), &sig).unwrap(), sha);
+        assert_eq!(verify_with(&key, &tar_name("0.2.0"), &std::fs::read(&file).unwrap(), &sig).unwrap(), sha);
     }
 }

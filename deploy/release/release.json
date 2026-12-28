@@ -2,8 +2,8 @@
   "monthly_usd": 55,
   "min_cli": "0.4.0",
   "notes": [
-    "forkrail logs -n shows at most 5000 rows and says so when asked for more. Over about 5200 it always failed before.",
-    "Coming from 0.3.0 or older, this also brings everything in 0.4.0: the new Usage page, New project, build settings and the AI agent parts. The changelog has the list.",
-    "After upgrading from 0.3.0 or older, update the CLI on every computer that deploys with AWS credentials: this release needs CLI 0.4.0. Coming from 0.3.0, your apps need no new deployment."
+    "forkrail now also runs on a server of your own, with no AWS account and no Docker. Your install on AWS stays as it is. How to set one up: https://forkrail.com/docs/open-source/server",
+    "On AWS this is a small release: connections that never ask for anything end after 20 seconds, and requests over one long HTTP/2 connection no longer fail now and then.",
+    "This release needs CLI 0.4.0 or later on every computer that deploys with AWS credentials. Coming from 0.3.0 or newer, your apps need no new deployment."
   ]
 }

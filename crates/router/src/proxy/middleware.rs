@@ -14,6 +14,7 @@
 //! deployment's maxDuration. Each call is logged in the request's access line (`middleware`, what
 //! it said; `middleware_ms`, how long it took).
 
+use super::elsewhere::{Away, Leave};
 use super::*;
 use forkrail_common::rules::middleware::{self as protocol, Destination, Verdict};
 use forkrail_common::rules::{Paused, Resume, Step};
@@ -65,7 +66,7 @@ pub fn strip_protocol(headers: &mut HeaderMap) {
 
 /// Call the middleware `pending` names and route on as it says, through any others the routes
 /// reach after it.
-pub async fn run(proxy: &Arc<Proxy>, target: &Target, head: &mut UpstreamHead, incoming: Incoming, mut pending: Pending, client_version: Version, log: &mut AccessLog) -> Ran {
+pub async fn run(proxy: &Arc<Proxy>, target: &Target, head: &mut UpstreamHead, incoming: Incoming, mut pending: Pending, client_version: Version, leave: &mut Option<Leave>, log: &mut AccessLog) -> Ran {
     let started = Instant::now();
     let Some(pool) = target.pool.clone() else {
         // A middleware route with no function to run it: a build forkrail would have refused.
@@ -93,11 +94,23 @@ pub async fn run(proxy: &Arc<Proxy>, target: &Target, head: &mut UpstreamHead, i
     for _ in 0..MAX_CALLS {
         let limit = pending.engine.max_duration(&pending.function).map_or(MIDDLEWARE_TIMEOUT, Duration::from_secs).min(pool.max_duration());
         let deadline = tokio::time::Instant::now() + limit;
-        let (response, lease) = match call(&pool, head, &mut body, &pending.function, deadline, log).await {
-            Ok(called) => called,
-            Err(response) => {
-                log.middleware_ms = Some(started.elapsed().as_millis() as u64);
-                return Ran::Answered(log_now(log, response, "middleware"));
+        let (response, lease) = loop {
+            match call(&pool, head, &mut body, &pending.function, deadline, leave, log).await {
+                Ok(called) => break called,
+                Err(Failed::Answer(response)) => {
+                    log.middleware_ms = Some(started.elapsed().as_millis() as u64);
+                    return Ran::Answered(log_now(log, response, "middleware"));
+                }
+                // The app has no time for the request: all of it goes to the other address, where its
+                // middleware runs too, or stands in line here after all.
+                Err(Failed::Leaves(away)) => {
+                    let taken = std::mem::replace(log, AccessLog::spent());
+                    let deadline = tokio::time::Instant::now() + pool.max_duration();
+                    match super::elsewhere::send(proxy, &away, body.take().expect("a buffered body is always there"), true, deadline, client_version, taken).await {
+                        Ok(response) => return Ran::Answered(response),
+                        Err(stays) => *log = stays,
+                    }
+                }
             }
         };
         let (mut parts, upstream) = response.into_parts();
@@ -247,9 +260,17 @@ async fn read_all(mut body: Incoming, headers: &HeaderMap, proxy: &Proxy, projec
     Ok(UpstreamBody::Buffered { bytes: bytes.freeze(), _room: Some(room) })
 }
 
+/// Why a call has no answer of the middleware's.
+enum Failed {
+    /// What the visitor hears.
+    Answer(Response<ResponseBody>),
+    /// The app has no time for it, and the request may leave.
+    Leaves(Box<Away>),
+}
+
 /// Send the middleware its call, on a worker of the deployment's pool. An attempt that never
 /// reached a worker is tried again on another; anything else is the middleware's failure.
-async fn call(pool: &Arc<Pool>, head: &UpstreamHead, body: &mut UpstreamBody, function: &str, deadline: tokio::time::Instant, log: &mut AccessLog) -> Result<(Response<Incoming>, Lease), Response<ResponseBody>> {
+async fn call(pool: &Arc<Pool>, head: &UpstreamHead, body: &mut UpstreamBody, function: &str, deadline: tokio::time::Instant, leave: &mut Option<Leave>, log: &mut AccessLog) -> Result<(Response<Incoming>, Lease), Failed> {
     let failed = |log: &mut AccessLog, code: &str| {
         log.middleware = Some("failed");
         coded(StatusCode::INTERNAL_SERVER_ERROR, code, "A server error has occurred")
@@ -267,7 +288,7 @@ async fn call(pool: &Arc<Pool>, head: &UpstreamHead, body: &mut UpstreamBody, fu
     for _ in 0..MAX_ATTEMPTS {
         log.attempts += 1;
         let queued = Instant::now();
-        let acquired = tokio::time::timeout_at(deadline, pool.acquire(function, &tried, false)).await;
+        let acquired = tokio::time::timeout_at(deadline, pool.acquire_for(&log.client, function, &tried, false, Leave::may(leave.as_ref(), body))).await;
         log.queue += queued.elapsed();
         let lease = match acquired {
             Ok(Ok(lease)) => lease,
@@ -275,13 +296,20 @@ async fn call(pool: &Arc<Pool>, head: &UpstreamHead, body: &mut UpstreamBody, fu
             Ok(Err(Unavailable { crash: Some(crash), .. })) => {
                 crash.log(Some(&log.request_id));
                 log.worker = Some(crash.worker.clone());
-                return Err(failed(log, "MIDDLEWARE_INVOCATION_FAILED"));
+                return Err(Failed::Answer(failed(log, "MIDDLEWARE_INVOCATION_FAILED")));
+            }
+            Ok(Err(Unavailable { busy, elsewhere, retry_after, .. })) if busy || elsewhere => {
+                if let Some(Leave::When(away)) = leave.take_if(|_| elsewhere) {
+                    return Err(Failed::Leaves(away));
+                }
+                log.middleware = Some("unavailable");
+                return Err(Failed::Answer(busy_response(&head.headers, &log.request_id, retry_after)));
             }
             Ok(Err(unavailable)) => {
                 log.middleware = Some("unavailable");
-                return Err(service_unavailable(unavailable.retry_after));
+                return Err(Failed::Answer(service_unavailable(unavailable.retry_after)));
             }
-            Err(_) => return Err(timed_out(log)),
+            Err(_) => return Err(Failed::Answer(timed_out(log))),
         };
         log.worker = Some(lease.worker.id.clone());
         log.start = Some(lease.start);
@@ -291,14 +319,15 @@ async fn call(pool: &Arc<Pool>, head: &UpstreamHead, body: &mut UpstreamBody, fu
         let mut sender = lease.sender();
         let sent = match tokio::time::timeout_at(deadline, sender.try_send_request(request)).await {
             Ok(sent) => sent,
-            Err(_) => return Err(timed_out(log)),
+            Err(_) => return Err(Failed::Answer(timed_out(log))),
         };
+        lease.answered();
         match sent {
             Ok(response) if response.headers().contains_key(CRASHED_HEADER) => {
                 // The app died of an error the middleware threw: the worker goes with it.
                 warn!(request = %log.request_id, worker = %lease.worker.id, "middleware's app crashed");
                 pool.worker_died(&lease.worker);
-                return Err(failed(log, "MIDDLEWARE_INVOCATION_FAILED"));
+                return Err(Failed::Answer(failed(log, "MIDDLEWARE_INVOCATION_FAILED")));
             }
             Ok(response) if response.headers().contains_key(RETRY_HEADER) => {
                 // The app or its connection failed under it: the middleware's failure, as a
@@ -307,7 +336,7 @@ async fn call(pool: &Arc<Pool>, head: &UpstreamHead, body: &mut UpstreamBody, fu
                 if response.headers().get(RETRY_HEADER).is_none_or(|v| v != RETRY_APP_CONNECTION) {
                     pool.remove(&lease.worker.id);
                 }
-                return Err(failed(log, "MIDDLEWARE_INVOCATION_FAILED"));
+                return Err(Failed::Answer(failed(log, "MIDDLEWARE_INVOCATION_FAILED")));
             }
             Ok(response) => return Ok((response, lease)),
             Err(mut e) => {
@@ -319,11 +348,11 @@ async fn call(pool: &Arc<Pool>, head: &UpstreamHead, body: &mut UpstreamBody, fu
                 }
                 warn!(request = %log.request_id, worker = %lease.worker.id, error = %error_chain(e.error()), "middleware call failed");
                 pool.worker_died(&lease.worker);
-                return Err(failed(log, "MIDDLEWARE_INVOCATION_FAILED"));
+                return Err(Failed::Answer(failed(log, "MIDDLEWARE_INVOCATION_FAILED")));
             }
         }
     }
-    Err(failed(log, "MIDDLEWARE_INVOCATION_FAILED"))
+    Err(Failed::Answer(failed(log, "MIDDLEWARE_INVOCATION_FAILED")))
 }
 
 /// Read what's left of an answer whose body the protocol ignores, so the worker's stream ends

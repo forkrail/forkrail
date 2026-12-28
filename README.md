@@ -25,7 +25,7 @@
 <p align="center">
   <a href="https://forkrail.com"><b>Website</b></a>
   &nbsp;·&nbsp;
-  <a href="https://forkrail.com/docs"><b>Docs</b></a>
+  <a href="https://forkrail.com/docs/open-source"><b>Docs</b></a>
   &nbsp;·&nbsp;
   <a href="#quickstart"><b>Quickstart</b></a>
   &nbsp;·&nbsp;
@@ -88,13 +88,23 @@ irm https://forkrail.com/install.ps1 | iex
 
 On a Mac you can [download the app](https://forkrail.com/download/mac) instead. It runs the same installer in a window of its own.
 
-### 2. Set forkrail up in your AWS account
+### 2. Set forkrail up
 
 ```bash
 forkrail install
 ```
 
-You need:
+It asks where forkrail should run: on a server of your own, or in your AWS account.
+
+**On a server (VPS)** you need its address and your SSH login, on Ubuntu 24.04 or Debian 12 and newer. It takes about 2 minutes, and a domain is optional. Or run this on the server itself:
+
+```bash
+curl -fsSL https://forkrail.com/server | sudo sh
+```
+
+[docs/server.md](docs/server.md) has the rest about servers.
+
+**In your AWS account** you need:
 
 - an AWS account, signed in as an administrator (the installer opens AWS's sign-in page for you);
 - a domain whose DNS is on Cloudflare (the free plan is enough);
@@ -106,12 +116,12 @@ To upgrade later, press **Upgrade** in the dashboard (Settings > Updates), or up
 
 ### 3. Deploy
 
-Open your dashboard at `https://dashboard.<your-domain>`, click **New project** and pick a repository. From then on every push deploys.
+Open your dashboard (on a server, the installer ends with its link; on AWS it's at `https://dashboard.<your-domain>`), click **New project** and pick a repository. From then on every push deploys.
 
 Or deploy from a terminal:
 
 ```bash
-forkrail login https://dashboard.example.com   # once: sign in with GitHub
+forkrail login https://dashboard.example.com   # once: your dashboard's address
 
 cd my-app
 forkrail                    # a preview:  https://my-app-1a2b3c4d.example.com
@@ -160,6 +170,16 @@ flowchart LR
 - **The dashboard** is itself a forkrail project. Changes it makes (promote, roll back, settings) go through a control function that checks who asked.
 - **Logs and analytics** go to ClickHouse on one small instance, and are exported to S3 every 10 minutes.
 
+## On a server of your own
+
+forkrail also runs on one Linux server from any provider, with no AWS account and no Docker:
+
+```bash
+curl -fsSL https://forkrail.com/server | sudo sh
+```
+
+You get the same dashboard, CLI and deploys, each app in a locked box of its own, and Postgres, backups and always-on programs besides. [docs/server.md](docs/server.md) explains it.
+
 ## What it costs
 
 The software is free and open source. In your AWS account, the parts that are always on (the router, the log server, disks and addresses) cost about $55 a month. Routers in more regions add to that. Everything else is usage at AWS's own prices, and the dashboard shows it item by item. Spend limits keep it within the budget you set.
@@ -184,7 +204,7 @@ This is all of forkrail except the dashboard, which is [forkrail/dashboard](http
 | `packages/analytics` | `@forkrail/analytics`, Web Analytics for apps on forkrail. |
 | `test-apps` | Small apps in each supported framework and language, used to test deploys. |
 | `tools` | Checks that run against a router: tenant isolation, routing compared with Vercel, and a memory-size tuner for functions. |
-| `docs` | Installing ([install.md](docs/install.md)) and deploying ([deploying.md](docs/deploying.md)). |
+| `docs` | Installing ([install.md](docs/install.md)), on a server of your own ([server.md](docs/server.md)), and deploying ([deploying.md](docs/deploying.md)). |
 
 ## Build from source
 

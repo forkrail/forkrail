@@ -81,9 +81,12 @@ impl Analytics {
             .store
             .get_value(ENDPOINT_KEY)
             .await?
-            .context("this install has no log store yet (`forkrail install` sets one up)")?;
+            .with_context(|| match crate::place::on_server() {
+                true => "this server has no log store yet: forkrail-server makes it when it starts (`systemctl status forkrail-server`)",
+                false => "this install has no log store yet (`forkrail install` sets one up)",
+            })?;
         let pem = match ctx.store.s3.get_object().bucket(&ctx.store.bucket).key(CERT_KEY).send().await {
-            Ok(out) => out.body.collect().await.context("reading the analytics box's certificate")?.into_bytes(),
+            Ok(out) => out.body.collect().await.context("reading the log store's certificate")?.into_bytes(),
             Err(e) => bail!("reading s3://{}/{CERT_KEY}: {}", ctx.store.bucket, DisplayErrorContext(&e)),
         };
         let der = pem_to_der(&String::from_utf8_lossy(&pem))?;
@@ -105,7 +108,7 @@ impl Analytics {
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
-        let ip: IpAddr = endpoint.public_ip.parse().context("the analytics box's address")?;
+        let ip: IpAddr = endpoint.public_ip.parse().context("the log store's address")?;
         reach(ctx, ip, endpoint.https_port).await?;
         Ok(Self {
             ip,
@@ -156,13 +159,13 @@ impl Analytics {
                     *conn = None;
                     continue;
                 }
-                Err(e) => return Err(e).context("querying the analytics box"),
+                Err(e) => return Err(e).context("querying the log store"),
             };
             let status = response.status();
-            let body = response.into_body().collect().await.context("reading the analytics box's answer")?.to_bytes();
+            let body = response.into_body().collect().await.context("reading the log store's answer")?.to_bytes();
             let text = String::from_utf8_lossy(&body).into_owned();
             if !status.is_success() {
-                bail!("the analytics box answered {status}: {}", text.trim());
+                bail!("the log store answered {status}: {}", text.trim());
             }
             return Ok(text);
         }
@@ -171,12 +174,15 @@ impl Analytics {
 
     async fn open(&self) -> Result<SendRequest<Full<Bytes>>> {
         let addr = (self.ip, self.port);
-        let hint = "is the box running, and was this computer's address allowed? (`forkrail logs` allows it once)";
+        let hint = match crate::place::on_server() {
+            true => "is forkrail-server running? `systemctl status forkrail-server`",
+            false => "is the box running, and was this computer's address allowed? (`forkrail logs` allows it once)",
+        };
         let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
-            .with_context(|| format!("connecting to the analytics box at {}:{} timed out ({hint})", self.ip, self.port))?
-            .with_context(|| format!("connecting to the analytics box at {}:{} ({hint})", self.ip, self.port))?;
-        let tls = self.connector.connect(ServerName::IpAddress(self.ip.into()), tcp).await.context("TLS with the analytics box")?;
+            .with_context(|| format!("connecting to the log store at {}:{} timed out ({hint})", self.ip, self.port))?
+            .with_context(|| format!("connecting to the log store at {}:{} ({hint})", self.ip, self.port))?;
+        let tls = self.connector.connect(ServerName::IpAddress(self.ip.into()), tcp).await.context("TLS with the log store")?;
         let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
         tokio::spawn(async move {
             let _ = connection.await;
@@ -188,7 +194,7 @@ impl Analytics {
 /// Whether this computer reaches the box at `ip`:`port`; if it doesn't in a moment, let its address
 /// in (`allow_this_computer`) and wait until it does.
 async fn reach(ctx: &Ctx, ip: IpAddr, port: u16) -> Result<()> {
-    if knocks(ip, port, PROBE_TIMEOUT).await {
+    if crate::place::on_server() || knocks(ip, port, PROBE_TIMEOUT).await {
         return Ok(());
     }
     let me = allow_this_computer(ctx, port).await?;
@@ -199,7 +205,7 @@ async fn reach(ctx: &Ctx, ip: IpAddr, port: u16) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    bail!("this computer ({me}) is allowed through the log store's firewall, yet {ip}:{port} doesn't answer: is the analytics box running?")
+    bail!("this computer ({me}) is allowed through the log store's firewall, yet {ip}:{port} doesn't answer: is the log store running?")
 }
 
 async fn knocks(ip: IpAddr, port: u16, within: Duration) -> bool {
@@ -285,7 +291,7 @@ fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
     if body.is_empty() {
         bail!("no certificate in s3://…/{CERT_KEY}");
     }
-    base64::engine::general_purpose::STANDARD.decode(body.trim()).context("decoding the analytics box's certificate")
+    base64::engine::general_purpose::STANDARD.decode(body.trim()).context("decoding the log store's certificate")
 }
 
 /// Accepts the one certificate whose SHA-256 it was given. The box's address is pinned the same

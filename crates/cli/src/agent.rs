@@ -374,6 +374,9 @@ pub struct LogsQuery {
     /// With `output`: `error`, `warning`, `info`, ….
     #[serde(default)]
     pub level: Option<String>,
+    /// On a server: what this always-on program printed (`daemons`), by its name.
+    #[serde(default)]
+    pub program: Option<String>,
     /// One request in full, with what its app printed while it ran.
     #[serde(default)]
     pub request: Option<String>,
@@ -445,20 +448,19 @@ pub async fn runtime_logs(client: &Client, q: LogsQuery) -> Result<Value> {
     }
     let since = observe::parse_time(q.since.as_deref().unwrap_or("1h"), now)?;
     let until = q.until.as_deref().map(|u| observe::parse_time(u, now)).transpose()?.unwrap_or(now + 3_600_000_000);
-    if q.output {
-        let rows = query(
-            client,
-            project,
-            "lines",
-            params(&[
-                ("since", json!(since.to_string())),
-                ("until", json!(until.to_string())),
-                ("search", json!(q.search.clone().unwrap_or_default())),
-                ("level", json!(q.level.clone().unwrap_or_default())),
-                ("limit", json!(limit.to_string())),
-            ]),
-        )
-        .await?;
+    let program = q.program.as_ref().filter(|p| !p.is_empty());
+    if q.output || program.is_some() {
+        let mut asked = params(&[
+            ("since", json!(since.to_string())),
+            ("until", json!(until.to_string())),
+            ("search", json!(q.search.clone().unwrap_or_default())),
+            ("level", json!(q.level.clone().unwrap_or_default())),
+            ("limit", json!(limit.to_string())),
+        ]);
+        if let Some(program) = program {
+            asked.insert("program".to_owned(), json!(observe::of_program(program)));
+        }
+        let rows = query(client, project, if program.is_some() { "program_lines" } else { "lines" }, asked).await?;
         let mut rows: Vec<Value> = rows.into_iter().map(timed).collect();
         rows.reverse();
         return Ok(json!({ "project": project, "since": format!("{} UTC", observe::format_us(since)), "count": rows.len(), "output": rows }));

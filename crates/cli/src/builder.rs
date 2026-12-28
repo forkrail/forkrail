@@ -255,7 +255,7 @@ impl Builder {
     /// The build itself, until it ends, is canceled, or runs out of time.
     async fn build(&self, job: &Job, order: &Order, src: &Path, out: &Path, report: Arc<Report>, deadline_ms: u64) -> Result<Ending> {
         let opts = Options {
-            package: package::Options { bootstrap: self.bootstrap.clone(), python: self.python.clone(), no_cache: order.no_cache },
+            package: package::Options { bootstrap: self.bootstrap.clone(), python: self.python.clone(), no_cache: order.no_cache, beside: Default::default() },
             prebuilt: false,
             // Its node_modules is an earlier build's, or isn't there: the install command decides.
             install: Install::Always,
@@ -287,8 +287,9 @@ impl Builder {
             done = &mut task => return done.context("the build stopped")?.map(Some),
             _ = self.watch(job) => Ok(None),
             _ = tokio::time::sleep(left) => Err(anyhow::anyhow!(
-                "the build didn't finish within {} minutes, the builder's limit (Lambda's 15 minutes); build with --local for a longer one",
-                (left.as_secs() + 30) / 60
+                "the build didn't finish within {} minutes, the builder's limit{}",
+                (left.as_secs() + 30) / 60,
+                crate::place::say(" (Lambda's 15 minutes); build with --local for a longer one", "")
             )),
         };
         buildlog::stop_commands();

@@ -1,10 +1,31 @@
 # Installing forkrail
 
-forkrail runs in your own AWS account. One command sets it up: `forkrail install`. It checks
-the account first and changes nothing until the checks pass, then makes everything in order. If
-a step fails, it says what went wrong and how to fix it, and running it again continues from that
-step. An account holds one install: run it again on an account that has one and it finishes what's
-missing, or says there's nothing to do.
+forkrail runs on a server of your own (a VPS) or in your own AWS account. One command sets up either:
+`forkrail install`. It opens a page in your browser that asks first where forkrail should run.
+
+| | Your own server | Your AWS account |
+| --- | --- | --- |
+| You need | One Linux server and its SSH login | An AWS account, a domain with its DNS on Cloudflare, a GitHub account |
+| It takes | About 2 minutes | 15 to 40 minutes |
+| It costs | What the server costs | About $1.80 a day, plus what the apps use |
+| Fits | Most projects | More visitors than one server can take, or apps in several regions |
+
+If you know already, say so, and it doesn't ask:
+
+| Command | What it does |
+| --- | --- |
+| `forkrail install` | Asks where |
+| `forkrail install server` | On a server: asks for its address and signs in over SSH |
+| `forkrail install root@203.0.113.7` | On that server, all in the terminal |
+| `forkrail install here` | On this machine, a Linux server you're signed in to |
+| `forkrail install aws` | In your AWS account |
+
+Everything about a server is in [server.md](server.md). The rest of this page is about AWS.
+
+On AWS, the installer checks the account first and changes nothing until the checks pass, then makes
+everything in order. If a step fails, it says what went wrong and how to fix it, and running it again
+continues from that step. An account holds one install: run it again on an account that has one and it
+finishes what's missing, or says there's nothing to do.
 
 ## Get the CLI
 
@@ -63,7 +84,7 @@ Nothing else: no Docker, no Rust, no AWS CLI on the machine that installs.
 ## Run it
 
 ```bash
-forkrail install
+forkrail install aws
 ```
 
 Everything you do happens in the first few minutes, in this order:

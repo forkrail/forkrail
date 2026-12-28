@@ -514,7 +514,10 @@ fn check_domain(domain: &str, base: &str, renamed_to: Option<&str>) -> Result<()
     // The names kept for forkrail's own site (`app.forkrail.com`) are the exception: no project
     // can take them as a name, so the site's projects take them as domains.
     let reserved = domain.strip_suffix(&format!(".{base}")).is_some_and(|label| RESERVED_NAMES.contains(&label) || Some(label) == renamed_to);
-    if (bare == base || bare.ends_with(&format!(".{base}"))) && !reserved {
+    // A server's domain is all its own: the bare name is the dashboard's until a project takes it
+    // (server_dashboard.rs).
+    let whole = domain == base && crate::place::on_server();
+    if (bare == base || bare.ends_with(&format!(".{base}"))) && !reserved && !whole {
         bail!("{domain} is under {base}, where projects get their hosts already");
     }
     Ok(())
@@ -660,6 +663,7 @@ mod tests {
             max_inflight: None,
             cpu_target_pct: None,
             max_workers: None,
+            disk_gb: None,
             idle_ms: None,
             headroom_pct: None,
             max_duration_s: 60,
@@ -674,6 +678,7 @@ mod tests {
             images: None,
             schedules: Vec::new(),
             queues: Vec::new(),
+            daemons: None,
             created: None,
             skew_id: None,
             next: None,

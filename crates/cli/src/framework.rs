@@ -939,6 +939,11 @@ impl Framework {
         }
     }
 
+    /// Whether it's Vercel's "Other": the project's `public/`, or the whole folder without one.
+    pub fn whole_folder(&self) -> bool {
+        self.find == Output::PublicOrRoot
+    }
+
     /// The folder of static files the site serves, after the build.
     pub fn public_dir(&self, dir: &Path) -> PathBuf {
         let output = self.output_dir(dir);
@@ -2052,6 +2057,7 @@ mod tests {
             bulk_redirects: None,
             schedules: Vec::new(),
             queues: Vec::new(),
+            daemons: Vec::new(),
             backend: None,
             version: None,
             functions: Vec::new(),

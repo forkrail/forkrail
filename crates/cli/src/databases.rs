@@ -7,14 +7,15 @@
 //!
 //! - Providers ("partners" here): Neon, Supabase and Prisma Postgres (Postgres), Upstash (Redis) and
 //!   Turso (SQLite), each linked once with a key made there; and "Another provider", any Postgres or
-//!   Redis by its URL.
+//!   Redis by its URL. On a server of one's own there's "This server" too: its own Postgres, with no
+//!   account anywhere (`crates/server/src/postgres.rs`).
 //! - `state/databases/install.json` in the home bucket: the links (which provider, which account,
 //!   who linked it) and the databases (name, kind, provider, the provider's own id, region,
 //!   connected projects and the env var names each got). No secret is ever in it.
 //! - SSM SecureStrings under the install's env key: a link's key at
 //!   `/forkrail/databases/install/links/<partner>`, and what a database needs that its provider
-//!   can't give again (Supabase's database password, Prisma's and Turso's connection, another
-//!   provider's URL) at `/forkrail/databases/install/db/<id>`. Only control reads them (and anyone
+//!   can't give again (Supabase's and the server's own database passwords, Prisma's and Turso's
+//!   connection, another provider's URL) at `/forkrail/databases/install/db/<id>`. Only control reads them (and anyone
 //!   with the AWS account's own credentials, as `forkrail db --aws`); the dashboard's role can't
 //!   decrypt them, and they never go back to a browser. A connection string is asked of the provider
 //!   each time it's needed, and lives on only in the env vars of the projects it's connected to.
@@ -28,6 +29,7 @@ use std::fmt;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
+use forkrail_common::boxes::{HOST_ADDRESS, POSTGRES_PORT_IN_BOX};
 use forkrail_common::install::ENV_KEY_ALIAS;
 use forkrail_common::regions::{FUNCTION_REGIONS, function_region, nearest};
 use hyper::Method;
@@ -37,6 +39,7 @@ use serde_json::{Value, json};
 
 use crate::deploy::{Ctx, check_project, check_user_env_key};
 use crate::fetch::Http;
+use crate::{place, server_care};
 use crate::state::{EnvTarget, Project, now_rfc3339, project_key};
 
 const ALL_TARGETS: [EnvTarget; 3] = [EnvTarget::Production, EnvTarget::Preview, EnvTarget::Development];
@@ -96,7 +99,8 @@ impl Kind {
     }
 }
 
-/// Who runs a database: a provider, in the install's own account there, or `url`, any other.
+/// Who runs a database: a provider, in the install's own account there, the server the install is on,
+/// or `url`, any other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Partner {
@@ -105,6 +109,7 @@ pub enum Partner {
     Upstash,
     Prisma,
     Turso,
+    Server,
     Url,
 }
 
@@ -116,6 +121,7 @@ impl Partner {
             Partner::Upstash => "upstash",
             Partner::Prisma => "prisma",
             Partner::Turso => "turso",
+            Partner::Server => "server",
             Partner::Url => "url",
         }
     }
@@ -127,13 +133,14 @@ impl Partner {
             Partner::Upstash => "Upstash",
             Partner::Prisma => "Prisma Postgres",
             Partner::Turso => "Turso",
+            Partner::Server => "This server",
             Partner::Url => "Another provider",
         }
     }
 
     fn kinds(self) -> &'static [Kind] {
         match self {
-            Partner::Neon | Partner::Supabase | Partner::Prisma => &[Kind::Postgres],
+            Partner::Neon | Partner::Supabase | Partner::Prisma | Partner::Server => &[Kind::Postgres],
             Partner::Upstash => &[Kind::Redis],
             Partner::Turso => &[Kind::Sqlite],
             Partner::Url => &[Kind::Postgres, Kind::Redis],
@@ -142,7 +149,12 @@ impl Partner {
 
     /// Whether an account is linked there.
     fn linked(self) -> bool {
-        self != Partner::Url
+        !matches!(self, Partner::Server | Partner::Url)
+    }
+
+    /// The environments it's connected for when none is named. A laptop doesn't reach the server's own.
+    fn targets(self) -> Vec<EnvTarget> {
+        if self == Partner::Server { vec![EnvTarget::Production, EnvTarget::Preview] } else { all_targets() }
     }
 
     /// Where its API keys are made, for messages.
@@ -153,7 +165,7 @@ impl Partner {
             Partner::Upstash => "Upstash's console, Account, Management API",
             Partner::Prisma => "Prisma Console, your workspace's Settings, Service tokens",
             Partner::Turso => "Turso's dashboard, Settings, API tokens",
-            Partner::Url => "",
+            Partner::Server | Partner::Url => "",
         }
     }
 
@@ -165,7 +177,7 @@ impl Partner {
             Partner::Upstash => &UPSTASH_READ_REGIONS,
             Partner::Prisma => &PRISMA_REGIONS,
             Partner::Turso => &TURSO_REGIONS,
-            Partner::Url => &[],
+            Partner::Server | Partner::Url => &[],
         }
     }
 
@@ -301,7 +313,7 @@ impl Database {
                 "eviction": self.extra.get("eviction").is_some_and(|e| e == "true"),
             }),
             Partner::Turso => json!({"group": self.extra.get("group")}),
-            Partner::Prisma | Partner::Url => json!({}),
+            Partner::Prisma | Partner::Server | Partner::Url => json!({}),
         }
     }
 
@@ -315,7 +327,7 @@ impl Database {
                 Some(org) => format!("https://app.turso.tech/{org}/databases/{}", self.external),
                 None => "https://app.turso.tech".to_owned(),
             }),
-            Partner::Url => None,
+            Partner::Server | Partner::Url => None,
         }
     }
 
@@ -369,12 +381,14 @@ pub enum DbOp {
     },
     Rename { id: String, name: String },
     /// Take it off forkrail, with its projects' env vars; with `partner`, delete it at the partner too.
+    /// One on this server is always deleted.
     Delete {
         id: String,
         #[serde(default)]
         partner: bool,
     },
-    /// Write its connection into `project`'s env vars, for `targets` (every one when none is named).
+    /// Write its connection into `project`'s env vars, for `targets` (when none is named, every one
+    /// where its database can be reached).
     Connect {
         id: String,
         project: String,
@@ -672,6 +686,8 @@ enum Conn {
     Prisma { direct: String, pooled: String },
     /// Turso's database URL (libsql://) and a token for it.
     Turso { url: String, token: String },
+    /// A database on this server, which its user is called as too, and the password.
+    Server { name: String, password: String },
     /// Another provider's URL.
     Url { kind: Kind, url: String },
 }
@@ -693,6 +709,7 @@ impl Conn {
             Conn::Upstash { .. } => self.envs()["REDIS_URL"].clone(),
             Conn::Prisma { pooled, .. } => pooled.clone(),
             Conn::Turso { url, token } => format!("{url}?authToken={token}"),
+            Conn::Server { name, password } => format!("postgresql://{name}:{password}@{HOST_ADDRESS}:{POSTGRES_PORT_IN_BOX}/{name}"),
             Conn::Url { url, .. } => url.clone(),
         }
     }
@@ -786,6 +803,22 @@ impl Conn {
                 put("TURSO_DATABASE_URL", url.clone());
                 put("TURSO_AUTH_TOKEN", token.clone());
             }
+            // The names Neon's are, since code moved from Vercel mostly reads those.
+            Conn::Server { name, password } => {
+                let url = self.main_url();
+                for key in ["DATABASE_URL", "DATABASE_URL_UNPOOLED", "POSTGRES_URL", "POSTGRES_URL_NON_POOLING", "POSTGRES_URL_NO_SSL", "POSTGRES_PRISMA_URL"] {
+                    put(key, url.clone());
+                }
+                for key in ["PGHOST", "PGHOST_UNPOOLED", "POSTGRES_HOST"] {
+                    put(key, HOST_ADDRESS.to_string());
+                }
+                for key in ["PGUSER", "PGDATABASE", "POSTGRES_USER", "POSTGRES_DATABASE"] {
+                    put(key, name.clone());
+                }
+                for key in ["PGPASSWORD", "POSTGRES_PASSWORD"] {
+                    put(key, password.clone());
+                }
+            }
             Conn::Url { kind: Kind::Postgres, url } => put("DATABASE_URL", url.clone()),
             Conn::Url { kind: Kind::Redis, url } => put("REDIS_URL", url.clone()),
             Conn::Url { kind: Kind::Sqlite, url } => put("DATABASE_URL", url.clone()),
@@ -836,7 +869,7 @@ async fn put_secret(ctx: &Ctx, name: &str, value: &str) -> Result<()> {
         .overwrite(true)
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("saving a secret in SSM: {}", aws_sdk_ssm::error::DisplayErrorContext(&e)))?;
+        .map_err(|e| anyhow::anyhow!("saving a secret: {}", aws_sdk_ssm::error::DisplayErrorContext(&e)))?;
     Ok(())
 }
 
@@ -844,7 +877,7 @@ async fn get_secret(ctx: &Ctx, name: &str) -> Result<Option<String>> {
     match aws_sdk_ssm::Client::new(&ctx.config).get_parameter().name(name).with_decryption(true).send().await {
         Ok(out) => Ok(out.parameter().and_then(|p| p.value()).map(str::to_owned)),
         Err(e) if e.as_service_error().is_some_and(|e| e.is_parameter_not_found()) => Ok(None),
-        Err(e) => bail!("reading a secret from SSM: {}", aws_sdk_ssm::error::DisplayErrorContext(&e)),
+        Err(e) => bail!("reading a secret: {}", aws_sdk_ssm::error::DisplayErrorContext(&e)),
     }
 }
 
@@ -852,7 +885,7 @@ async fn delete_secret(ctx: &Ctx, name: &str) -> Result<()> {
     match aws_sdk_ssm::Client::new(&ctx.config).delete_parameter().name(name).send().await {
         Ok(_) => Ok(()),
         Err(e) if e.as_service_error().is_some_and(|e| e.is_parameter_not_found()) => Ok(()),
-        Err(e) => bail!("deleting a secret from SSM: {}", aws_sdk_ssm::error::DisplayErrorContext(&e)),
+        Err(e) => bail!("deleting a secret: {}", aws_sdk_ssm::error::DisplayErrorContext(&e)),
     }
 }
 
@@ -880,7 +913,7 @@ impl Api {
             }
             Partner::Prisma => (PRISMA_API, format!("Bearer {}", creds.key)),
             Partner::Turso => (TURSO_API, format!("Bearer {}", creds.key)),
-            Partner::Url => bail!("another provider's database has no API here"),
+            Partner::Server | Partner::Url => bail!("{} has no API here", partner.label()),
         };
         Ok(Api { http: Http::new()?, partner, base, auth })
     }
@@ -1013,7 +1046,7 @@ async fn check_link(partner: Partner, creds: &Creds) -> Result<(String, Option<S
             let (slug, name) = pick_org(partner, &orgs, creds.org.as_deref())?.context("the token reaches no Turso organization")?;
             Ok((name.clone(), Some(slug.clone())))
         }
-        Partner::Url => bail!("another provider isn't linked"),
+        Partner::Server | Partner::Url => bail!("{} isn't linked", partner.label()),
     }
 }
 
@@ -1156,8 +1189,19 @@ async fn make(partner: Partner, creds: &Creds, name: &str, region: &str, setup: 
             let extra = BTreeMap::from([("hostname".to_owned(), hostname), ("group".to_owned(), group), ("org".to_owned(), org.to_owned())]);
             Ok(Made { external: db_name, extra, secret: Some(jwt), warning: None })
         }
-        Partner::Url => bail!("another provider's database is added by its URL"),
+        Partner::Server | Partner::Url => bail!("{} has no account to make it in", partner.label()),
     }
+}
+
+/// Make a database on the server the install is on.
+async fn make_here(ctx: &Ctx, name: &str) -> Result<Made> {
+    if !place::on_server() {
+        bail!("a database of the install's own is for one on a server: pick a provider");
+    }
+    let password = forkrail_common::random_hex(24);
+    let made = server_care::ask(ctx, json!({"op": "postgres_make", "name": name, "password": password})).await?;
+    let external = made["name"].as_str().context("the server gave the database no name")?.to_owned();
+    Ok(Made { external, extra: BTreeMap::new(), secret: Some(password), warning: None })
 }
 
 /// Its connection, from its partner (or, for another provider's, from SSM).
@@ -1165,6 +1209,10 @@ async fn conn(ctx: &Ctx, team: Option<u64>, db: &Database) -> Result<Conn> {
     if db.partner == Partner::Url {
         let url = get_secret(ctx, &db_param(team, &db.id)).await?.context("its URL is gone: delete it and add it again")?;
         return Ok(Conn::Url { kind: db.kind, url });
+    }
+    if db.partner == Partner::Server {
+        let password = get_secret(ctx, &db_param(team, &db.id)).await?.context("its password is gone")?;
+        return Ok(Conn::Server { name: db.external.clone(), password });
     }
     // Prisma's and Turso's are kept here: neither gives a password or token again.
     match db.partner {
@@ -1246,12 +1294,15 @@ async fn conn(ctx: &Ctx, team: Option<u64>, db: &Database) -> Result<Conn> {
                 read_only_token: got["read_only_rest_token"].as_str().map(str::to_owned),
             })
         }
-        Partner::Prisma | Partner::Turso | Partner::Url => unreachable!("handled above"),
+        Partner::Prisma | Partner::Turso | Partner::Server | Partner::Url => unreachable!("handled above"),
     }
 }
 
 /// What it holds, in bytes, where its partner says.
 async fn bytes_held(ctx: &Ctx, team: Option<u64>, db: &Database) -> Option<u64> {
+    if db.partner == Partner::Server {
+        return server_care::ask(ctx, json!({"op": "postgres_stats", "name": db.external})).await.ok()?["bytes"].as_u64();
+    }
     if db.partner != Partner::Neon {
         return None;
     }
@@ -1262,6 +1313,9 @@ async fn bytes_held(ctx: &Ctx, team: Option<u64>, db: &Database) -> Option<u64> 
 
 /// Delete it at its partner; one already gone there is fine.
 async fn unmake(ctx: &Ctx, team: Option<u64>, db: &Database) -> Result<()> {
+    if db.partner == Partner::Server {
+        return server_care::ask(ctx, json!({"op": "postgres_drop", "name": db.external})).await.map(drop);
+    }
     let creds = creds(ctx, team, db.partner).await?;
     let api = Api::new(db.partner, &creds)?;
     let path = match db.partner {
@@ -1273,7 +1327,7 @@ async fn unmake(ctx: &Ctx, team: Option<u64>, db: &Database) -> Result<()> {
             let org = db.extra.get("org").or(creds.org.as_ref()).context("its Turso organization is unknown")?;
             format!("/organizations/{org}/databases/{}", db.external)
         }
-        Partner::Url => return Ok(()),
+        Partner::Server | Partner::Url => return Ok(()),
     };
     let (status, answer) = api.exchange(Method::DELETE, &path, None).await?;
     if (200..300).contains(&status) || status == 404 {
@@ -1393,6 +1447,8 @@ pub async fn run(ctx: &Ctx, team: Option<u64>, op: DbOp, actor: Option<&str>) ->
                 // Where a new one would go: the install's own region unless another is picked.
                 "home": ctx.install.home_region,
                 "places": places(),
+                // Whether Postgres can be made on the server the install is on.
+                "here": place::on_server(),
             }))
         }
         DbOp::Get { id } => {
@@ -1419,7 +1475,7 @@ pub async fn run(ctx: &Ctx, team: Option<u64>, op: DbOp, actor: Option<&str>) ->
             }
             // The region functions run in that it's made nearest: the install's own unless one is named.
             let region = match (partner, region) {
-                (Partner::Url, _) => None,
+                (Partner::Server | Partner::Url, _) => None,
                 (_, Some(r)) => Some(function_region(&r).map(|f| f.aws.to_owned()).with_context(|| format!("{r:?} isn't a region functions run in: one of {}", FUNCTION_REGIONS.map(|f| f.aws).join(", ")))?),
                 (_, None) => Some(ctx.install.home_region.clone()),
             };
@@ -1439,14 +1495,15 @@ pub async fn run(ctx: &Ctx, team: Option<u64>, op: DbOp, actor: Option<&str>) ->
                 put_secret(ctx, &db_param(team, &id), &url).await?;
                 (String::new(), BTreeMap::new(), None)
             } else {
-                let region = region.context("pick a region")?;
-                let creds = creds(ctx, team, partner).await?;
-                let made = make(partner, &creds, &name, &region, &setup).await?;
+                let made = match &region {
+                    None => make_here(ctx, &name).await?,
+                    Some(region) => make(partner, &creds(ctx, team, partner).await?, &name, region, &setup).await?,
+                };
                 if let Some(secret) = made.secret {
                     put_secret(ctx, &db_param(team, &id), &secret).await?;
                 }
                 warning = made.warning;
-                (made.external, made.extra, Some(region))
+                (made.external, made.extra, region)
             };
             let db = Database { id: id.clone(), name: name.clone(), kind, partner, external, region, created: now_rfc3339(), created_by: actor.map(str::to_owned), projects: Vec::new(), extra };
             let saved = change(ctx, team, |all| {
@@ -1481,7 +1538,9 @@ pub async fn run(ctx: &Ctx, team: Option<u64>, op: DbOp, actor: Option<&str>) ->
         DbOp::Delete { id, partner } => {
             let all = read(ctx, team).await?;
             let db = find(&all, &id)?.clone();
-            if partner && db.partner.linked() {
+            // The server's own would be nobody's once it's off the list.
+            let partner = partner && db.partner.linked() || db.partner == Partner::Server;
+            if partner {
                 unmake(ctx, team, &db).await?;
             }
             for c in &db.projects {
@@ -1495,13 +1554,10 @@ pub async fn run(ctx: &Ctx, team: Option<u64>, op: DbOp, actor: Option<&str>) ->
             })
             .await?;
             delete_secret(ctx, &db_param(team, &id)).await?;
-            Ok(json!({"id": id, "deleted": true, "atPartner": partner && db.partner.linked(), "disconnected": db.projects.iter().map(|c| &c.project).collect::<Vec<_>>()}))
+            Ok(json!({"id": id, "deleted": true, "atPartner": partner, "disconnected": db.projects.iter().map(|c| &c.project).collect::<Vec<_>>()}))
         }
         DbOp::Connect { id, project, prefix, targets } => {
             check_project(&project)?;
-            let mut targets = targets.filter(|t| !t.is_empty()).unwrap_or_else(all_targets);
-            targets.sort();
-            targets.dedup();
             let prefix = prefix.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
             if let Some(p) = &prefix {
                 check_prefix(p)?;
@@ -1511,7 +1567,10 @@ pub async fn run(ctx: &Ctx, team: Option<u64>, op: DbOp, actor: Option<&str>) ->
             if db.projects.iter().any(|c| c.project == project) {
                 bail!("{project} is connected to {} already", db.name);
             }
-            let record: Project = ctx.store.get_value(&project_key(&project)).await?.with_context(|| format!("no project {project}"))?;
+            let mut targets = targets.filter(|t| !t.is_empty()).unwrap_or_else(|| db.partner.targets());
+            targets.sort();
+            targets.dedup();
+            let record: Project = ctx.store.get_value(&project_key(&project)).await?.with_context(|| format!("no project {project} yet: deploy it once, then connect the database"))?;
             let values: BTreeMap<String, String> = conn(ctx, team, db).await?.envs().into_iter().map(|(k, v)| (prefixed(&k, prefix.as_deref()), v)).collect();
             for key in values.keys() {
                 check_user_env_key(key)?;
@@ -1554,7 +1613,7 @@ pub async fn run(ctx: &Ctx, team: Option<u64>, op: DbOp, actor: Option<&str>) ->
         }
         DbOp::Link { partner, key, email, org } => {
             if !partner.linked() {
-                bail!("another provider's database is added by its URL, with no account to link");
+                bail!("{} has no account to link", partner.label());
             }
             let key = key.trim().to_owned();
             if key.len() < 16 || key.len() > 4096 || key.chars().any(char::is_whitespace) {
@@ -1621,6 +1680,19 @@ mod tests {
         assert!(matches!(op, DbOp::Delete { partner: false, .. }), "kept at the partner unless asked");
         assert!(serde_json::from_value::<DbOp>(json!({"op": "create", "kind": "mysql", "partner": "neon", "name": "x"})).is_err());
         assert!(serde_json::from_value::<DbOp>(json!({"op": "link", "partner": "forkrail", "key": "x"})).is_err());
+    }
+
+    #[test]
+    fn a_servers_own_reads_as_neons_does() {
+        let conn = Conn::Server { name: "my_shop".into(), password: "abc123".into() };
+        let envs = conn.envs();
+        assert_eq!(envs["DATABASE_URL"], "postgresql://my_shop:abc123@198.18.0.1:5432/my_shop");
+        assert_eq!((envs["PGHOST"].as_str(), envs["PGUSER"].as_str(), envs["PGDATABASE"].as_str(), envs["PGPASSWORD"].as_str()), ("198.18.0.1", "my_shop", "my_shop", "abc123"));
+        let neon = Conn::Neon { pooled: "postgresql://u:p@h/d".into(), direct: "postgresql://u:p@h/d".into(), project: "n".into(), auth_url: None };
+        let theirs: Vec<String> = neon.envs().into_keys().filter(|k| k != "NEON_PROJECT_ID").collect();
+        assert_eq!(envs.into_keys().collect::<Vec<_>>(), theirs);
+        assert!(!Partner::Server.targets().contains(&EnvTarget::Development) && Partner::Neon.targets().len() == 3);
+        assert!(!Partner::Server.linked() && Partner::Server.place("us-east-1").is_none());
     }
 
     #[test]

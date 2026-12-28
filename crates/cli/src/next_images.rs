@@ -206,10 +206,11 @@ pub fn leave_out(entries: &mut BTreeMap<String, Entry>) -> u64 {
     bytes
 }
 
-/// Leave out sharp's WebAssembly build (9 MB), which it tries only after its Linux arm64 binary
-/// fails to load (sharp's `lib/sharp`), when that binary is there.
+/// Leave out sharp's WebAssembly build (9 MB), which it tries only after its own binary
+/// for Linux fails to load (sharp's `lib/sharp`), when that binary is there.
 pub fn leave_out_wasm(entries: &mut BTreeMap<String, Entry>) {
-    if entries.keys().any(|name| name.contains("@img/sharp-linux-arm64/")) {
+    let own = format!("@img/sharp-{}/", crate::place::processor().sharp());
+    if entries.keys().any(|name| name.contains(&own)) {
         entries.retain(|name, _| !name.contains("@img/sharp-wasm32") && !name.contains("@img+sharp-wasm32@"));
     }
 }

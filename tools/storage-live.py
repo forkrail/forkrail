@@ -211,7 +211,7 @@ def edge_config(live, checks):
     checks.ok("edge config: a project that isn't connected has none", live.flag(live.two).get("flag") == "no store", str(live.flag(live.two)))
     good = live.did("edge_config", "token_create", id=store, label="outside")
     path = lambda token: f"/{store}/item/flag?token={token}"
-    checks.ok("edge config: read from outside with a token", live.http(live.storage, path(good["token"])) == (200, b'"two"'))
+    checks.ok("edge config: read from outside with a token", eventually(lambda: live.http(live.storage, path(good["token"])) == (200, b'"two"'), 5, 0.3))
     for what, token in (("no token", ""), ("a wrong one", good["token"][:-4] + "0000"), ("another store's", live.did("files", "token_create", id=live.state["stores"]["app"], label="x")["token"])):
         checks.ok(f"edge config: {what} is refused", live.http(live.storage, path(token))[0] in (401, 403))
     live.did("edge_config", "token_delete", id=store, token=good["id"])
@@ -436,7 +436,11 @@ def main():
     p.add_argument("--cli", default="forkrail --aws")
     p.add_argument("--aws", default="aws")
     p.add_argument("--only", default="")
+    p.add_argument("--server", action="store_true", help=jobs.SERVER)
     args = p.parse_args()
+    if args.server and args.aws == "aws":
+        # Else what looks into the install would ask whichever AWS account this computer is signed in to.
+        p.error("--server needs --aws too: a command that runs the AWS CLI with the server's own store as its AWS_ENDPOINT_URL")
     if args.what == "write":
         return write(args.dir)
     if not args.domain:
@@ -445,7 +449,7 @@ def main():
     if args.what == "check":
         only = [n for n in args.only.split(",") if n]
         jobs.CHECKS = CHECKS
-        return jobs.run_checks(live, [n for n in CHECKS if not only or n in only])
+        return jobs.run_checks(live, [n for n in CHECKS if (not only or n in only) and not (args.server and n in ("rights", "logged"))])
     return {"deploy": deploy, "spend": spend, "forget": forget}[args.what](live)
 
 

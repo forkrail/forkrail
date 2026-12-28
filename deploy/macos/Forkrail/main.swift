@@ -17,6 +17,8 @@ let pageLine = "FORKRAIL_PAGE_URL="
 /// The installer prints this when the install has ended, either way; it stays until the page has
 /// shown the end (crates/cli/src/install/page.rs), and closing the window then stops nothing.
 let endedLine = "FORKRAIL_INSTALL_ENDED"
+/// And this once it changes something: until then, closing the window stops nothing either.
+let begunLine = "FORKRAIL_INSTALL_BEGUN"
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     private var window: NSWindow!
@@ -31,6 +33,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private var stopping = false
     /// The install has ended: the installer only waits for the page to show it.
     private var finished = false
+    /// Something is being changed, on a server or in an AWS account.
+    private var begun = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = mainMenu()
@@ -121,6 +125,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             finished = true
             return
         }
+        if line == begunLine {
+            // Again after it ended: another server.
+            begun = true
+            finished = false
+            return
+        }
         lastLines.append(line)
         if lastLines.count > 12 { lastLines.removeFirst() }
     }
@@ -161,7 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     // MARK: closing while it runs
 
     private func mayClose() -> Bool {
-        guard let process = installer, process.isRunning, pageShown, !finished else { return true }
+        guard let process = installer, process.isRunning, pageShown, begun, !finished else { return true }
         let alert = NSAlert()
         alert.messageText = "The install is still running"
         alert.informativeText = "Closing Forkrail stops it. Open Forkrail again later and it carries on where it stopped; nothing done so far is lost."

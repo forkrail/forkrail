@@ -89,6 +89,8 @@ def zipped(files):
 
 
 def cors(live, checks):
+    if live.server:
+        return  # the dashboard sends to its own address there
     account = live.aws("sts", "get-caller-identity")["Account"]
     rules = live.aws("s3api", "get-bucket-cors", "--bucket", f"forkrail-artifacts-{account}").get("CORSRules", [])
     own = [r for r in rules if r.get("ID") == "dashboard-uploads"]
@@ -109,12 +111,16 @@ def upload(live, checks):
     url, headers = place.get("url"), {k: v for k, v in place.get("headers") or [] if k.lower() != "content-length"}
     if not checks.ok("upload: control signs an address for the zip", bool(url), str(list(place))[:160]):
         return
+    # On a server it's a path of the dashboard's own address.
+    checks.ok("upload: at the dashboard's own address", url.startswith("/") == live.server, url.split("?")[0][:120])
+    url = urllib.parse.urljoin(live.dashboard, url)
     # As a browser asks before it sends from a page.
     asks = {"Access-Control-Request-Method": "PUT", "Access-Control-Request-Headers": ",".join(sorted(k.lower() for k in headers))}
-    status, got, _ = ask(url, "OPTIONS", {"Origin": live.dashboard, **asks})
-    checks.ok("upload: a browser on the dashboard may send it", status == 200 and got.get("access-control-allow-origin") == live.dashboard, str(status))
+    if not live.server:  # where nothing is asked: it's the page's own site
+        status, got, _ = ask(url, "OPTIONS", {"Origin": live.dashboard, **asks})
+        checks.ok("upload: a browser on the dashboard may send it", status == 200 and got.get("access-control-allow-origin") == live.dashboard, str(status))
     status, got, _ = ask(url, "OPTIONS", {"Origin": "https://example.org", **asks})
-    checks.ok("upload: a browser on another site may not", status == 403 and "access-control-allow-origin" not in got, str(status))
+    checks.ok("upload: a browser on another site may not", status >= 400 and "access-control-allow-origin" not in got, str(status))
     for what, other in (("another of the same length", body[:-1] + bytes([body[-1] ^ 1])), ("a longer one", body + b"0")):
         status, _, _ = ask(url, "PUT", headers, other)
         checks.ok(f"upload: {what} is refused", status in (400, 403), str(status))
@@ -206,7 +212,11 @@ def main():
     p.add_argument("--aws", default="aws")
     p.add_argument("--repo", default="")
     p.add_argument("--only", default="")
+    p.add_argument("--server", action="store_true", help="the install is a server of one's own")
     args = p.parse_args()
+    if args.server and args.aws == "aws":
+        # Else what looks into the install would ask whichever AWS account this computer is signed in to.
+        p.error("--server needs --aws too: a command that runs the AWS CLI with the server's own store as its AWS_ENDPOINT_URL")
     if args.what == "write":
         return write(args.dir)
     if not args.domain:

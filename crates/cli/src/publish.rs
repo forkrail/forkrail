@@ -139,6 +139,7 @@ impl Destination {
             name: self.current.as_ref().and_then(|p| p.display_name.clone()),
             target: self.target,
             base_domain: self.settings.base_domain.clone(),
+            ports: self.settings.ports.as_ref().map(|p| p.of_project(&self.project)),
             env: self.env(),
             git: None,
             deployer: None,
@@ -180,13 +181,14 @@ pub enum Files<'a> {
 /// Memory, maxDuration and concurrent compute: the flags', then `vercel.json`'s (`config`), then the project's
 /// settings, then the defaults. A deploy, a push's build and a redeploy all take them this way, so
 /// a project that goes back to a default gets the default on its next one.
+/// On a server an app always takes its requests together, as it would on any.
 /// Per-file functions' `floor` raises memory and maxDuration to what the functions that set them ask for.
 pub fn settings(opts: &Options, (memory, max_duration, concurrent): (Option<u32>, Option<u64>, Option<bool>), floor: Option<Floor>, project: Option<&Project>) -> (u32, u64, bool) {
     let floor = floor.unwrap_or_default();
     (
         opts.memory.or(memory).or(project.and_then(|p| p.memory_mb)).unwrap_or(DEFAULT_MEMORY_MB).max(floor.memory_mb.unwrap_or(0)),
         max_duration.or(project.and_then(|p| p.max_duration_s)).unwrap_or(DEFAULT_MAX_DURATION_S).max(floor.max_duration_s.unwrap_or(0)),
-        opts.concurrent.or(concurrent).or(project.and_then(|p| p.concurrent)).unwrap_or(true),
+        crate::place::on_server() || opts.concurrent.or(concurrent).or(project.and_then(|p| p.concurrent)).unwrap_or(true),
     )
 }
 
@@ -219,13 +221,15 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
     let live = target == Target::Production && !opts.skip_domain && !held;
     // A static site has no function: no package, no Lambda version, nothing to warm.
     let has_function = build.package.is_some();
+    // Nor has one whose function is for its daemons alone (daemons.rs) anything to answer with.
+    let answers = has_function && !build.background;
     let (memory_mb, max_duration_s, concurrent) = settings(opts, (build.memory_mb, build.max_duration_s, build.concurrent), build.floor, dest.current.as_ref());
-    if has_function && let Some(warning) = mode_change(ctx, dest.current.as_ref(), concurrent, "this deployment").await? {
+    if answers && let Some(warning) = mode_change(ctx, dest.current.as_ref(), concurrent, "this deployment").await? {
         let hint = if concurrent { ". Set \"fluid\": false in vercel.json or pass --concurrent false to keep one per worker" } else { "" };
         warn(&format!("{warning}{hint}"));
     }
     let (user_env, egress, role) = (dest.env(), dest.egress(), dest.role());
-    if has_function && !build.schedules.is_empty() {
+    if answers && !build.schedules.is_empty() {
         check_cron_secret(user_env.get(forkrail_common::schedules::SECRET_ENV).map(String::as_str))?;
     }
     let branch_alias = branch_alias(ctx, dest, build).await?;
@@ -239,6 +243,7 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
         id,
         target,
         base_domain: &dest.settings.base_domain,
+        ports: dest.settings.ports.as_ref(),
         git: build.git.as_ref(),
         branch_url: branch_alias.as_deref(),
         user: &user_env,
@@ -358,7 +363,7 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
         for region in &regions {
             statics::upload_rules(ctx, region, out, rules).await.with_context(|| format!("routing rules in {region}"))?;
         }
-        log(&format!("routing rules {}: in {}", &rules[..12], regions.join(", ")));
+        log(&format!("routing rules {}{}", &rules[..12], within(": in ", &regions)));
     }
     if let Some(images) = &build.images {
         let out = match files {
@@ -370,13 +375,13 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
                 .await
                 .with_context(|| format!("image settings in {region}"))?;
         }
-        log(&format!("image settings {}: in {}", &images[..12], regions.join(", ")));
+        log(&format!("image settings {}{}", &images[..12], within(": in ", &regions)));
     }
     // Next.js's prerendered pages, as the shared cache's entries: read by a router the first time
     // one is asked for.
     if let Some(seed) = build.next.as_ref().and_then(|n| n.seed) {
         let sent = seed_next(ctx, files, build, opts, &regions).await?;
-        log(&format!("Next.js cache seed: {} pages ({:.1} MB), {sent} objects in {}", seed.entries, seed.bytes as f64 / 1e6, regions.join(", ")));
+        log(&format!("Next.js cache seed: {} pages ({:.1} MB), {sent} objects{}", seed.entries, seed.bytes as f64 / 1e6, within(" in ", &regions)));
     }
     // N3: a Next.js deployment's config for the router, beside its static files.
     if let Some(next) = &build.next_router {
@@ -389,7 +394,7 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
                 .await
                 .with_context(|| format!("Next.js router config in {region}"))?;
         }
-        log(&format!("Next.js router config {}: in {}", &next.config[..12], regions.join(", ")));
+        log(&format!("Next.js router config {}{}", &next.config[..12], within(": in ", &regions)));
     }
 
     // Each region's functions are encrypted with that region's key.
@@ -450,7 +455,7 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
         }
         let (version, replicas, got) = match (&cfg, &package_key, &code_sha256) {
             (Some(cfg), Some(package_key), Some(code_sha256)) => {
-                log(&format!("{function}: publishing in {}", function_regions.join(", ")));
+                log(&format!("{function}: publishing{}", within(" in ", &function_regions)));
                 // Every region at the same time; every one must succeed. The package is in the home
                 // region's bucket already; Lambda elsewhere reads it from that region's own.
                 let local = match files {
@@ -535,6 +540,8 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
             importer: build.importer.clone(),
             schedules: build.schedules.clone(),
             queues: build.queues.clone(),
+            daemons: build.daemons.clone(),
+            background: build.background,
             functions: build.functions.clone(),
             deploy_hook: None,
             skew_protection: build.skew_protection,
@@ -569,29 +576,31 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
 
         let mut entry = Deployment {
             project: project.clone(),
-            function: record.function.clone(),
-            qualifier: version.clone(),
+            function: if answers { record.function.clone() } else { String::new() },
+            qualifier: if answers { version.clone() } else { String::new() },
             region: Some(own_region.clone()),
-            replicas: replicas.clone(),
+            replicas: if answers { replicas.clone() } else { BTreeMap::new() },
             // With concurrent compute on, the project's cap on requests per worker; `set_single`
             // below makes it one for concurrent compute off.
             max_inflight: dest.current.as_ref().and_then(|p| p.max_inflight),
             cpu_target_pct: None,
             max_workers: dest.current.as_ref().and_then(|p| p.max_workers),
+            disk_gb: dest.current.as_ref().and_then(|p| p.disk_gb),
             idle_ms: None,
             headroom_pct: None,
             max_duration_s,
             memory_mb,
             target: Some(target.as_str().to_owned()),
-            runtime: Some(record.runtime.clone()).filter(|r| !r.is_empty()),
-            entry: Some(record.entry.clone()).filter(|e| !e.is_empty()),
+            runtime: Some(record.runtime.clone()).filter(|r| answers && !r.is_empty()),
+            entry: Some(record.entry.clone()).filter(|e| answers && !e.is_empty()),
             env: BTreeMap::new(),
             static_files: record.static_files.clone(),
-            egress: if has_function { egress.clone() } else { Vec::new() },
+            egress: if answers { egress.clone() } else { Vec::new() },
             rules: record.rules.clone(),
             images: record.images.clone(),
-            schedules: if has_function { record.schedules.clone() } else { Vec::new() },
-            queues: if has_function { record.queues.clone() } else { Vec::new() },
+            schedules: if answers { record.schedules.clone() } else { Vec::new() },
+            queues: if answers { record.queues.clone() } else { Vec::new() },
+            daemons: (has_function && !record.daemons.is_empty()).then(|| forkrail_common::daemons::Daemons { function: record.function.clone(), qualifier: version.clone(), run: record.daemons.clone() }),
             // For skew protection's maximum age, counted from creation as on Vercel: for a build
             // in the builder, when it was asked for.
             created: state::parse_rfc3339(&record.created),
@@ -599,12 +608,12 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
             next: record.next_router.clone(),
             unknown: Default::default(),
         };
-        if !concurrent && has_function {
+        if !concurrent && answers {
             entry.set_single();
         }
         // Before production points at it: environments with the app started, in every region it
         // runs in, so its first requests don't wait for them (warm.rs).
-        if live && has_function {
+        if live && answers {
             let mut versions = vec![(own_region.clone(), version.clone())];
             versions.extend(replicas.iter().map(|(region, version)| (region.clone(), version.clone())));
             warm::versions(ctx, project, function, &versions, concurrent).await;
@@ -663,7 +672,8 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
 
     if has_function {
         let elsewhere: String = replicas.iter().map(|(r, v)| format!(", {r} version {v}")).collect();
-        log(&format!("deployment {id}: {} version {version}{elsewhere}, {:.1} s", record.region.as_deref().unwrap_or_default(), started.elapsed().as_secs_f64()));
+        let region = record.region.as_deref().filter(|_| !crate::place::on_server()).map(|r| format!("{r} ")).unwrap_or_default();
+        log(&format!("deployment {id}: {region}version {version}{elsewhere}, {:.1} s", started.elapsed().as_secs_f64()));
     } else {
         log(&format!("deployment {id}: static files only, {:.1} s", started.elapsed().as_secs_f64()));
     }
@@ -674,7 +684,8 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
     if !pruned.is_empty() {
         log(&format!("pruned {} old deployments: {}", pruned.len(), pruned.join(", ")));
     }
-    let mut urls: Vec<String> = record.hosts.iter().map(|h| dest.settings.url(h)).collect();
+    let settings = Settings { ports: state::Ports::in_table(&routes), ..dest.settings.clone() };
+    let mut urls: Vec<String> = record.hosts.iter().map(|h| settings.url(h)).collect();
     if live {
         urls.extend(project_domains(&routes, project).iter().map(|d| format!("https://{d}")));
     }
@@ -687,6 +698,14 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
         log(&format!("{project}: production is unchanged; `forkrail promote {id}` puts this deployment live"));
     }
     Ok(Published { id: id.clone(), project: project.clone(), target, live, urls })
+}
+
+/// `before` and the regions, for a log line; nothing on a server, which has none.
+fn within<R: AsRef<str>>(before: &str, regions: &[R]) -> String {
+    if crate::place::on_server() {
+        return String::new();
+    }
+    format!("{before}{}", regions.iter().map(R::as_ref).collect::<Vec<_>>().join(", "))
 }
 
 /// Whether the project's production deployments go live as they're published ("Auto-assign

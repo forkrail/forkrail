@@ -657,13 +657,14 @@ pub(super) async fn bucket_rules(cx: &Cx, bucket: &str) -> Result<(), Problem> {
 }
 
 const FILES_UPLOADS_RULE: &str = "forkrail-files-unfinished-uploads";
+/// What the bucket keeps for a time only: the rule's name, the keys' beginning, and the days.
+pub const EXPIRING: [(&str, &str, i32); 3] = [("forkrail-optimized-images", "images/", IMAGE_DAYS), ("forkrail-build-caches", "cache/", CACHE_DAYS), ("forkrail-drain-tests", "state/spend/drain-tests/", DRAIN_TEST_DAYS)];
 
 /// The bucket's lifecycle rules with forkrail's own in place: any other rule is kept as it is.
 fn with_own_rules(current: Vec<aws_sdk_s3::types::LifecycleRule>) -> Vec<aws_sdk_s3::types::LifecycleRule> {
     use aws_sdk_s3::types::{AbortIncompleteMultipartUpload, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter};
-    let own = [("forkrail-optimized-images", "images/", IMAGE_DAYS), ("forkrail-build-caches", "cache/", CACHE_DAYS), ("forkrail-drain-tests", "state/spend/drain-tests/", DRAIN_TEST_DAYS)];
-    let mut rules: Vec<LifecycleRule> = current.into_iter().filter(|r| !own.iter().any(|(id, ..)| r.id() == Some(*id)) && r.id() != Some(FILES_UPLOADS_RULE)).collect();
-    for (id, prefix, days) in own {
+    let mut rules: Vec<LifecycleRule> = current.into_iter().filter(|r| !EXPIRING.iter().any(|(id, ..)| r.id() == Some(*id)) && r.id() != Some(FILES_UPLOADS_RULE)).collect();
+    for (id, prefix, days) in EXPIRING {
         rules.push(
             LifecycleRule::builder()
                 .id(id)
@@ -1288,7 +1289,7 @@ pub(super) async fn clear_prefix(cx: &Cx, prefix: &str) {
 }
 
 /// Unpacks a .tar.gz with one top folder into `into`: that folder.
-pub(super) fn unpack(tarball: &std::path::Path, into: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+pub(crate) fn unpack(tarball: &std::path::Path, into: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     std::fs::create_dir_all(into)?;
     let file = std::fs::File::open(tarball)?;
     tar::Archive::new(flate2::read::GzDecoder::new(file)).unpack(into)?;
@@ -1298,7 +1299,7 @@ pub(super) fn unpack(tarball: &std::path::Path, into: &std::path::Path) -> std::
 
 /// A release's built dashboard is one build for every install: each publishes it as a deployment
 /// of its own, with a new id (an id is only in the build's build.json), made by the installer.
-pub(super) fn fresh_build(dir: &std::path::Path, deployer: &str) -> anyhow::Result<()> {
+pub(crate) fn fresh_build(dir: &std::path::Path, deployer: &str) -> anyhow::Result<()> {
     let path = dir.join("build.json");
     let mut build: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     let object = build.as_object_mut().ok_or_else(|| anyhow::anyhow!("{} isn't an object", path.display()))?;

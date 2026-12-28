@@ -8,7 +8,7 @@ use forkrail_common::{
     send_preface,
 };
 use http_body_util::BodyExt;
-use hyper::Response;
+use hyper::{Response, StatusCode};
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::server::conn::http2;
 use hyper::service::service_fn;
@@ -26,6 +26,8 @@ const DEADLINE_MARGIN: Duration = Duration::from_secs(5);
 /// After the app exits, how long its requests get to settle before the tunnel drops: each one
 /// either answers that it should be retried elsewhere or is held to die with the tunnel.
 const EXIT_SETTLE: Duration = Duration::from_millis(300);
+/// The same for the last lines of a program that ended (`daemon.rs`).
+const LAST_LINES: Duration = Duration::from_secs(2);
 /// Time to write out the last answers before dropping the tunnel.
 const FLUSH: Duration = Duration::from_millis(20);
 
@@ -56,6 +58,8 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub enum App {
     Echo,
     User(Arc<UserApp>),
+    /// None come: it's a program that runs by itself (`daemon.rs`).
+    Daemon(Arc<crate::daemon::Daemon>),
 }
 
 impl App {
@@ -63,6 +67,18 @@ impl App {
         match self {
             App::Echo => std::future::pending().await,
             App::User(app) => app.exited().await,
+            App::Daemon(daemon) => drop(daemon.exited().await),
+        }
+    }
+
+    fn echo(&self) -> bool {
+        matches!(self, App::Echo)
+    }
+
+    fn daemon(&self) -> Option<&Arc<crate::daemon::Daemon>> {
+        match self {
+            App::Daemon(daemon) => Some(daemon),
+            _ => None,
         }
     }
 }
@@ -114,10 +130,10 @@ pub async fn run(payload: InvokePayload, deadline: SystemTime, app: App) -> Resu
         limit_kb: mem::limit_kb(),
         rss_kb: mem::rss_kb(),
         // The echo app prints nothing.
-        logs: matches!(app, App::User(_)),
+        logs: !app.echo(),
         env_invocations: Some(env_invocations),
         // A Next.js app's caches are the router's (`nextcache.rs`).
-        cache: nextcache::enabled(),
+        cache: nextcache::enabled() && app.daemon().is_none(),
         // The app's Edge Config stores are kept here (`edgeconfig.rs`).
         config: matches!(app, App::User(_)) && edgeconfig::enabled(),
         // WebSockets, each an extended CONNECT stream (`websocket.rs`).
@@ -131,6 +147,9 @@ pub async fn run(payload: InvokePayload, deadline: SystemTime, app: App) -> Resu
     info!(worker = %payload.worker_id, env = env_id(), env_invocations, connect_ms, "tunnel up");
 
     let app = Arc::new(app);
+    if let Some(daemon) = app.daemon() {
+        daemon.start();
+    }
     let changed = Arc::new(Notify::new());
     let inflight = Arc::new(Inflight::new(changed.clone()));
     // Open WebSockets: not requests, but the invocation isn't idle while there are some.
@@ -168,6 +187,14 @@ pub async fn run(payload: InvokePayload, deadline: SystemTime, app: App) -> Resu
                     let body = TrackedBody::new(logs::stream(closing, tells_background.then(crate::app::background_watch), reports_net.then(crate::net::watch)), None);
                     return Ok::<_, Error>(Response::new(body));
                 }
+                // The router has the program end (`daemon.rs`). Answered once it has.
+                if let Some(daemon) = app.daemon() {
+                    let told = req.uri().path() == forkrail_common::daemons::STOP_PATH && req.headers().get(LOGS_TOKEN_HEADER).is_some_and(|t| constant_time_eq(t.as_bytes(), token.as_bytes()));
+                    if told {
+                        daemon.stop().await;
+                    }
+                    return Ok::<_, Error>(crate::app::empty(if told { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }).map(|body| TrackedBody::new(body, None)));
+                }
                 // The router's stream for Next.js's cache (`nextcache.rs`): not a request either.
                 if req.uri().path() == forkrail_common::nextcache::PATH
                     && req.headers().get(forkrail_common::nextcache::TOKEN_HEADER).is_some_and(|t| constant_time_eq(t.as_bytes(), token.as_bytes()))
@@ -182,6 +209,7 @@ pub async fn run(payload: InvokePayload, deadline: SystemTime, app: App) -> Resu
                     let mut response = match &*app {
                         App::Echo => crate::websocket::echo(req, guard),
                         App::User(app) => app.upgrade(req, guard, closing).await?,
+                        App::Daemon(_) => crate::app::empty(StatusCode::NOT_FOUND),
                     };
                     response.headers_mut().insert(WORKER_HEADER, worker_header);
                     response.headers_mut().insert(ENV_HEADER, env_header);
@@ -216,6 +244,7 @@ pub async fn run(payload: InvokePayload, deadline: SystemTime, app: App) -> Resu
                         echo::handle(req, &ctx).await
                     }
                     App::User(app) => app.handle(req).await?,
+                    App::Daemon(_) => crate::app::empty(StatusCode::NOT_FOUND),
                 };
                 let (mut parts, body) = response.into_parts();
                 let headers = &mut parts.headers;
@@ -272,10 +301,22 @@ pub async fn run(payload: InvokePayload, deadline: SystemTime, app: App) -> Resu
             }
             EndReason::RouterClosed
         }
-        _ = idle(&inflight, &sockets, Duration::from_millis(payload.idle_ms)) => EndReason::Idle,
+        _ = idle(&inflight, &sockets, Duration::from_millis(payload.idle_ms)), if app.daemon().is_none() => EndReason::Idle,
         _ = tokio::time::sleep(until_deadline) => EndReason::Deadline,
         _ = app.exited() => EndReason::AppExited,
     };
+    if let Some(daemon) = app.daemon() {
+        if end_reason == EndReason::AppExited {
+            // Its last lines, before their stream ends; and whoever had it end hears that it did.
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                _ = tokio::time::timeout(LAST_LINES, async { logs::taken().await; tokio::time::sleep(FLUSH).await }) => {}
+            }
+        } else {
+            // The router is gone: the next one starts it anew.
+            daemon.stop().await;
+        }
+    }
     let _ = closing_tx.send(true);
     match end_reason {
         EndReason::RouterClosed => {}
@@ -348,11 +389,13 @@ pub async fn run(payload: InvokePayload, deadline: SystemTime, app: App) -> Resu
         app_start_ms: match &*app {
             App::Echo => 0,
             App::User(app) => app.take_start_ms(),
+            App::Daemon(_) => 0,
         },
         rss_peak_kb: memory.rss_peak_kb.max(peak.load(Ordering::Relaxed)),
         mem_total_kb: memory.total_kb,
         mem_available_kb: memory.available_kb,
         net_out,
+        exit: app.daemon().and_then(|daemon| daemon.how()),
     };
     info!(?report, "invocation done");
     Ok(report)

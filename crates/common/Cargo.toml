@@ -12,6 +12,11 @@ domains = ["dep:sha2", "dep:ring"]
 envfile = ["dep:ring"]
 # Image Optimization's settings and checks (images.rs): the CLI and the router.
 images = ["dep:regex", "dep:fancy-regex", "dep:sha2", "dep:url"]
+# A server's boxes (boxes.rs): the names of their folders, and asking the helper: the router, the
+# store, the server's own process and the CLI.
+boxes = ["dep:sha2", "tokio/net"]
+# Listening sockets that outlive a restart (kept.rs): the router and a server's own process.
+kept = ["dep:libc", "dep:tracing"]
 # Code caches as they're sent and stored (codecache.rs): the CLI and the runtime.
 codecache = ["dep:zstd"]
 
@@ -23,11 +28,13 @@ bytes = "1.12.1"
 getrandom = "0.4.3"
 http = "1.5.0"
 http-body = "1.1.0"
+libc = { version = "0.2.191", optional = true }
 pin-project-lite = "0.2.17"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = { version = "0.11.1", optional = true }
 tokio = { version = "1.54.1", features = ["io-util", "macros", "sync", "time"] }
+tracing = { version = "0.1.44", optional = true }
 url = { version = "2.5.8", optional = true }
 zstd = { version = "0.14.3", default-features = false, optional = true }
 

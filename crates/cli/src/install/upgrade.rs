@@ -1727,7 +1727,7 @@ async fn account(config: SdkConfig, payload: &Value, until: Instant) -> Result<V
 
 /// Where the upgrader takes releases from: GitHub, as published, or (a test) the install's own
 /// bucket.
-enum ReleaseSource {
+pub(crate) enum ReleaseSource {
     Https(String),
     Bucket { bucket: String, prefix: String },
 }
@@ -1743,6 +1743,9 @@ pub struct Latest {
     pub monthly_usd: u32,
     #[serde(default)]
     pub min_cli: String,
+    /// It has the files for a server of one's own (`deploy/release/server.sh`). Older ones don't say.
+    #[serde(default)]
+    pub servers: bool,
     #[serde(default)]
     pub checked_ms: u64,
     /// The newest release owners were emailed about.
@@ -1756,7 +1759,7 @@ pub struct Latest {
 pub const LATEST_KEY: &str = "state/latest.json";
 
 impl ReleaseSource {
-    fn configured(bucket: &str) -> Result<Self> {
+    pub(crate) fn configured(bucket: &str) -> Result<Self> {
         let url = std::env::var("FORKRAIL_RELEASES").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://github.com/forkrail/forkrail/releases".to_owned());
         let url = url.trim().trim_end_matches('/').to_owned();
         if let Some(rest) = url.strip_prefix("s3://") {
@@ -1799,13 +1802,13 @@ impl ReleaseSource {
         }
     }
 
-    /// `version`'s release, once its `.sha256` is signed with forkrail's key.
-    async fn signed(&self, config: &SdkConfig, version: &str) -> Result<Source> {
-        let name = download::file_name(version);
+    /// `version`'s release file `name`, once its `.sha256` is signed with forkrail's key. That
+    /// calls it `named`, which says the version too.
+    pub(crate) async fn signed(&self, config: &SdkConfig, version: &str, name: &str, named: &str) -> Result<Source> {
         let dir = format!("download/v{version}");
         let sha = self.get(config, &format!("{dir}/{name}.sha256")).await?.with_context(|| format!("forkrail {version} isn't published (no {name}.sha256)"))?;
-        let sig = self.get(config, &format!("{dir}/{name}.sha256.sig")).await?.with_context(|| format!("forkrail {version} isn't signed (no {name}.sha256.sig): only signed releases are taken here; upgrade from a terminal"))?;
-        let sha256 = sign::verify(version, &sha, &String::from_utf8_lossy(&sig))?;
+        let sig = self.get(config, &format!("{dir}/{name}.sha256.sig")).await?.with_context(|| format!("forkrail {version} isn't signed (no {name}.sha256.sig): only signed releases are taken here{}", crate::place::say("; upgrade from a terminal", "")))?;
+        let sha256 = sign::verify_named(named, &sha, &String::from_utf8_lossy(&sig))?;
         Ok(Source { url: self.url(config, &format!("{dir}/{name}")).await?, sha256 })
     }
 }
@@ -1820,7 +1823,7 @@ async fn small(url: &str) -> Result<Option<Vec<u8>>> {
     match got {
         Ok(_) => Ok(bytes),
         Err(e) if e.downcast_ref::<crate::fetch::Status>().is_some_and(|s| s.0 == 404 || s.0 == 403) => Ok(None),
-        Err(e) => Err(e),
+        Err(e) => Err(e.context(format!("fetching {url}"))),
     }
 }
 
@@ -1845,7 +1848,8 @@ async fn asked(config: &SdkConfig, s3: &aws_sdk_s3::Client, bucket: &str, instal
             let mut run = new_run("upgrade", &installed.now, to, by, "account");
             run.after = Some(Parts { version: to.to_owned(), ..Default::default() });
             // The release's signature, before anything changes.
-            run.source = Some(source.signed(config, to).await?);
+            let name = download::file_name(to);
+            run.source = Some(source.signed(config, to, &name, &name).await?);
             Claimed::Run(Box::new(claim(s3, bucket, run).await.map_err(|e| anyhow::anyhow!("{e}"))?))
         }
         "back" => {
@@ -1892,19 +1896,51 @@ async fn refused(s3: &aws_sdk_s3::Client, bucket: &str, op: &str, to: &str, by: 
     }
 }
 
-/// The daily look for a newer release: state/latest.json for the dashboard, and an email (the
-/// alerts topic) the first time a release is newer than the install.
-async fn check(config: &SdkConfig, s3: &aws_sdk_s3::Client, bucket: &str, record: &Record, installed: &Installed, source: &ReleaseSource) -> Result<Value> {
-    let Some(body) = source.get(config, "latest/download/forkrail-latest.json").await? else {
-        return Ok(json!({"latest": null}));
-    };
+/// The newest release there is, as published. On a server, none if it hasn't the files for one.
+pub(crate) async fn newest(config: &SdkConfig, source: &ReleaseSource) -> Result<Option<Latest>> {
+    let Some(body) = source.get(config, "latest/download/forkrail-latest.json").await? else { return Ok(None) };
     let mut latest: Latest = serde_json::from_slice(&body).context("forkrail-latest.json")?;
     if !is_version(&latest.version) {
         bail!("forkrail-latest.json names no version");
     }
+    if crate::place::on_server() && !latest.servers {
+        return Ok(None);
+    }
     latest.notes.truncate(20);
-    latest.notes.iter_mut().for_each(|n| n.truncate(300));
+    latest.notes.iter_mut().for_each(|n| *n = n.chars().take(300).collect());
     latest.checked_ms = now_ms();
+    Ok(Some(latest))
+}
+
+/// On a server of one's own, that this release is what runs there (its setup says so), for the
+/// dashboard's Updates.
+pub async fn record_server(ctx: &crate::deploy::Ctx) -> Result<()> {
+    let noted = ctx.store.get_value::<Installed>(RELEASE_KEY).await?.unwrap_or_default();
+    let previous = crate::server_upgrade::kept("previous").filter(|v| v != version());
+    if noted.version == version() && noted.previous.as_ref().map(|p| &p.version) == previous.as_ref() {
+        return Ok(());
+    }
+    let now = Parts { version: version().to_owned(), ..Default::default() };
+    let at_ms = if noted.version == version() { noted.at_ms } else { now_ms() };
+    let previous = previous.map(|version| Parts { version, ..Default::default() });
+    let installed = Installed { version: now.version.clone(), at_ms, now, previous, ..Default::default() };
+    ctx.store.put_bytes(RELEASE_KEY, serde_json::to_vec_pretty(&installed)?, "application/json").await
+}
+
+/// A server's own daily look for a newer release, which only its dashboard tells of.
+pub async fn check_server(ctx: &crate::deploy::Ctx) -> Result<Value> {
+    let source = ReleaseSource::configured(&ctx.store.bucket)?;
+    let Some(latest) = newest(&ctx.config, &source).await? else { return Ok(json!({"latest": null})) };
+    ctx.store.put_bytes(LATEST_KEY, serde_json::to_vec_pretty(&latest)?, "application/json").await?;
+    Ok(json!({"latest": latest.version}))
+}
+
+/// The daily look for a newer release: state/latest.json for the dashboard, and an email (the
+/// alerts topic) the first time a release is newer than the install.
+async fn check(config: &SdkConfig, s3: &aws_sdk_s3::Client, bucket: &str, record: &Record, installed: &Installed, source: &ReleaseSource) -> Result<Value> {
+    let Some(mut latest) = newest(config, source).await? else {
+        return Ok(json!({"latest": null}));
+    };
     let before = read_json::<Latest>(s3, bucket, LATEST_KEY).await.ok().flatten().map(|(l, _)| l);
     latest.emailed = before.and_then(|b| b.emailed);
     if newer(&latest.version, &installed.version)

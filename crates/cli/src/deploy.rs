@@ -178,7 +178,7 @@ pub async fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
     request.git = git;
     request.deployer = git::deployer(&dir);
     let build_opts = build::Options {
-        package: package::Options { bootstrap: args.bootstrap, python: args.python, no_cache: args.no_cache },
+        package: package::Options { bootstrap: args.bootstrap, python: args.python, no_cache: args.no_cache, beside: Default::default() },
         prebuilt: args.prebuilt,
         install: crate::framework::Install::IfMissing,
     };
@@ -374,6 +374,8 @@ pub async fn redeploy(ctx: &Ctx, args: Redeploy) -> Result<Published> {
         kept_source: rec.kept_source.clone(),
         schedules: rec.schedules.clone(),
         queues: rec.queues.clone(),
+        daemons: rec.daemons.clone(),
+        background: rec.background,
         functions: rec.functions.clone(),
         // Built as it was: its app is told what its build was.
         skew_protection: rec.skew_protection,
@@ -564,6 +566,8 @@ pub async fn promote(ctx: &Ctx, id: &str, preview_env: PreviewEnv, actor: Option
         let branch = state::env_branch(record.target, record.git.as_ref());
         let (preview, production) = tokio::try_join!(secrets.deployed(&record.project, Target::Preview, branch), secrets.values(&record.project, Target::Production))?;
         let mut differ = preview_env_differs(&preview, &production, &record);
+        // None of the project's own do: there's nothing for whoever asked to decide.
+        let preview_env = if differ.is_empty() && preview_env == PreviewEnv::Refuse { PreviewEnv::Republish } else { preview_env };
         // Its app was told it's a preview (FORKRAIL_ENV, FORKRAIL_URL …): production's say otherwise.
         if record.system_env {
             differ.push("FORKRAIL_ENV".to_owned());
@@ -572,6 +576,9 @@ pub async fn promote(ctx: &Ctx, id: &str, preview_env: PreviewEnv, actor: Option
             let rebuild = record.built_with_env();
             match preview_env {
                 PreviewEnv::Refuse => return Err(PreviewEnvDiffers { id: id.to_owned(), keys: differ, rebuild, source: record.upload.is_some() }.into()),
+                PreviewEnv::Keep if current.disk_gb.is_some() => {
+                    bail!("{} has a disk, and a preview runs on the previews' own: promote {id} without --allow-preview-env, which publishes it for production", record.project)
+                }
                 PreviewEnv::Keep => {
                     eprintln!("note: {id} was built with the preview env vars ({}), and keeps them in production", differ.join(", "))
                 }
@@ -720,23 +727,14 @@ pub async fn limits(ctx: &Ctx, project: &str, max_workers: Option<Option<u32>>) 
                 Ok(p)
             })
             .await?;
-        let mut changed = 0;
-        crate::edge::update_routes(ctx, |routes| {
-                let mut routes = routes.unwrap_or_default();
-                changed = 0;
-                for d in routes.deployments.values_mut().filter(|d| d.project == project) {
-                    if d.max_workers != max_workers {
-                        d.max_workers = max_workers;
-                        changed += 1;
-                    }
-                }
-                routes.validate().map_err(anyhow::Error::msg)?;
-                Ok(routes)
-            })
-            .await?;
+        let changed = crate::project::follow_max_workers(ctx, project, max_workers).await?;
         log(&format!("{project}: {changed} deployments updated; the router applies it within 5 s"));
     }
     let routes = ctx.store.get_value::<Routes>(ROUTES_KEY).await?.unwrap_or_default();
+    if crate::place::on_server() {
+        println!("copies: {}", crate::project::copies_words(p.max_workers));
+        return Ok(());
+    }
     let single = p.production.as_deref().and_then(|id| routes.deployments.get(id)).is_some_and(Deployment::single);
     match p.max_workers {
         Some(n) => println!(
@@ -1005,7 +1003,7 @@ pub fn check_env_key(key: &str) -> Result<()> {
         bail!("{key:?}: env var names are letters, digits and _, not starting with a digit");
     }
     if RESERVED_ENV.contains(&key) || RESERVED_ENV_PREFIXES.iter().any(|p| key.starts_with(p)) {
-        bail!("{key} is reserved: Lambda, the runtime or forkrail sets it (AWS_LAMBDA_*, FORKRAIL_*, PATH, HOME, TZ and the like)");
+        bail!("{key} is reserved: the platform sets it (AWS_LAMBDA_*, FORKRAIL_*, PATH, HOME, TZ and the like)");
     }
     Ok(())
 }
@@ -1297,6 +1295,8 @@ mod tests {
             importer: None,
             schedules: Vec::new(),
             queues: Vec::new(),
+            daemons: Vec::new(),
+            background: false,
             deploy_hook: None,
             functions: Vec::new(),
             skew_protection: false,

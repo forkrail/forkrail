@@ -3,6 +3,44 @@
 What changed in each forkrail release, in plain words. Every release is on
 [GitHub](https://github.com/forkrail/forkrail/releases).
 
+## 0.5.0
+
+**forkrail on a server of your own.** Next to the AWS version, forkrail now runs on one Linux server from
+any provider: Ubuntu 24.04 or Debian 12 and newer, on Intel, AMD or ARM. It needs no AWS account, no Docker
+and no other service. `forkrail install` now asks first where forkrail should run, on a server or in your
+AWS account. For a server it asks for the address, signs in with your SSH key or a password, checks whether
+the machine can run forkrail, and sets it up in about 2 minutes. Or run this on the server itself:
+
+    curl -fsSL https://forkrail.com/server | sudo sh
+
+- **What you know works the same**: deploys, previews, rollbacks, GitHub, logs, web analytics, cron,
+  queues, workflows, WebSockets, files, Edge Config, databases, drains, the firewall, protected
+  deployments and coding agents. Apps made for Vercel run as they are.
+- **With or without a domain.** Without one, apps are at ports of the server's address, over HTTPS. Add
+  a domain whenever you like, and they get names under it.
+- **Postgres on the server**, made with your first database, and **a disk for each project** that wants
+  to keep files, SQLite for one.
+- **Programs that always run**, such as a queue's worker or a bot: `daemons` in `vercel.json`.
+- **Every app is in a locked box of its own**, and takes memory and processor time only while somebody
+  visits it. Forkrail itself needs about 50 MB.
+- **Busy times.** An app with more visitors than the server has time for answers them in turn. Give it a
+  second address where it also runs, on any host, and the visitors who would wait are answered from there.
+- **Backups** every night to any S3-compatible storage, encrypted before they leave the server. One
+  command brings everything back, on a new server too.
+- **Upgrades** keep visitors waiting for a moment instead of turning them away. A release that doesn't start
+  is undone by itself, and `forkrail upgrade --back` returns to the one before.
+- **Moving to another server** takes one command: `forkrail server move`.
+- `forkrail server doctor` says what's wrong with the server and what to do about it.
+
+[docs/server.md](docs/server.md) has all of it. An app is on one server; for more than one, or for many
+regions, there's the AWS version.
+
+**On AWS** this is a small release. It needs CLI 0.4.0 or later wherever forkrail is used with AWS
+credentials, and coming from 0.3.0 your apps don't need a new deployment.
+- A connection that never asks for anything ends after 20 seconds, and an HTTP/2 connection with nothing
+  under way after 5 minutes.
+- Requests with Node's own `fetch` over one HTTP/2 connection no longer fail now and then after 40 answers.
+
 ## 0.4.1
 
 A small fix on top of 0.4.0. Like 0.4.0, it needs CLI 0.4.0 or later wherever forkrail is used with

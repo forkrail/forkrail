@@ -23,6 +23,7 @@
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use forkrail_common::kept;
 use forkrail_common::websocket::{self, Activity, End, Room, Signal, Source, Way, pump};
 use hyper::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, TRANSFER_ENCODING, UPGRADE};
 use hyper::upgrade::OnUpgrade;
@@ -38,12 +39,16 @@ const PING_AFTER: Duration = Duration::from_secs(300);
 const PING_CHECK: Duration = Duration::from_secs(30);
 /// After the router's close went out, how long the two ends have to answer before the socket is cut.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
+/// The same from a router that stops while every new visitor waits for the next (`kept.rs`).
+const CLOSE_GRACE_KEPT: Duration = Duration::from_secs(1);
 /// After one end has finished sending, how long the other has to finish too.
 const HALF_CLOSED_GRACE: Duration = Duration::from_secs(10);
 /// A socket ends this long before its worker's invocation does.
 const END_MARGIN: Duration = Duration::from_secs(10);
 /// A router stopping for a release closes its sockets over this long, in random order.
 const DRAIN_SPREAD: Duration = Duration::from_secs(20);
+/// The same where the next router starts only when this one is done (`kept.rs`).
+const DRAIN_SPREAD_KEPT: Duration = Duration::from_secs(1);
 /// Bytes the router holds, over all its sockets, for ends that aren't reading.
 const ROOM: usize = 256 << 20;
 /// Of `ROOM`, what one project's sockets may hold: one app's stalled sockets fill their own share,
@@ -538,6 +543,10 @@ pub(super) async fn open(ask: Ask, mut head: UpstreamHead, pool: Arc<Pool>, clie
                 let response = start_failed_response(&head.headers, &log.request_id);
                 return log.finish_now(response, "app_failed");
             }
+            Ok(Err(Unavailable { busy: true, retry_after, .. })) => {
+                let response = busy_response(&head.headers, &log.request_id, retry_after);
+                return log.finish_now(response, "busy");
+            }
             Ok(Err(unavailable)) => return log.finish_now(service_unavailable(unavailable.retry_after), "unavailable"),
             Err(_) => return log.finish_now(timed_out(), "timeout"),
         };
@@ -561,6 +570,7 @@ pub(super) async fn open(ask: Ask, mut head: UpstreamHead, pool: Arc<Pool>, clie
                 return log.finish_now(timed_out(), "timeout");
             }
         };
+        lease.answered();
         let mut e = match sent {
             Ok(response) => break (response, lease),
             Err(e) => e,
@@ -731,7 +741,8 @@ async fn carry(visitor: OnUpgrade, tunnel: OnUpgrade, h2_visitor: bool, edge: Op
         if closed_by.is_none() {
             *closed_by = Some(why);
             signal.send_modify(|s| s.close = true);
-            *cut_at = Some(tokio::time::Instant::now() + CLOSE_GRACE);
+            let grace = if crate::draining() { kept::or(CLOSE_GRACE_KEPT, CLOSE_GRACE) } else { CLOSE_GRACE };
+            *cut_at = Some(tokio::time::Instant::now() + grace);
         }
     };
     while down_end.is_none() || up_end.is_none() {
@@ -753,7 +764,7 @@ async fn carry(visitor: OnUpgrade, tunnel: OnUpgrade, h2_visitor: bool, edge: Op
                 up_end = Some(ended);
             }
             () = tokio::time::sleep_until(closes_at), if closed_by.is_none() => close("timeout", &mut closed_by, &mut cut_at),
-            _ = draining.wait_for(|d| *d), if drain_at.is_none() => drain_at = Some(tokio::time::Instant::now() + spread(DRAIN_SPREAD)),
+            _ = draining.wait_for(|d| *d), if drain_at.is_none() => drain_at = Some(tokio::time::Instant::now() + spread(kept::or(DRAIN_SPREAD_KEPT, DRAIN_SPREAD))),
             () = async { tokio::time::sleep_until(drain_at.expect("checked")).await }, if drain_at.is_some() && closed_by.is_none() => close("draining", &mut closed_by, &mut cut_at),
             () = async { tokio::time::sleep_until(cut_at.expect("checked")).await }, if cut_at.is_some() => {
                 signal.send_modify(|s| s.stop = true);

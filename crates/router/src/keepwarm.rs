@@ -459,7 +459,7 @@ pub async fn run(registry: Arc<Registry>, settings: Settings) {
             }
         }
         for (target, need) in due(&mut kept, &remembered, registry.keep_warm(settings.keep), now, hour, settings.every, settings.unused_after) {
-            let spawner = Arc::new(registry.spawner_for(&target.entry));
+            let spawner = Arc::new(registry.spawner_for(&target.deployment, &target.entry));
             tokio::spawn(round(spawner, target, need, tally.clone(), done_tx.clone()));
         }
         if let Some(path) = settings.state.as_deref().filter(|_| now >= save_at) {

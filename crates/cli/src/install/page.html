@@ -91,7 +91,7 @@ ul.steps li:hover { background:#fafbf8; }
 .dot { width:20px; height:20px; border-radius:50%; border:2px solid var(--line); display:grid; place-items:center; font-size:11px; font-weight:700; margin-top:1px; color:#fff; background:#fff; }
 ul.steps > li.done > .dot { background:var(--ok); border-color:var(--ok); }
 ul.steps > li.fail > .dot { background:var(--bad); border-color:var(--bad); }
-ul.steps > li.running { background:var(--limebg) !important; box-shadow:inset 3px 0 0 var(--lime); }
+ul.steps > li.running { background:var(--limebg) !important; }
 ul.steps > li.running > .dot { border-color:#d8eeb0; border-top-color:var(--pine); animation:spin .9s linear infinite; }
 @keyframes spin { to { transform:rotate(360deg); } }
 .st { font-weight:600; }
@@ -109,6 +109,28 @@ details.said { margin-top:8px; }
 details.said summary { cursor:pointer; color:var(--muted); font-size:13px; }
 pre { white-space:pre-wrap; word-break:break-word; background:#fff; border:1px solid var(--line); padding:10px; border-radius:4px; font:12px/1.5 ui-monospace, "SF Mono", Menlo, monospace; max-height:280px; overflow:auto; margin:8px 0 0; }
 
+.picks { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+.pick { text-align:left; font:inherit; color:inherit; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:18px; cursor:pointer; display:flex; flex-direction:column; gap:10px; transition:border-color .15s, box-shadow .15s; }
+.pick:hover, .pick:focus-visible { border-color:var(--pine); box-shadow:0 6px 22px rgba(29,77,56,.08); outline:none; }
+.pick b.name { font-size:17px; letter-spacing:-.2px; }
+.pick p { margin:0; color:var(--muted); font-size:14px; }
+.pick dl { margin:0; display:grid; gap:8px; font-size:14px; flex:1; align-content:start; }
+.pick dt { color:var(--faint); font-size:12px; } .pick dd { margin:0; }
+.pick .btn { margin-top:6px; align-self:flex-start; }
+.plain { border:0; background:none; padding:0; font:inherit; color:var(--pine2); text-decoration:underline; cursor:pointer; }
+#back { margin:0 0 18px; font-size:14px; }
+.row { display:grid; grid-template-columns:1fr 130px 90px; gap:10px; }
+.cmd { display:flex; gap:8px; align-items:center; margin-top:8px; }
+.cmd code { flex:1; padding:9px 11px; background:#fff; border:1px solid var(--line); overflow-wrap:anywhere; }
+.cmd .btn { margin:0; }
+.btns { display:flex; gap:10px; flex-wrap:wrap; }
+.btns .btn.ghost { margin-top:18px; padding:10px 18px; }
+details.byhand { margin-top:16px; font-size:14px; } details.byhand summary { cursor:pointer; color:var(--muted); }
+table.dns { border-collapse:collapse; margin-top:10px; font-size:13px; width:100%; }
+table.dns th { text-align:left; color:var(--muted); font-weight:500; padding:4px 10px 4px 0; }
+table.dns td { padding:6px 10px 6px 0; border-top:1px solid var(--line2); overflow-wrap:anywhere; font-family:ui-monospace, "SF Mono", Menlo, monospace; }
+@media (max-width:620px) { .picks { grid-template-columns:1fr; } .row { grid-template-columns:1fr 1fr; } .row > :first-child { grid-column:1 / 3; } }
+
 .ready { text-align:left; }
 .ready h2 { font-size:22px; margin:0 0 4px; }
 details.log { margin-top:26px; color:var(--muted); font-size:13px; }
@@ -120,10 +142,109 @@ details.log summary { cursor:pointer; }
 <header>
   <div class="brand"><i></i>forkrail</div>
   <h1>Install forkrail</h1>
-  <p class="sub">Your own app hosting, set up in one go. Answer a few questions, click once on GitHub, then watch it build.</p>
+  <p class="sub" id="sub">Your own app hosting, set up in one go. Where should it run?</p>
 </header>
 
-<ol class="stages">
+<section id="where" hidden>
+  <div class="picks">
+    <button type="button" class="pick" data-place="server">
+      <b class="name">Your own server (VPS)</b>
+      <p>One Linux server, from any provider or one you have. Everything runs on it.</p>
+      <dl>
+        <div><dt>You need</dt><dd>The server's address and how you sign in to it (SSH)</dd></div>
+        <div><dt>It takes</dt><dd>About 2 minutes</dd></div>
+        <div><dt>It costs</dt><dd>What the server costs you, nothing more</dd></div>
+      </dl>
+      <span class="btn">Use a server</span>
+    </button>
+    <button type="button" class="pick" data-place="aws">
+      <b class="name">Your AWS account</b>
+      <p>In the region you pick, on AWS's own services. Your apps scale with their visitors.</p>
+      <dl>
+        <div><dt>You need</dt><dd>An AWS account, a domain with its DNS on Cloudflare, and a GitHub account</dd></div>
+        <div><dt>It takes</dt><dd>15 to 40 minutes</dd></div>
+        <div><dt>It costs</dt><dd>About $1.80 a day on your AWS bill, plus what your apps use</dd></div>
+      </dl>
+      <span class="btn">Use AWS</span>
+    </button>
+  </div>
+  <p class="hint" style="margin-top:16px">Not sure? Start with a server: it's ready sooner and costs less. AWS fits when one server isn't enough for your visitors, or when your apps should run in several regions. Nothing is changed until the checks pass.</p>
+</section>
+
+<button type="button" class="plain" id="back" hidden>← Choose where it runs again</button>
+
+<ol class="stages" id="server" hidden>
+  <li class="stage active" id="v1"><div class="num">1</div><div class="card">
+    <div class="head"><h2>Your server</h2><span class="badge run" data-badge>Your turn</span></div>
+    <div class="summary" data-summary></div>
+    <div class="more" data-more hidden></div>
+    <div data-body>
+      <div id="vproblem"></div>
+      <form id="toserver" autocomplete="off" onsubmit="return false">
+        <div class="field row">
+          <div><label class="label" for="address">Address</label><input id="address" placeholder="203.0.113.7" spellcheck="false" autocapitalize="off" autocorrect="off"></div>
+          <div><label class="label" for="user">User</label><input id="user" value="root" spellcheck="false" autocapitalize="off" autocorrect="off"></div>
+          <div><label class="label" for="port">SSH port</label><input id="port" placeholder="22" inputmode="numeric"></div>
+        </div>
+        <p class="hint">The address your provider shows for the server. It needs Ubuntu 24.04 or Debian 12, or newer, and 1 GB of memory. This computer signs in with your SSH key, or asks you for the password.</p>
+        <button class="btn big" id="connect" type="submit">Connect</button>
+        <p class="hint" id="herebox" hidden style="margin-top:14px">This computer runs Linux: <button type="button" class="plain" id="here">use this computer</button> instead, to try forkrail out.</p>
+        <details class="byhand" id="byhand"><summary>No SSH from here? Set it up from the server itself</summary>
+          Open the server's console at your provider, or any terminal on it, and run:
+          <div class="cmd"><code id="command"></code><button type="button" class="btn ghost" id="copy">Copy</button></div>
+          <p class="hint">It does the same checks and the same setup, and ends with a link to your dashboard.</p>
+        </details>
+      </form>
+      <div id="asked" hidden></div>
+    </div>
+  </div></li>
+
+  <li class="stage todo" id="v2"><div class="num">2</div><div class="card">
+    <div class="head"><h2>Checks</h2><span class="badge wait" data-badge>Next</span></div>
+    <div class="summary" data-summary></div>
+    <div class="more" data-more hidden></div>
+    <div data-body></div>
+  </div></li>
+
+  <li class="stage todo" id="v3"><div class="num">3</div><div class="card">
+    <div class="head"><h2>Your domain</h2><span class="badge wait" data-badge>Next</span></div>
+    <div class="summary" data-summary></div>
+    <div class="more" data-more hidden></div>
+    <div data-body>
+      <form id="vform" hidden autocomplete="off" onsubmit="return false">
+        <div class="field" id="vseg">
+          <div class="seg" role="radiogroup" aria-label="Your domain">
+            <button type="button" data-has="no" class="on" role="radio" aria-checked="true">No domain for now</button>
+            <button type="button" data-has="yes" role="radio" aria-checked="false">I have one</button>
+          </div>
+          <p class="hint" id="nodomain">Your apps are at ports of the server's address, over HTTPS. You can add a domain whenever you like, in the dashboard's settings.</p>
+        </div>
+        <div class="field" id="vdomainbox" hidden>
+          <label class="label" for="vdomain">Domain for your apps</label>
+          <input id="vdomain" placeholder="apps.example.com" spellcheck="false" autocapitalize="off">
+          <p class="hint" id="vdomainhint"></p>
+          <p class="err" id="vdomainerr" hidden></p>
+        </div>
+        <button class="btn big" id="vgo" type="submit">Install forkrail</button>
+      </form>
+    </div>
+  </div></li>
+
+  <li class="stage todo" id="v4"><div class="num">4</div><div class="card">
+    <div class="head"><h2>Setting up</h2><span class="badge wait" data-badge>Next</span></div>
+    <div class="summary" data-summary></div>
+    <div class="more" data-more hidden></div>
+    <div data-body></div>
+  </div></li>
+
+  <li class="stage todo" id="v5"><div class="num">5</div><div class="card">
+    <div class="head"><h2>Ready</h2><span class="badge wait" data-badge>Soon</span></div>
+    <div class="summary" data-summary></div>
+    <div data-body></div>
+  </div></li>
+</ol>
+
+<ol class="stages" id="aws" hidden>
   <li class="stage active" id="s1"><div class="num">1</div><div class="card">
     <div class="head"><h2>AWS account</h2><span class="badge run" data-badge>Connecting…</span></div>
     <div class="summary" data-summary>Looking for your AWS sign-in on this computer.</div>
@@ -206,7 +327,7 @@ details.log summary { cursor:pointer; }
 
   <li class="stage todo" id="s5"><div class="num">5</div><div class="card">
     <div class="head"><h2>Setting up</h2><span class="badge wait" data-badge>Next</span></div>
-    <div class="summary" data-summary>Everything runs on its own from here, usually 25 to 40 minutes.</div>
+    <div class="summary" data-summary>Everything runs on its own from here, usually 15 to 40 minutes.</div>
     <div class="more" data-more hidden></div>
     <div data-body></div>
   </div></li>
@@ -238,13 +359,205 @@ async function poll() {
   if (!polling) return;
   try {
     const r = await fetch('/state', { headers: { 'x-forkrail-key': key } });
-    if (r.ok) render(await r.json());
+    if (r.ok) { const s = await r.json(); if (where(s)) render(s); }
   } catch (e) {
-    S.stopped = true; polling = false; draw();
+    S.stopped = true; polling = false; redraw();
     return;
   }
-  setTimeout(poll, 1000);
+  setTimeout(poll, V.on ? 400 : 1000);
 }
+const redraw = () => { if (V.on) drawServer(); else if (!$('aws').hidden) draw(); };
+const send = (path, value) => fetch(path, { method: 'POST', headers: { 'x-forkrail-key': key, 'content-type': 'application/json' }, body: JSON.stringify(value) });
+
+// --- where it runs, and a server's side ---------------------------------------------------------
+const V = { on: false, s: null, asked: 0, last: '', domain: false };
+const SUBS = {
+  '': 'Your own app hosting, set up in one go. Where should it run?',
+  server: 'On your own server. Give its address, and forkrail does the rest.',
+  aws: 'In your AWS account. Answer a few questions, click once on GitHub, then watch it build.',
+};
+// Shows the part this is at. Whether that's AWS's.
+function where(s) {
+  if (s.window) inWindow = true;
+  $('where').hidden = !s.choosing;
+  $('server').hidden = s.place !== 'server';
+  $('aws').hidden = s.place !== 'aws';
+  $('back').hidden = !(s.place && s.may_leave) || s.done;
+  $('sub').textContent = SUBS[s.choosing ? '' : s.place || ''];
+  V.on = s.place === 'server';
+  if (V.on) {
+    $('herebox').hidden = !s.here; $('command').textContent = s.command;
+    V.s = s.server; V.asking = s.asked;
+    if (s.done) { polling = false; V.ended = true; }
+    drawServer();
+  }
+  return s.place === 'aws';
+}
+document.querySelectorAll('[data-place]').forEach((b) => b.addEventListener('click', async () => {
+  document.querySelectorAll('[data-place]').forEach((b) => b.disabled = true);
+  await send('/place', { place: b.dataset.place }).catch(() => {});
+}));
+$('back').addEventListener('click', async () => { await send('/place', { place: null }).catch(() => {}); location.reload(); });
+
+const tell = (what, value) => send('/server', { do: what, ...value }).catch(() => {});
+$('connect').addEventListener('click', () => {
+  if (!$('address').value.trim()) { $('address').focus(); return; }
+  V.last = ''; $('connect').disabled = true;
+  tell('connect', { address: $('address').value, user: $('user').value, port: $('port').value });
+});
+$('here').addEventListener('click', () => { V.last = ''; tell('connect', { here: true }); });
+$('copy').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText($('command').textContent); $('copy').textContent = 'Copied'; } catch (e) { getSelection().selectAllChildren($('command')); }
+  setTimeout(() => { $('copy').textContent = 'Copy'; }, 2000);
+});
+document.querySelectorAll('[data-has]').forEach((b) => b.addEventListener('click', () => {
+  V.domain = b.dataset.has === 'yes';
+  document.querySelectorAll('[data-has]').forEach((o) => { o.classList.toggle('on', o === b); o.setAttribute('aria-checked', o === b ? 'true' : 'false'); });
+  $('vdomainbox').hidden = !V.domain; $('nodomain').hidden = V.domain;
+  if (V.domain) $('vdomain').focus();
+}));
+function vdomainHint() {
+  const d = cleanDomain($('vdomain').value) || 'apps.example.com';
+  $('vdomainhint').innerHTML = 'Your apps get <b>name.' + esc(d) + '</b>, and the dashboard is at <b>' + esc(d) + '</b>. At the end, this page shows three DNS records to add. Any DNS provider works.';
+}
+$('vdomain').addEventListener('input', () => { vdomainHint(); $('vdomainerr').hidden = true; });
+$('vgo').addEventListener('click', () => {
+  const domain = V.domain ? cleanDomain($('vdomain').value) : '';
+  if (V.domain && !DOMAIN.test(domain)) { $('vdomainerr').textContent = 'Give a domain like apps.example.com, without https:// or a path.'; $('vdomainerr').hidden = false; $('vdomain').focus(); return; }
+  V.sent = $('vgo').disabled = true;
+  send('/server', { do: 'install', domain }).then(async (r) => {
+    if (r.ok) return;
+    V.sent = $('vgo').disabled = false; $('vdomainerr').textContent = await r.text(); $('vdomainerr').hidden = false;
+  }).catch(() => {});
+});
+
+// What ssh asks, in words for this page.
+function askedHtml(a) {
+  const print = a.question.match(/fingerprint is:?\s+(\S+)/);
+  if (a.kind === 'confirm') return '<div class="callout"><b>' + esc(a.question) + '</b><div class="btns"><button type="button" class="btn" data-answer="yes">Yes</button><button type="button" class="btn ghost" data-answer="no">No</button></div></div>';
+  if (/\(yes\/no/.test(a.question)) {
+    return '<div class="callout"><b>Is this your server?</b><div>This computer hasn\'t connected to it before. If your provider shows the server\'s key, compare it:</div>' +
+      '<pre>' + esc(print ? print[1].replace(/\.$/, '') : a.question) + '</pre><div class="btns"><button type="button" class="btn" data-answer="yes">Yes, connect</button><button type="button" class="btn ghost" data-answer="no">No</button></div></div>';
+  }
+  if (a.kind === 'none') return '<div class="callout"><b>' + esc(a.question) + '</b></div>';
+  const again = V.last === a.question ? '<p class="err">That wasn\'t accepted. Try again.</p>' : '';
+  return '<form class="callout" autocomplete="off" onsubmit="return false"><label class="label" for="secret">' + esc(a.question.trim()) + '</label><input id="secret" type="password">' + again +
+    '<p class="hint">It\'s only used to sign in, and isn\'t saved.</p><div class="btns"><button type="submit" class="btn" data-answer>Continue</button><button type="button" class="btn ghost" data-cancel>Cancel</button></div></form>';
+}
+function problemAt(p) {
+  if (!p) return '';
+  return '<div class="problem"><h3>' + esc(p.what) + '</h3>' + (p.fix ? '<p>' + esc(p.fix) + '</p>' : '') +
+    (p.said ? '<details class="said"' + (/is below/.test(p.fix) ? ' open' : '') + '><summary>What it said</summary><pre>' + esc(p.said) + '</pre></details>' : '') + '</div>';
+}
+function put(el, html) { if (el.dataset.html !== html) { el.dataset.html = html; el.innerHTML = html; } }
+function checkList(checks) {
+  return '<ul class="checks">' + checks.map((c) => '<li><span class="mk ' + esc(c.verdict) + '">' + { pass: '✓', warn: '!', fail: '✕' }[c.verdict] + '</span><div><b>' + esc(c.name) + '</b>: ' + esc(c.detail) +
+    (c.fix ? '<div class="fixline">' + esc(c.fix) + '</div>' : '') + '</div></li>').join('') + '</ul>';
+}
+
+function drawServer() {
+  const s = V.s || { stage: 'connect', checks: [], steps: [], log: [] };
+  const at = ['connect', 'checks', 'install', 'ready'].indexOf(s.stage);
+  const place = s.here ? 'this computer' : s.server;
+  // 1. The server
+  $('toserver').hidden = at > 0 || s.busy;
+  $('connect').disabled = s.busy;
+  if (at === 0) {
+    setStage('v1', s.problem ? 'fail' : 'active', V.asking ? 'Your turn' : s.busy ? 'Connecting…' : s.problem ? 'Not connected' : 'Your turn', s.problem ? 'bad' : 'run', s.busy ? 'Going to <b>' + esc(place) + '</b>.' : 'The one forkrail should run on.');
+    if (s.problem && s.problem.by_hand && !V.opened) { V.opened = true; $('byhand').open = true; }
+  } else {
+    setStage('v1', 'done', 'Connected', 'ok', s.here ? 'This computer.' : esc(place));
+  }
+  // An answer that's being typed stays: only another question is drawn.
+  const a = V.asking;
+  $('asked').hidden = !a || at > 0 && !s.busy;
+  if (a && a.id !== V.asked) { V.asked = a.id; $('asked').innerHTML = askedHtml(a); const i = $('secret'); if (i) i.focus(); }
+  if (at > 0) V.last = '';
+  put($('vproblem'), at === 0 ? problemAt(s.problem) : '');
+  // 2. The checks
+  const fails = s.checks.filter((c) => c.verdict === 'fail').length, notes = s.checks.filter((c) => c.verdict === 'warn').length;
+  const other = '<button type="button" class="btn ghost" data-tell="leave">Another server</button>';
+  if (at < 1) {
+    setStage('v2', 'todo', 'Next', 'wait', 'Whether the server can run forkrail. Nothing changes until these pass.');
+    put(body('v2'), '');
+  } else if (at === 1 && (s.busy || fails || s.problem)) {
+    const word = s.busy ? 'Checking…' : fails ? fails + ' to fix' : 'Stopped';
+    setStage('v2', s.busy ? 'active' : 'fail', word, s.busy ? 'run' : 'bad', s.busy ? 'Looking at the server.' : 'Nothing was changed.');
+    put(body('v2'), checkList(s.checks) + (s.busy ? '' : (fails ? '' : problemAt(s.problem)) + '<div class="btns"><button type="button" class="btn" data-tell="check">Check again</button>' + other + '</div>'));
+  } else {
+    setStage('v2', 'done', 'All good', 'ok', s.checks.length + ' checks passed' + (notes ? ', ' + plural(notes, 'note') + ' to read.' : '.'));
+    // A note is worth reading before the button below is pressed.
+    put(body('v2'), at === 1 && notes ? checkList(s.checks.filter((c) => c.verdict === 'warn')) : '');
+    more('v2').innerHTML = checkList(s.checks);
+  }
+  // 3. The domain
+  const asks = at === 1 && !s.busy && !fails && !s.problem;
+  $('vform').hidden = !asks;
+  if (asks) {
+    const has = s.has;
+    $('vseg').hidden = has && has.domain; $('vgo').disabled = V.sent; $('vgo').textContent = has ? 'Update forkrail' : 'Install forkrail';
+    if (has && has.domain) $('vdomainbox').hidden = true;
+    setStage('v3', 'active', 'Your turn', 'run', has ? 'forkrail ' + esc(has.version) + ' is there already' + (has.domain ? ', at <b>' + esc(has.domain) + '</b>' : ', without a domain') + '. Its apps and settings stay.' : 'Optional: forkrail works without one.');
+    if (!$('vdomainhint').innerHTML) vdomainHint();
+  } else if (at < 2) {
+    setStage('v3', 'todo', 'Next', 'wait', 'Optional. You can add one later.');
+  } else {
+    const home = s.ready && s.ready.home;
+    setStage('v3', 'done', 'Saved', 'ok', home ? esc(home.replace('https://', '')) : V.domain && $('vdomain').value ? esc(cleanDomain($('vdomain').value)) : s.has && s.has.domain ? esc(s.has.domain) : 'None for now.');
+  }
+  // 4. Setting up
+  if (at < 2) setStage('v4', 'todo', 'Next', 'wait', 'Everything runs on its own from here, about 2 minutes.');
+  else {
+    const over = s.steps.filter((p) => p.state === 'done' || p.state === 'warn').length, stopped = !!s.problem;
+    const total = s.steps.reduce((n, p) => n + p.est, 0);
+    const spent = s.steps.reduce((n, p) => n + (p.state === 'done' || p.state === 'warn' ? p.est : p.state === 'running' ? Math.min(p.est * 0.95, (Date.now() - p.started) / 1000) : 0), 0);
+    const pct = at === 3 ? 100 : Math.min(98, Math.round(spent / (total || 1) * 100));
+    if (at === 3) setStage('v4', 'done', 'Done', 'ok', 'All ' + s.steps.length + ' steps finished in ' + mins(s.steps.reduce((n, p) => n + (p.secs || 0), 0)) + '.');
+    else if (stopped) setStage('v4', 'fail', 'Stopped', 'bad', over + ' of ' + s.steps.length + ' steps done.');
+    else setStage('v4', 'active', over + ' of ' + s.steps.length, 'run', 'Nothing more is needed from you.');
+    const list = '<div class="progress"><div class="bar"><i style="width:' + pct + '%"></i></div><div class="pmeta"><span>' + pct + '%</span></div></div><ul class="steps">' + s.steps.map((p) => {
+      const state = p.state === 'warn' ? 'done' : p.state;
+      const tm = p.state === 'running' ? mins((Date.now() - p.started) / 1000) + ' · usually ~' + p.est + ' s' : p.secs != null ? mins(p.secs) : '';
+      const spin = p.state === 'running' ? ' style="animation-delay:-' + (Date.now() % 900) + 'ms"' : '';
+      return '<li class="' + state + (expanded['step-' + p.id] ? ' open' : '') + '" data-step="' + esc(p.id) + '"><span class="dot"' + spin + '>' + ({ done: '✓', fail: '✕' }[state] || '') + '</span><span class="st">' + esc(p.title) + '</span><span class="tm">' + esc(tm) + '</span><div class="ab">' + esc(p.about) + '</div></li>';
+    }).join('') + '</ul>' + (stopped ? problemAt(s.problem) + '<div class="btns"><button type="button" class="btn" data-tell="check">Try again</button>' + other + '</div>' : '');
+    if (at === 3) { body('v4').innerHTML = ''; more('v4').innerHTML = list; } else { body('v4').innerHTML = list; more('v4').innerHTML = ''; }
+  }
+  // 5. Ready
+  if (at === 3 && s.ready) {
+    const r = s.ready, shut = r.closed.includes(4747);
+    setStage('v5', r.closed.length ? 'active' : 'done', r.closed.length ? 'One thing left' : 'Done', r.closed.length ? 'run' : 'ok', '');
+    put(body('v5'), '<div class="ready"><h2>forkrail runs on ' + (s.here ? 'this computer' : 'your server') + '.</h2>' +
+      (r.closed.length ? '<div class="callout warn"><b>Visitors can\'t get to it yet.</b> From this computer, the server doesn\'t answer on port' + (r.closed.length > 1 ? 's ' : ' ') + r.closed.join(', ') + '. Most likely your provider has a firewall in front of it. In the provider\'s settings for the server, let in ' + esc(r.open) + '. This ' + (inWindow ? 'window' : 'page') + ' notices by itself.</div>' : '') +
+      (shut ? '' : '<a class="btn big" target="_blank" rel="noopener" href="' + esc(r.link) + '">Open your dashboard ↗</a><p class="hint">The link signs you in. It works once, within 15 minutes; <code>sudo forkrail sign-in</code> on the server makes another.</p>' +
+        '<div class="field"><span class="label">Then put your first app online</span><p class="hint" style="margin-top:4px">In the dashboard, click <b>New project</b>. Or from this computer: sign the CLI in once, then run <code>forkrail --prod</code> in the app\'s folder.</p><div class="cmd"><code>forkrail login ' + esc(r.link.replace(/\/sign-in#.*$/, '')) + '</code></div></div>') +
+      (r.dns.length ? '<div class="field"><span class="label">' + (s.has && s.has.domain ? 'The records your domain needs' : 'Add these records where your domain\'s DNS is') + '</span><table class="dns"><tr><th>Name</th><th>Type</th><th>Value</th></tr>' + r.dns.map((d) => '<tr><td>' + d.map(esc).join('</td><td>') + '</td></tr>').join('') + '</table><p class="hint">With them, the dashboard is at <b>' + esc(r.home) + '</b> too, and apps get names under it.</p></div>' : '') + '</div>');
+  } else {
+    setStage('v5', 'todo', 'Soon', 'wait', 'A link that signs you in to your dashboard.');
+    put(body('v5'), '');
+  }
+  if (!asks) V.sent = false;
+  $('log').hidden = !s.log.length;
+  if (V.logged !== s.log.length) { V.logged = s.log.length; $('notes').textContent = s.log.join('\n'); $('notes').scrollTop = 1e9; }
+  chevrons();
+  if (S.stopped && at < 3) {
+    document.querySelectorAll('#server button, #back').forEach((b) => { b.disabled = true; });
+    const active = document.querySelector('#server .stage.active, #server .stage.fail');
+    if (active) active.querySelector('[data-summary]').innerHTML = 'The installer stopped. To go on, ' + again() + '.';
+  }
+}
+document.addEventListener('click', async (ev) => {
+  const told = ev.target.closest('[data-tell]');
+  if (told) { told.disabled = true; tell(told.dataset.tell); return; }
+  const answered = ev.target.closest('[data-answer]'), cancelled = ev.target.closest('[data-cancel]');
+  if (!V.asking || !(answered || cancelled)) return;
+  const given = cancelled ? null : answered.dataset.answer || $('secret').value;
+  if (given === '') { $('secret').focus(); return; }
+  V.last = V.asking.question;
+  const id = V.asking.id;
+  $('asked').innerHTML = ''; V.asking = null; drawServer();
+  await send('/answer', { id, answer: given }).catch(() => {});
+});
 
 function render(s) {
   if (s.window) inWindow = true;
@@ -522,9 +835,9 @@ document.addEventListener('click', (ev) => {
   if (ev.target.closest('[data-signin]')) { S.signin = true; setTimeout(draw, 300); return; }
   if (ev.target.closest('[data-github]')) { S.githubClicked = true; setTimeout(draw, 300); return; }
   const step = ev.target.closest('ul.steps li');
-  if (step) { const k = 'step-' + step.dataset.step; expanded[k] = !expanded[k]; draw(); return; }
+  if (step) { const k = 'step-' + step.dataset.step; expanded[k] = !expanded[k]; redraw(); return; }
   const head = ev.target.closest('.stage.done .head');
-  if (head) { const id = head.closest('.stage').id; expanded[id] = !expanded[id]; draw(); return; }
+  if (head) { const id = head.closest('.stage').id; expanded[id] = !expanded[id]; redraw(); return; }
   const seg = ev.target.closest('[data-dns]');
   if (seg) {
     dns = seg.dataset.dns;

@@ -194,7 +194,7 @@ impl Call<'_> {
 
     /// The caller's store's pathname a URL or pathname names; none if it names another store.
     fn pathname_in(&self, url_or_pathname: &str) -> Option<String> {
-        let (store, pathname) = target(url_or_pathname, self.host)?;
+        let (store, pathname) = target(url_or_pathname, self.host, self.files.also_at().as_deref())?;
         (store.is_none() || store.as_deref() == Some(self.store())).then_some(pathname)
     }
 

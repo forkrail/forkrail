@@ -1,6 +1,6 @@
 # Installs the forkrail CLI on Windows: the newest release's forkrail.exe for this computer, checked
 # against its SHA-256, into %LOCALAPPDATA%\Programs\forkrail (or FORKRAIL_BIN), which is added to
-# your PATH. Then `forkrail install` sets forkrail up in your own AWS account.
+# your PATH. Then `forkrail install` sets forkrail up, on a server of your own or in your AWS account.
 #
 #   irm https://forkrail.com/install.ps1 | iex
 #

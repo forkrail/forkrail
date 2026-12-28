@@ -26,7 +26,7 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::BoxError;
-use crate::pool::{Pool, PoolConfig};
+use crate::pool::{Outlet, Pool, PoolConfig};
 use crate::protection::{Gates, Guard};
 use crate::routers::Routers;
 use crate::spawner::{Lambdas, Spawner};
@@ -38,6 +38,10 @@ const FAILURE_WARN_EVERY: Duration = Duration::from_secs(60);
 /// Environments keep-warm found ready are believed still there for this long after (as a pool
 /// believes of its own, `pool.rs`'s `ENVS_WINDOW`): a round comes every two minutes.
 const KEPT_FOR: Duration = Duration::from_secs(180);
+
+/// How long one question to a server's own store waits for another table: less than the client's
+/// own limit.
+const WAIT_S: u64 = 8;
 
 /// Where the routing table is read from.
 pub enum Source {
@@ -93,6 +97,18 @@ impl Source {
         }
     }
 
+    /// Wait at a server's own store until the table isn't `etag`'s any more (true), or until it's
+    /// time to ask again (false).
+    async fn changed(&self, etag: &str) -> Result<bool, String> {
+        let Source::S3 { client, bucket, key } = self else { return Err("only the store tells".into()) };
+        let asked = client.head_object().bucket(bucket).key(key).if_none_match(etag).customize();
+        match asked.mutate_request(|r| _ = r.headers_mut().insert(forkrail_common::STORE_WAIT_HEADER, WAIT_S.to_string())).send().await {
+            Ok(_) => Ok(true),
+            Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 304) => Ok(false),
+            Err(e) => Err(DisplayErrorContext(&e).to_string()),
+        }
+    }
+
     fn describe(&self) -> String {
         match self {
             Source::S3 { bucket, key, .. } => format!("s3://{bucket}/{key}"),
@@ -108,11 +124,13 @@ enum Fetched {
     Missing,
 }
 
-/// How workers start: Lambda, with clients shared by every pool, or local processes.
+/// How workers start: Lambda, with clients shared by every pool, local processes, or locked boxes
+/// on this server.
 #[derive(Clone)]
 pub enum Backend {
     Lambda(Lambdas),
     Local(PathBuf),
+    Boxes(Arc<crate::boxes::Boxes>),
 }
 
 /// What skew protection did with a request that named a deployment (`Registry::pin`).
@@ -200,12 +218,24 @@ pub struct Registry {
     /// The table's custom domains that need a certificate of their own, each with when it was
     /// last asked to be checked again, for the certificates.
     domains: watch::Sender<BTreeMap<String, Option<String>>>,
+    /// The table's ports and their hosts, on a server without a domain (`ports.rs`).
+    ports: watch::Sender<Arc<BTreeMap<u16, Arc<str>>>>,
     /// The firewall configurations the table names, for `firewall.rs`.
     firewalls: watch::Sender<crate::firewall::Refs>,
     /// The table's system bypasses, pause and attack modes (`shield.rs`).
     shield: watch::Sender<Arc<crate::shield::Policy>>,
     /// The table's purges of the response cache, by project (`cache/tags.rs`).
     purges: watch::Sender<Arc<BTreeMap<String, Vec<forkrail_common::purge::Purge>>>>,
+}
+
+/// What a daemon's pool is made from: with another one of these it's another program.
+#[derive(Clone, PartialEq)]
+struct Kept {
+    project: String,
+    function: String,
+    qualifier: String,
+    daemon: forkrail_common::daemons::Daemon,
+    disk: Option<forkrail_common::boxes::Disk>,
 }
 
 struct Inner {
@@ -216,6 +246,10 @@ struct Inner {
     /// Pools whose deployment left the table, while their workers drain. A worker spawned just
     /// before still finds its pool here when it connects.
     draining: Vec<Weak<Pool>>,
+    /// The pools of the server's own apps (`own_pool`).
+    own: Vec<Arc<Pool>>,
+    /// The programs that production deployments keep running (`keep_daemons`), by their pool's name.
+    daemons: BTreeMap<String, (Kept, Arc<Pool>)>,
     /// When the latest refresh started.
     refreshed_at: Option<Instant>,
     /// Whether any custom domain redirects, so requests skip looking when none does.
@@ -253,7 +287,7 @@ impl Registry {
     ) -> Arc<Self> {
         let here = match &backend {
             Backend::Lambda(lambdas) => lambdas.here.clone(),
-            Backend::Local(_) => String::new(),
+            Backend::Local(_) | Backend::Boxes(_) => String::new(),
         };
         Arc::new(Self {
             source,
@@ -265,6 +299,8 @@ impl Registry {
                 routes: Arc::default(),
                 pools: HashMap::new(),
                 draining: Vec::new(),
+                own: Vec::new(),
+                daemons: BTreeMap::new(),
                 refreshed_at: None,
                 redirects: false,
                 gates: Gates::default(),
@@ -274,6 +310,7 @@ impl Registry {
             }),
             refresh: tokio::sync::Mutex::default(),
             domains: watch::channel(BTreeMap::new()).0,
+            ports: watch::channel(Arc::default()).0,
             firewalls: watch::channel(crate::firewall::Refs::default()).0,
             shield: watch::channel(Arc::default()).0,
             purges: watch::channel(Arc::default()).0,
@@ -284,7 +321,7 @@ impl Registry {
     pub fn here(&self) -> String {
         match &self.backend {
             Backend::Lambda(lambdas) => lambdas.here.clone(),
-            Backend::Local(_) => String::new(),
+            Backend::Local(_) | Backend::Boxes(_) => String::new(),
         }
     }
 
@@ -308,16 +345,20 @@ impl Registry {
         self.purges.subscribe()
     }
 
+    /// The pools whose workers' ids start with `deployment`: its own, the ones of it that drain
+    /// while a newer one is active, a daemon's, and the server's own app's of that name.
+    fn pools_of(&self, deployment: &str) -> Vec<Arc<Pool>> {
+        let inner = self.inner.lock().unwrap();
+        let active = inner.pools.get(deployment).map(|(_, pool)| pool).or_else(|| inner.daemons.get(deployment).map(|(_, pool)| pool)).cloned();
+        let others = inner.draining.iter().filter_map(Weak::upgrade).chain(inner.own.iter().cloned());
+        active.into_iter().chain(others.filter(|p| p.name() == deployment)).collect()
+    }
+
     /// The project and environment of the live worker `worker_id`, if `token` is its own: all a
     /// purge from its app may touch (`tunnel.rs`). None for the default pool's workers.
     pub fn worker_scope(&self, worker_id: &str, token: &str) -> Option<(String, String)> {
         let (deployment, _) = worker_id.split_once('.')?;
-        let candidates: Vec<Arc<Pool>> = {
-            let inner = self.inner.lock().unwrap();
-            let active = inner.pools.get(deployment).map(|(_, pool)| pool.clone());
-            active.into_iter().chain(inner.draining.iter().filter_map(Weak::upgrade).filter(|p| p.name() == deployment)).collect()
-        };
-        candidates.into_iter().find_map(|pool| pool.live(worker_id, token).map(|_| (pool.project().to_owned(), pool.config().environment.clone())))
+        self.pools_of(deployment).into_iter().find_map(|pool| pool.live(worker_id, token).map(|_| (pool.project().to_owned(), pool.config().environment.clone())))
     }
 
     /// The project `host` belongs to, by a deployment's host or a custom domain, and the
@@ -333,6 +374,22 @@ impl Registry {
     /// The custom domains in the current table, updated with it.
     pub fn domains(&self) -> watch::Receiver<BTreeMap<String, Option<String>>> {
         self.domains.subscribe()
+    }
+
+    /// The ports in the current table and their hosts, updated with it.
+    pub fn ports(&self) -> watch::Receiver<Arc<BTreeMap<u16, Arc<str>>>> {
+        self.ports.subscribe()
+    }
+
+    /// The host that requests on `port` are for.
+    pub fn port_host(&self, port: u16) -> Option<Arc<str>> {
+        self.ports.borrow().get(&port).cloned()
+    }
+
+    /// The dashboard's own port, if it has one.
+    pub fn dashboard_port(&self) -> Option<u16> {
+        let host = format!("{}.{}", forkrail_common::install::DASHBOARD_PROJECT, self.base_domain.as_deref()?);
+        self.ports.borrow().iter().find(|(_, h)| ***h == *host).map(|(port, _)| *port)
     }
 
     /// Where requests to `host` go instead, if it's a custom domain that redirects (by its name or
@@ -456,15 +513,98 @@ impl Registry {
         Some(self.target(&mut inner, &routes, host, id, deployment))
     }
 
-    /// Every deployment in the table now, with its project.
     /// Let go of every worker of `project`'s deployments now (it's paused: `budgets.rs`).
     pub fn stop_project(&self, project: &str) {
-        let pools: Vec<Arc<Pool>> = self.inner.lock().unwrap().pools.values().filter(|(_, p)| p.project() == project).map(|(_, p)| p.clone()).collect();
+        let pools: Vec<Arc<Pool>> = {
+            let inner = self.inner.lock().unwrap();
+            let daemons = inner.daemons.values().map(|(_, p)| p);
+            inner.pools.values().map(|(_, p)| p).chain(daemons).filter(|p| p.project() == project).cloned().collect()
+        };
         for pool in pools {
             pool.stop_all("paused");
         }
     }
 
+    /// Have the programs of the table's production deployments run (`forkrail_common::daemons`), and
+    /// those of others end. On a server of one's own only.
+    fn keep_daemons(&self, inner: &mut Inner, routes: &Routes) {
+        let Backend::Boxes(boxes) = &self.backend else { return };
+        boxes.keep(routes.deployments.iter().map(|(id, d)| crate::boxes::Spec::of(id, d)));
+        boxes.weigh(routes.weights());
+        if crate::draining() {
+            return;
+        }
+        let mut wanted: BTreeMap<String, (&str, Kept)> = BTreeMap::new();
+        for id in routes.production_ids(self.base_domain.as_deref()) {
+            let Some(deployment) = routes.deployments.get(id) else { continue };
+            for daemons in deployment.daemons.iter() {
+                for daemon in daemons.run.iter().filter(|d| d.instances > 0) {
+                    let kept = Kept { project: deployment.project.clone(), function: daemons.function.clone(), qualifier: daemons.qualifier.clone(), daemon: daemon.clone(), disk: deployment.disk() };
+                    wanted.insert(format!("{id}{}{}", forkrail_common::daemons::SEPARATOR, daemon.name), (id, kept));
+                }
+            }
+        }
+        let Inner { daemons, draining, .. } = inner;
+        daemons.retain(|name, (kept, pool)| {
+            let stays = wanted.get(name).is_some_and(|(_, w)| w == kept);
+            if !stays {
+                pool.close();
+                draining.push(Arc::downgrade(pool));
+            }
+            stays
+        });
+        for (name, (id, kept)) in wanted {
+            daemons.entry(name).or_insert_with_key(|name| {
+                let Kept { project, function, qualifier, daemon, disk } = &kept;
+                let mut cfg = self.template.clone();
+                cfg.name = name.clone();
+                cfg.project = project.clone();
+                cfg.memory_mb = daemon.memory_mb;
+                cfg.environment = "production".to_owned();
+                cfg.keep = Some(crate::pool::Keep { copies: daemon.instances as usize, grace: Duration::from_secs(daemon.grace_s.into()) });
+                let spec = crate::boxes::Spec::of_daemon(id, project, function, qualifier, daemon, disk.clone());
+                let pool = Pool::new(cfg, Spawner::Boxes { boxes: boxes.clone(), spec: Arc::new(spec) });
+                tokio::spawn(pool.clone().reap());
+                (kept, pool)
+            });
+        }
+    }
+
+    /// On a server: tell each deployment's pool what becomes of requests that it has no time for.
+    fn give_outlets(&self, inner: &Inner, routes: &Routes) {
+        for (id, (_, pool)) in &inner.pools {
+            if let Some(deployment) = routes.deployments.get(id) {
+                self.give_outlet(routes, id, deployment, pool);
+            }
+        }
+    }
+
+    fn give_outlet(&self, routes: &Routes, id: &str, deployment: &Deployment, pool: &Pool) {
+        if !self.template.on_server {
+            return;
+        }
+        let busy = routes.projects.get(&deployment.project).map(|p| p.busy.clone()).unwrap_or_default();
+        // What runs there is taken to be what visitors get here: production as it is now.
+        let address = busy.address().filter(|_| routes.production_ids(self.base_domain.as_deref()).contains(&id.to_owned())).map(|origin| match pool.outlet().address {
+            Some(address) if address.origin() == origin => address,
+            _ => Arc::new(crate::overflow::Address::new(origin, deployment.project.clone())),
+        });
+        pool.set_outlet(Outlet { wait: Duration::from_secs(busy.wait_s().into()), address });
+    }
+
+    /// The router stops: tell every daemon to end, and return their pools. The next router starts
+    /// them again.
+    pub fn end_daemons(&self) -> Vec<Arc<Pool>> {
+        let mut inner = self.inner.lock().unwrap();
+        let pools: Vec<Arc<Pool>> = std::mem::take(&mut inner.daemons).into_values().map(|(_, pool)| pool).collect();
+        for pool in &pools {
+            pool.close();
+            inner.draining.push(Arc::downgrade(pool));
+        }
+        pools
+    }
+
+    /// Every deployment in the table now, with its project.
     pub fn deployment_projects(&self) -> Vec<(String, String)> {
         self.inner.lock().unwrap().routes.deployments.iter().map(|(id, d)| (id.clone(), d.project.clone())).collect()
     }
@@ -536,7 +676,7 @@ impl Registry {
         if !deployment.has_function() {
             let here = match &self.backend {
                 Backend::Lambda(lambdas) => lambdas.here.clone(),
-                Backend::Local(_) => String::new(),
+                Backend::Local(_) | Backend::Boxes(_) => String::new(),
             };
             return Target {
                 deployment: Some(id.to_owned()),
@@ -580,6 +720,7 @@ impl Registry {
                     _ => info!(deployment = id, project = %local.project, region, qualifier = %local.qualifier, "pool created"),
                 }
                 inner.pools.insert(id.to_owned(), (local, pool.clone()));
+                self.give_outlet(routes, id, deployment, &pool);
                 pool
             }
         };
@@ -674,6 +815,9 @@ impl Registry {
         }
         if let Some(n) = deployment.max_workers {
             cfg.max_workers = n as usize;
+        } else if cfg.on_server && !deployment.runtime.as_deref().is_some_and(|r| r.starts_with("nodejs") || r.starts_with("python")) {
+            // A Go or Rust program runs on every processor itself.
+            cfg.max_workers = 1;
         }
         if let Some(ms) = deployment.idle_ms {
             cfg.idle = Duration::from_millis(ms);
@@ -694,11 +838,22 @@ impl Registry {
         cfg.runtime = deployment.runtime.clone().unwrap_or_default();
         cfg.entry = deployment.entry.clone().unwrap_or_default();
         cfg.egress = deployment.egress.clone();
-        Pool::new(cfg, self.spawner_for(deployment))
+        Pool::new(cfg, self.spawner_for(id, deployment))
     }
 
-    /// What starts invocations of `deployment` as `local` gives it.
-    pub fn spawner_for(&self, deployment: &Deployment) -> Spawner {
+    /// The pool of one of the server's own apps, which isn't in the table: the newest version of
+    /// `function`, `at_once` requests at a time on one worker.
+    pub fn own_pool(&self, function: &str, at_once: u32) -> Arc<Pool> {
+        let deployment = serde_json::json!({"project": function, "function": function, "qualifier": "$LATEST", "max_inflight": at_once, "max_workers": 1, "max_duration_s": 30, "memory_mb": 1024});
+        let pool = self.pool_for(function, &serde_json::from_value(deployment).expect("a deployment"), None);
+        // For its workers' tunnels (`claim`).
+        self.inner.lock().unwrap().own.push(pool.clone());
+        tokio::spawn(pool.clone().reap());
+        pool
+    }
+
+    /// What starts invocations of `deployment`, `id` in the table, as `local` gives it.
+    pub fn spawner_for(&self, id: &str, deployment: &Deployment) -> Spawner {
         match &self.backend {
             Backend::Lambda(lambdas) => Spawner::Lambda {
                 client: lambdas.client(deployment.region.as_deref().unwrap_or(&lambdas.here)),
@@ -710,12 +865,12 @@ impl Registry {
                 env: deployment.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 isolated: true,
             },
+            Backend::Boxes(boxes) => Spawner::Boxes { boxes: boxes.clone(), spec: Arc::new(crate::boxes::Spec::of(id, deployment)) },
         }
     }
 
     /// The deployments this router keeps environments alive for (`keepwarm.rs`): every project's
-    /// production deployment (what `<project>.<base>` and its production domains point at) that
-    /// has a function, with what its project asks for (`default` when it says nothing; none for
+    /// production deployment (`Routes::production_ids`) that has a function, with what its project asks for (`default` when it says nothing; none for
     /// 0). Each as this router runs it (`local`), and only where the keeping is this router's: its
     /// own region's version, or a version in a region with no router of its own (`routers.rs`),
     /// which whoever invokes it must keep. With what its pool's invocations did since the last call
@@ -723,20 +878,12 @@ impl Registry {
     pub fn keep_warm(&self, default: KeepWarm) -> Vec<crate::keepwarm::Target> {
         let inner = self.inner.lock().unwrap();
         let routes = &inner.routes;
-        let mut ids = std::collections::BTreeSet::new();
-        if let Some(base) = self.base_domain.as_deref() {
-            let projects: std::collections::BTreeSet<&str> = routes.deployments.values().map(|d| d.project.as_str()).collect();
-            ids.extend(projects.into_iter().filter_map(|project| {
-                let id = routes.hosts.get(&format!("{project}.{base}"))?;
-                (routes.deployments.get(id)?.project == project).then_some(id)
-            }));
-        }
-        ids.extend(routes.domains.iter().filter(|(_, d)| d.production()).filter_map(|(domain, _)| routes.hosts.get(domain)));
         let here = match &self.backend {
             Backend::Lambda(lambdas) => lambdas.here.as_str(),
-            Backend::Local(_) => "",
+            Backend::Local(_) | Backend::Boxes(_) => "",
         };
-        ids.into_iter()
+        routes.production_ids(self.base_domain.as_deref())
+            .into_iter()
             .filter_map(|id| {
                 let deployment = routes.deployments.get(id).filter(|d| d.has_function())?;
                 let keep = routes.projects.get(&deployment.project).and_then(|p| p.keep_warm).unwrap_or(default);
@@ -789,12 +936,7 @@ impl Registry {
             let pool = self.default_pool.clone()?;
             return pool.claim(worker_id, token).map(|since| (pool, since));
         };
-        let candidates: Vec<Arc<Pool>> = {
-            let inner = self.inner.lock().unwrap();
-            let active = inner.pools.get(deployment).map(|(_, pool)| pool.clone());
-            active.into_iter().chain(inner.draining.iter().filter_map(Weak::upgrade).filter(|p| p.name() == deployment)).collect()
-        };
-        candidates.into_iter().find_map(|pool| pool.claim(worker_id, token).map(|since| (pool, since)))
+        self.pools_of(deployment).into_iter().find_map(|pool| pool.claim(worker_id, token).map(|since| (pool, since)))
     }
 
     /// For an egress connection from worker `worker_id`: its pool must allow `target`, and the
@@ -802,13 +944,8 @@ impl Registry {
     /// the worker goes.
     pub fn egress(&self, worker_id: &str, token: &str, target: &str) -> Option<(Arc<Pool>, tokio::sync::watch::Receiver<()>)> {
         let (deployment, _) = worker_id.split_once('.')?;
-        let candidates: Vec<Arc<Pool>> = {
-            let inner = self.inner.lock().unwrap();
-            let active = inner.pools.get(deployment).map(|(_, pool)| pool.clone());
-            active.into_iter().chain(inner.draining.iter().filter_map(Weak::upgrade).filter(|p| p.name() == deployment)).collect()
-        };
         // The worker's own pool (it may be draining while a newer one is active), if it allows the target.
-        candidates.into_iter().find_map(|pool| if pool.config().egress.iter().any(|t| t == target) { pool.live(worker_id, token).map(|gone| (pool, gone)) } else { None })
+        self.pools_of(deployment).into_iter().find_map(|pool| if pool.config().egress.iter().any(|t| t == target) { pool.live(worker_id, token).map(|gone| (pool, gone)) } else { None })
     }
 
     /// Read the table again unless a refresh began after the miss at `arrived`, waiting for the
@@ -906,6 +1043,14 @@ impl Registry {
             *current = domains;
             changed
         });
+        let ports: BTreeMap<u16, Arc<str>> = routes.ports.iter().map(|(host, port)| (*port, Arc::from(host.as_str()))).collect();
+        self.ports.send_if_modified(|current| {
+            let changed = **current != ports;
+            if changed {
+                *current = Arc::new(ports);
+            }
+            changed
+        });
         let firewalls = crate::firewall::Refs {
             install: routes.firewall.clone(),
             projects: routes.projects.iter().filter_map(|(p, r)| Some((p.clone(), r.firewall.clone()?))).collect(),
@@ -928,6 +1073,8 @@ impl Registry {
         });
         inner.redirects = routes.domains.values().any(|d| d.redirect.is_some());
         inner.gates = Gates::build(&routes, self.base_domain.as_deref());
+        self.keep_daemons(&mut inner, &routes);
+        self.give_outlets(&inner, &routes);
         inner.routes = Arc::new(routes);
     }
 
@@ -939,6 +1086,27 @@ impl Registry {
         loop {
             tick.tick().await;
             self.refresh().await;
+        }
+    }
+
+    /// The same on a server, whose store says when there's another table: what was deployed, made
+    /// or taken away counts at once, and nobody asks every second. Falls back to asking every
+    /// `every` while the store doesn't answer.
+    pub async fn follow(self: Arc<Self>, every: Duration) {
+        let Some(source) = &self.source else { return };
+        loop {
+            let etag = self.refresh.lock().await.etag.clone();
+            let began = Instant::now();
+            let told = match &etag {
+                Some(etag) => source.changed(etag).await,
+                None => Err("no table yet".to_owned()),
+            };
+            self.refresh().await;
+            // Told, and it's here. Anything else may have come at once, and isn't asked at once again.
+            let here = matches!(told, Ok(true)) && self.refresh.lock().await.etag != etag;
+            if !here {
+                tokio::time::sleep(every.saturating_sub(began.elapsed())).await;
+            }
         }
     }
 
@@ -966,6 +1134,7 @@ mod tests {
             idle_auto: false,
             max_age: Duration::from_secs(780),
             headroom_pct: 10,
+            on_server: false,
             tunnel_addr: "127.0.0.1:1".into(),
             cert_sha256: String::new(),
             acquire_timeout: Duration::from_secs(1),
@@ -983,6 +1152,7 @@ mod tests {
             runtime: String::new(),
             entry: String::new(),
             egress: Vec::new(),
+            keep: None,
         }
     }
 
@@ -996,6 +1166,7 @@ mod tests {
             max_inflight: Some(4),
             cpu_target_pct: None,
             max_workers: Some(2),
+            disk_gb: None,
             idle_ms: None,
             headroom_pct: None,
             max_duration_s,
@@ -1010,6 +1181,7 @@ mod tests {
             images: None,
             schedules: Vec::new(),
             queues: Vec::new(),
+            daemons: None,
             created: None,
             skew_id: None,
             next: None,
@@ -1019,6 +1191,41 @@ mod tests {
 
     fn write(path: &std::path::Path, routes: &Routes) {
         std::fs::write(path, serde_json::to_vec(routes).unwrap()).unwrap();
+    }
+
+    /// On a server, an app's production knows its project's other address, and for how long requests
+    /// stand in line, from when its project says so.
+    #[tokio::test]
+    async fn production_knows_its_other_address() {
+        use forkrail_common::busy::Busy;
+        let path = std::env::temp_dir().join(format!("forkrail-registry-{}.json", forkrail_common::random_hex(4)));
+        let registry = Registry::new(Some(Source::File(path.clone())), Backend::Local(PathBuf::from("/nonexistent/forkrail-runtime")), PoolConfig { on_server: true, ..template() }, None, Some("forkrail.test".into()));
+        let mut routes = Routes::default();
+        for (id, host) in [("aaaa1111", "a.forkrail.test"), ("aaaa2222", "a-aaaa2222.forkrail.test")] {
+            routes.deployments.insert(id.into(), deployment("a", 2));
+            routes.hosts.insert(host.into(), id.into());
+        }
+        write(&path, &routes);
+        registry.refresh().await;
+        let pool = registry.resolve("a.forkrail.test", false).await.unwrap().pool.unwrap();
+        assert!(pool.outlet().address.is_none());
+
+        routes.projects.entry("a".into()).or_default().busy = Busy { overflow: Some("https://a.example.com".into()), wait_s: Some(20), ..Busy::default() };
+        write(&path, &routes);
+        registry.refresh().await;
+        let outlet = pool.outlet();
+        let address = outlet.address.expect("it has one now");
+        assert_eq!((outlet.wait, address.origin()), (Duration::from_secs(20), "https://a.example.com"));
+        let older = registry.resolve("a-aaaa2222.forkrail.test", false).await.unwrap().pool.unwrap();
+        assert!(older.outlet().address.is_none() && older.outlet().wait == Duration::from_secs(20));
+        // Read again and nothing changed: the same one, with what's known of it.
+        registry.refresh().await;
+        assert!(Arc::ptr_eq(&pool.outlet().address.unwrap(), &address));
+        routes.projects.get_mut("a").unwrap().busy.overflow = Some("busy".into());
+        write(&path, &routes);
+        registry.refresh().await;
+        assert!(pool.outlet().address.is_none());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
@@ -1095,6 +1302,13 @@ mod tests {
         assert!(!registry.may_be_new("c.d.forkrail.test"));
         assert!(!registry.may_be_new("random.example.com"));
         assert!(!registry.may_be_new("10.0.0.1"));
+
+        // One of the server's own apps isn't in the table; its workers find its pool.
+        assert!(registry.pools_of("forkrail-image").is_empty());
+        let own = registry.own_pool("forkrail-image", 2);
+        assert!(registry.pools_of("forkrail-image").iter().any(|p| Arc::ptr_eq(p, &own)));
+        registry.refresh().await;
+        assert_eq!(registry.pools_of("forkrail-image").len(), 1);
 
         // Worker ids name their pool; unknown deployments and bad tokens are refused.
         assert!(registry.claim("bbbb2222.00ff", "token").is_none());

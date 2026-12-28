@@ -1,6 +1,6 @@
 //! `forkrail db …`: the install's Postgres, Redis and SQLite databases (databases.rs), made at a
 //! provider in your own account there (Neon, Supabase, Prisma Postgres, Upstash, Turso), or added
-//! by a connection string.
+//! by a connection string; and on a server of your own, on that server's Postgres.
 //! Signed in, each op goes through the dashboard's API as you (`POST /api/v1/databases/op`); with
 //! `--aws`, straight to the install. A database is named by its id or its name. A partner's key is
 //! read from stdin, never from the command line, where the shell's history would keep it.
@@ -21,12 +21,13 @@ pub enum DbCommand {
     Ls,
     /// Make a database: `postgres` at neon, supabase or prisma, `redis` at upstash, `sqlite` at
     /// turso, in the account linked there; or add one you have elsewhere with `--url` (its
-    /// connection string is read from stdin).
+    /// connection string is read from stdin). On a server of your own, `postgres` without a partner
+    /// is made on that server.
     Create {
         /// postgres, redis or sqlite (Turso).
         kind: String,
         name: String,
-        /// neon, supabase, prisma, upstash or turso.
+        /// neon, supabase, prisma, upstash, turso or server (a server of your own).
         #[arg(long, conflicts_with = "url")]
         partner: Option<String>,
         /// The region your functions run in that it's made nearest (us-east-1, fra1, ...): the
@@ -72,7 +73,7 @@ pub enum DbCommand {
     Disconnect { db: String, project: String },
     Rename { db: String, name: String },
     /// Remove a database from Forkrail, with its projects' env vars. With --at-partner, delete it
-    /// at its partner too, with all its data.
+    /// at its partner too, with all its data, as one on your own server always is.
     Rm {
         db: String,
         #[arg(long)]
@@ -102,7 +103,7 @@ pub async fn run(via: Via<'_>, command: DbCommand) -> Result<()> {
             let list = send(&via, DbOp::List).await?;
             let dbs = list["databases"].as_array().cloned().unwrap_or_default();
             if dbs.is_empty() {
-                println!("no databases yet: forkrail db create postgres NAME --partner neon");
+                println!("no databases yet: forkrail db create postgres NAME{}", if list["here"] == true { "" } else { " --partner neon" });
             } else {
                 println!("{:<24} {:<18} {:<9} {:<17} {:<10}  PROJECTS", "NAME", "ID", "KIND", "PROVIDER", "REGION");
                 for db in &dbs {
@@ -127,11 +128,12 @@ pub async fn run(via: Via<'_>, command: DbCommand) -> Result<()> {
             }
         }
         command @ DbCommand::Create { .. } => {
-            let op = create_op(command)?;
+            let op = create_op(&via, command).await?;
             let partner = op.partner().unwrap_or(Partner::Url);
             let made = send(&via, op).await?;
             let name = made["name"].as_str().unwrap_or("");
-            println!("created {name} ({}) at {}", made["id"].as_str().unwrap_or(""), partner.label());
+            let at = if partner == Partner::Server { "on this server".to_owned() } else { format!("at {}", partner.label()) };
+            println!("created {name} ({}) {at}", made["id"].as_str().unwrap_or(""));
             if let Some(warning) = made["warning"].as_str() {
                 eprintln!("{warning}");
             }
@@ -189,7 +191,7 @@ pub async fn run(via: Via<'_>, command: DbCommand) -> Result<()> {
             confirm_rm(&db, at_partner, yes)?;
             let done = send(&via, DbOp::Delete { id, partner: at_partner }).await?;
             if done["atPartner"].as_bool() == Some(true) {
-                println!("{db} deleted, at its provider too");
+                println!("{db} deleted, with all its data");
             } else {
                 println!("{db} removed from Forkrail");
             }
@@ -214,7 +216,7 @@ pub async fn run(via: Via<'_>, command: DbCommand) -> Result<()> {
 pub async fn json(via: Via<'_>, command: DbCommand) -> Result<Value> {
     let op = match command {
         DbCommand::Ls => DbOp::List,
-        command @ DbCommand::Create { .. } => create_op(command)?,
+        command @ DbCommand::Create { .. } => create_op(&via, command).await?,
         DbCommand::Show { db } => DbOp::Get { id: resolve(&via, &db).await? },
         DbCommand::Url { db } => DbOp::Secret { id: resolve(&via, &db).await? },
         DbCommand::Connect { db, project, prefix, targets } => DbOp::Connect { id: resolve(&via, &db).await?, project, prefix, targets: targets_of(&targets)? },
@@ -232,13 +234,15 @@ pub async fn json(via: Via<'_>, command: DbCommand) -> Result<Value> {
 }
 
 /// `db create`'s op; another provider's connection string is read from stdin.
-fn create_op(command: DbCommand) -> Result<DbOp> {
+async fn create_op(via: &Via<'_>, command: DbCommand) -> Result<DbOp> {
     let DbCommand::Create { kind, name, partner, near: region, url, auth, public_prefix, read_regions, plan, eviction } = command else {
         bail!("not a create");
     };
     let kind: Kind = serde_json::from_value(json!(kind)).context("KIND: postgres, redis or sqlite")?;
     let (partner, region, url) = if url {
         (Partner::Url, None, Some(read_secret("connection string")?))
+    } else if partner.is_none() && kind == Kind::Postgres && send(via, DbOp::List).await?["here"] == true {
+        (Partner::Server, region, None)
     } else {
         let partner = partner.context(match kind {
             Kind::Postgres => "name its --partner: neon, supabase or prisma (or add one you have with --url)",
@@ -254,8 +258,10 @@ fn create_op(command: DbCommand) -> Result<DbOp> {
 /// `db link`'s op; the key is read from stdin, never from the command line.
 fn link_op(partner: &str, email: Option<String>, org: Option<String>) -> Result<DbOp> {
     let partner = partner_of(partner)?;
-    if partner == Partner::Url {
-        bail!("another provider has no account to link: forkrail db create KIND NAME --url");
+    match partner {
+        Partner::Url => bail!("another provider has no account to link: forkrail db create KIND NAME --url"),
+        Partner::Server => bail!("your own server has no account to link: forkrail db create postgres NAME"),
+        _ => {}
     }
     if partner == Partner::Upstash && email.is_none() {
         bail!("Upstash's key goes with your Upstash account's --email");
@@ -278,13 +284,13 @@ fn confirm_rm(db: &str, at_partner: bool, yes: bool) -> Result<()> {
     if at_partner {
         bail!("this deletes {db} at its provider too, with all its data, and its projects' env vars: add --yes");
     }
-    bail!("this removes {db} from Forkrail and its projects' env vars (it stays at its provider): add --yes")
+    bail!("this removes {db} from Forkrail and its projects' env vars (at a provider it stays there, on your own server its data goes too): add --yes")
 }
 
 fn partner_of(name: &str) -> Result<Partner> {
     let name = name.to_ascii_lowercase();
     let name = if name == "prisma-postgres" { "prisma".to_owned() } else { name };
-    serde_json::from_value(json!(name)).with_context(|| format!("{name:?}: neon, supabase, upstash, prisma or turso"))
+    serde_json::from_value(json!(name)).with_context(|| format!("{name:?}: neon, supabase, upstash, prisma, turso, or server on a server of your own"))
 }
 
 fn label(partner: &str) -> &'static str {

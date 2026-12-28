@@ -12,12 +12,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use forkrail_common::busy::ELSEWHERE;
+use forkrail_common::daemons::{SEPARATOR, split};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::analytics::Analytics;
 use crate::deploy::Ctx;
+use crate::place::on_server;
+use crate::state::Ports;
 
 const FOLLOW_EVERY: Duration = Duration::from_secs(2);
 /// Rows can arrive this late (Vector's 2 s batches, two routers): `--follow` looks back this far
@@ -43,8 +47,9 @@ const GB: f64 = 1_073_741_824.0;
 
 /// Where `logs` reads from.
 pub enum Source<'a> {
-    /// The analytics store itself, with the install's AWS credentials.
-    Direct(Analytics),
+    /// The analytics store itself, with the install's AWS credentials. On a server without a domain
+    /// its hosts are known by the ports they're at; the API puts those in itself.
+    Direct(Analytics, Option<Ports>),
     /// The install's API, for someone signed in: it runs the query of that name.
     Api(&'a crate::api::Client),
 }
@@ -60,11 +65,18 @@ fn one(value: impl ToString) -> Param {
 }
 
 impl Source<'_> {
+    fn ports(&self) -> Option<&Ports> {
+        match self {
+            Source::Direct(_, ports) => ports.as_ref(),
+            Source::Api(_) => None,
+        }
+    }
+
     /// The rows of the query `name` for `project`: `sql` run here, or the API's query of that name.
     /// `{project:String}` is the project either way.
     async fn rows<T: DeserializeOwned>(&self, project: &str, name: &str, sql: &str, params: Vec<(&str, Param)>) -> Result<Vec<T>> {
         match self {
-            Source::Direct(db) => {
+            Source::Direct(db, _) => {
                 let mut text: Vec<(&str, String)> = vec![("project", project.to_owned())];
                 for (key, value) in &params {
                     text.push((key, match value {
@@ -106,6 +118,8 @@ pub struct LogsArgs {
     pub app: bool,
     pub search: Option<String>,
     pub level: Option<String>,
+    /// One always-on program's lines (`daemons`), on a server.
+    pub program: Option<String>,
 }
 
 pub async fn logs(db: &Source<'_>, args: LogsArgs) -> Result<()> {
@@ -118,7 +132,7 @@ pub async fn logs(db: &Source<'_>, args: LogsArgs) -> Result<()> {
     }
     let since = parse_time(&args.since, now)?;
     let until = args.until.as_deref().map(|u| parse_time(u, now)).transpose()?.unwrap_or(now + 3_600_000_000);
-    if args.app {
+    if args.app || args.program.is_some() {
         return app_lines(db, &args, since, until).await;
     }
     let (lo, hi) = status_range(args.status.as_deref())?;
@@ -129,7 +143,7 @@ pub async fn logs(db: &Source<'_>, args: LogsArgs) -> Result<()> {
             ("lo", one(lo)),
             ("hi", one(hi)),
             ("path", one(args.path.clone().unwrap_or_default())),
-            ("host", one(args.host.clone().unwrap_or_default())),
+            ("host", one(Ports::named(db.ports(), args.host.as_deref().unwrap_or_default()))),
             ("limit", one(limit)),
         ]
     };
@@ -143,7 +157,7 @@ pub async fn logs(db: &Source<'_>, args: LogsArgs) -> Result<()> {
           AND ({host:String} = '' OR host = {host:String})";
     let mut rows: Vec<RequestRow> = db.rows(&args.project, "requests", &format!("{LIST} ORDER BY time DESC LIMIT {{limit:UInt32}}"), params(since, args.limit)).await?;
     rows.reverse();
-    println!("{:<23}  {:>6}  {:>7}  {:<9}  {:<6} {:<58} {:>5}", "TIME (UTC)", "STATUS", "MS", "REGION", "METHOD", "PATH", "LINES");
+    println!("{:<23}  {:>6}  {:>7}  {}{:<6} {:<58} {:>5}", "TIME (UTC)", "STATUS", "MS", region_column("REGION"), "METHOD", "PATH", "LINES");
     let lines = line_counts(db, &args.project, &rows).await?;
     for row in &rows {
         print_request(row, lines.get(&row.request));
@@ -210,11 +224,13 @@ fn print_request(row: &RequestRow, lines: Option<&(u64, u64)>) {
     if row.attempts > 1 {
         note.push_str(&format!(" ({} attempts)", row.attempts));
     }
-    if row.outcome != "ok" && !row.outcome.is_empty() {
+    if row.outcome == ELSEWHERE {
+        note.push_str(" (the app's other address)");
+    } else if row.outcome != "ok" && !row.outcome.is_empty() {
         note.push_str(&format!(" [{}]", row.outcome));
     }
     if row.queue_ms >= 300 {
-        note.push_str(&format!(" (waited {} ms for a worker)", row.queue_ms));
+        note.push_str(&format!(" (waited {} ms for {})", row.queue_ms, if on_server() { "the app" } else { "a worker" }));
     }
     let lines = match lines {
         Some((n, 0)) => n.to_string(),
@@ -222,16 +238,21 @@ fn print_request(row: &RequestRow, lines: Option<&(u64, u64)>) {
         None => "-".to_owned(),
     };
     println!(
-        "{:<23}  {:>6}  {:>7}  {:<9}  {:<6} {:<58} {:>5}{note}  {}",
+        "{:<23}  {:>6}  {:>7}  {}{:<6} {:<58} {:>5}{note}  {}",
         format_us(row.us),
         row.status,
         row.total_ms,
-        row.router_region,
+        region_column(&row.router_region),
         row.method,
         clip(&target, 58),
         lines,
         row.request
     );
+}
+
+/// What the names of an always-on program's copies have in them, and no other's.
+pub fn of_program(name: &str) -> String {
+    format!("{SEPARATOR}{name}.")
 }
 
 async fn app_lines(db: &Source<'_>, args: &LogsArgs, since: i64, until: i64) -> Result<()> {
@@ -241,22 +262,30 @@ async fn app_lines(db: &Source<'_>, args: &LogsArgs, since: i64, until: i64) -> 
           AND time > fromUnixTimestamp64Micro({since:Int64}, 'UTC') AND time < fromUnixTimestamp64Micro({until:Int64}, 'UTC')
           AND ({search:String} = '' OR positionCaseInsensitive(line, {search:String}) > 0)
           AND ({level:String} = '' OR level = {level:String})";
+    // A dashboard that a login asks knows its queries by name, and an older one not these two.
+    const PROGRAM: &str = "AND position(worker, {program:String}) > 0";
+    let (newest, after, which) = if args.program.is_some() { ("program_lines", "program_lines_after", PROGRAM) } else { ("lines", "lines_after", "") };
     let params = |since: i64, limit: u32| {
-        vec![
+        let mut params = vec![
             ("since", one(since)),
             ("until", one(until)),
             ("search", one(args.search.clone().unwrap_or_default())),
             ("level", one(args.level.clone().unwrap_or_default())),
             ("limit", one(limit)),
-        ]
+        ];
+        if let Some(program) = &args.program {
+            params.push(("program", one(of_program(program))));
+        }
+        params
     };
-    let mut rows: Vec<AppLine> = db.rows(&args.project, "lines", &format!("{LINES} ORDER BY time DESC LIMIT {{limit:UInt32}}"), params(since, args.limit)).await?;
+    let mut rows: Vec<AppLine> = db.rows(&args.project, newest, &format!("{LINES} {which} ORDER BY time DESC LIMIT {{limit:UInt32}}"), params(since, args.limit)).await?;
     rows.reverse();
     for row in &rows {
         print_line(row);
     }
     if rows.is_empty() && !args.follow {
-        println!("no app output for {} since {} UTC", args.project, format_us(since));
+        let whose = args.program.as_ref().map(|p| format!("'s {p}")).unwrap_or_default();
+        println!("no app output for {}{whose} since {} UTC", args.project, format_us(since));
     }
     if !args.follow {
         return Ok(());
@@ -269,7 +298,7 @@ async fn app_lines(db: &Source<'_>, args: &LogsArgs, since: i64, until: i64) -> 
     let mut last = rows.last().map_or(now_us() - FOLLOW_OVERLAP_US, |r| r.us);
     loop {
         tokio::time::sleep(FOLLOW_EVERY).await;
-        let rows: Vec<AppLine> = db.rows(&args.project, "lines_after", &format!("{LINES} ORDER BY time ASC LIMIT 5000"), params(last - FOLLOW_OVERLAP_US, 5000)).await?;
+        let rows: Vec<AppLine> = db.rows(&args.project, after, &format!("{LINES} {which} ORDER BY time ASC LIMIT 5000"), params(last - FOLLOW_OVERLAP_US, 5000)).await?;
         for row in rows {
             if seen.insert(row.us, key(&row)) {
                 print_line(&row);
@@ -281,7 +310,9 @@ async fn app_lines(db: &Source<'_>, args: &LogsArgs, since: i64, until: i64) -> 
 
 fn print_line(row: &AppLine) {
     let level = if row.level == "info" { "" } else { &row.level };
-    println!("{}  {:<6} {:<7} {}", format_us(row.us), row.stream, level, row.line);
+    // An always-on program's lines say whose they are: a copy of one is `<deployment>~<program>.<hex>`.
+    let program = split(&row.worker).1.and_then(|p| p.split('.').next()).map(|p| format!("[{p}] ")).unwrap_or_default();
+    println!("{}  {:<6} {:<7} {program}{}", format_us(row.us), row.stream, level, row.line);
 }
 
 async fn request_detail(db: &Source<'_>, project: &str, id: &str, since: i64) -> Result<()> {
@@ -310,7 +341,7 @@ async fn request_detail(db: &Source<'_>, project: &str, id: &str, since: i64) ->
     field("Status", format!("{} ({})", r.status, r.outcome));
     field("Request", format!("{} {}", r.method, r.path));
     field("Search params", r.query.clone());
-    field("Host", r.host.clone());
+    field("Host", Ports::reached(db.ports(), &r.host));
     field("Referer", r.referer.clone());
     field("User agent", r.agent.clone());
     field("Client", r.client.clone());
@@ -319,7 +350,9 @@ async fn request_detail(db: &Source<'_>, project: &str, id: &str, since: i64) ->
     if r.asn > 0 {
         field("Network", format!("AS{} {}", r.asn, r.as_org));
     }
-    field("Region", format!("{} (router)", dash(&r.router_region)));
+    if !on_server() {
+        field("Region", format!("{} (router)", dash(&r.router_region)));
+    }
     field("Protocol", format!("{} ({})", r.proto, r.entry));
     field("Encoding", format!("accepts {}, sent {}", dash(&r.accept_encoding), dash(&r.encoding)));
     field("Bytes", format!("{} in, {} out", r.bytes_in.map_or("-".to_owned(), |b| b.to_string()), r.bytes_out));
@@ -349,13 +382,15 @@ async fn request_detail(db: &Source<'_>, project: &str, id: &str, since: i64) ->
         .await?
     };
     println!();
-    println!("Function");
+    println!("{}", if on_server() { "App" } else { "Function" });
     let environment = if r.environment.is_empty() { String::new() } else { format!(" ({})", r.environment) };
     field("Deployment", format!("{}{environment}", dash(&r.deployment)));
     field("Entrypoint", r.entrypoint.clone());
     field("Route", r.route.clone());
     field("Runtime", r.runtime.clone());
-    field("Region", r.region.clone());
+    if !on_server() {
+        field("Region", r.region.clone());
+    }
     let max = if r.max_duration_s > 0 { format!(" of {} s", r.max_duration_s) } else { String::new() };
     field("Duration", r.worker_ms.map_or(String::new(), |v| format!("{v} ms{max}")));
     let memory_max = match (r.memory_mb, inv.first()) {
@@ -366,6 +401,10 @@ async fn request_detail(db: &Source<'_>, project: &str, id: &str, since: i64) ->
     let peak = inv.first().filter(|i| i.rss_peak_kb > 0).map_or(String::new(), |i| format!(", invocation peak {} MB", i.rss_peak_kb / 1024));
     field("Memory used", r.rss_kb.map_or(String::new(), |kb| format!("{} MB{memory_max}{peak}", kb / 1024)));
     let start_type = match r.start.as_str() {
+        "cold" if on_server() => format!("the app wasn't running: waited {} ms for it to start", r.queue_ms),
+        "thaw" if on_server() => format!("the app slept: woken in {} ms", r.queue_ms),
+        "warm" if on_server() && r.queue_ms > 0 => format!("the app was running: waited {} ms in line", r.queue_ms),
+        "warm" if on_server() => "the app was running".to_owned(),
         "cold" => format!("cold: waited {} ms for a new environment", r.queue_ms),
         "thaw" => format!("quick start: waited {} ms for a new worker in a ready environment", r.queue_ms),
         "warm" => "warm: an open worker".to_owned(),
@@ -375,8 +414,8 @@ async fn request_detail(db: &Source<'_>, project: &str, id: &str, since: i64) ->
     if let (Some(cpu), Some(mem)) = (r.cpu_us, r.mem_kb) {
         field("Ran alone", format!("{:.1} ms of CPU, {} MB of memory", f64::from(cpu) / 1000.0, mem / 1024));
     }
-    field("Invocation", r.worker.clone());
-    if let Some(i) = inv.first() {
+    field(if on_server() { "Copy" } else { "Invocation" }, r.worker.clone());
+    if let Some(i) = inv.first().filter(|_| !on_server()) {
         field(
             "",
             format!(
@@ -395,7 +434,8 @@ async fn request_detail(db: &Source<'_>, project: &str, id: &str, since: i64) ->
     println!("Timeline");
     let mut events = vec![(0, "received".to_owned())];
     if r.queue_ms > 0 || !r.start.is_empty() {
-        events.push((i64::from(r.queue_ms), format!("worker ({})", dash(&r.start))));
+        let ready = if on_server() { "the app had it".to_owned() } else { format!("worker ({})", dash(&r.start)) };
+        events.push((i64::from(r.queue_ms), ready));
     }
     if let Some(t) = r.ttfb_ms {
         events.push((i64::from(t), "response started".to_owned()));
@@ -543,9 +583,10 @@ pub async fn stats(ctx: &Ctx, project: &str, since: &str) -> Result<()> {
         println!("Latency      p50 {}, p75 {}, p95 {}, p99 {} (at the router)", ms(p50), ms(p75), ms(p95), ms(p99));
     }
     println!(
-        "             {} retried, {} waited 300 ms or more for a worker, {} clients left early",
+        "             {} retried, {} waited 300 ms or more for {}, {} clients left early",
         count(t.retried),
         count(t.waited_cold),
+        if on_server() { "the app to start" } else { "a worker" },
         count(t.client_gone)
     );
     println!("Transfer     {} out, {} in", bytes(t.bytes_out), bytes(t.bytes_in));
@@ -574,7 +615,15 @@ pub async fn stats(ctx: &Ctx, project: &str, since: &str) -> Result<()> {
             &params(),
         )
         .await?;
-    if let Some(w) = workers.first().filter(|w| w.invocations > 0) {
+    if let Some(w) = workers.first().filter(|w| w.invocations > 0 && on_server()) {
+        println!(
+            "App          started {} times{}, awake {} (whole hours from {} UTC)",
+            count(w.cold),
+            if w.failed > 0 { format!(", {} starts failed", w.failed) } else { String::new() },
+            secs(w.open_s),
+            format_us(since_us - since_us.rem_euclid(3_600_000_000)),
+        );
+    } else if let Some(w) = workers.first().filter(|w| w.invocations > 0) {
         println!(
             "Workers      {} invocations ({:.1} requests each), {} new environments, {} second invokes, {} served nothing{}",
             count(w.invocations),
@@ -587,12 +636,12 @@ pub async fn stats(ctx: &Ctx, project: &str, since: &str) -> Result<()> {
         if let [c50, c95] = w.connect[..] {
             println!("             connected after p50 {}, p95 {}", ms(c50), ms(c95));
         }
+        let hours = format_us(since_us - since_us.rem_euclid(3_600_000_000));
         println!(
-            "Billed       {:.0} GB-seconds, {} of workers open: ${:.4} of Lambda (whole hours from {} UTC)",
+            "Billed       {:.0} GB-seconds, {} of workers open: ${:.4} of Lambda (whole hours from {hours} UTC)",
             w.gb_s,
             secs(w.open_s),
             w.gb_s * LAMBDA_GB_SECOND + w.invocations as f64 * LAMBDA_REQUEST,
-            format_us(since_us - since_us.rem_euclid(3_600_000_000))
         );
     }
 
@@ -619,7 +668,9 @@ pub async fn stats(ctx: &Ctx, project: &str, since: &str) -> Result<()> {
             format!("{} {:.1}% (p50 {}, p95 {})", dash(&r.router_region), pct(r.requests), ms(r.q[0]), ms(r.q[1]))
         })
         .collect();
-    println!("Regions      {}", by_region.join(", "));
+    if !on_server() {
+        println!("Regions      {}", by_region.join(", "));
+    }
 
     // Over two days by hour, else by day.
     let bucket = if now - since_us <= 2 * 86_400_000_000 { "toStartOfHour(r.minute)" } else { "toStartOfDay(r.minute)" };
@@ -797,10 +848,12 @@ pub async fn routers(ctx: &Ctx, since: &str) -> Result<()> {
         tcp_established: f64,
         router_mem: f64,
         router_cpu: f64,
-        vector_mem: f64,
-        vector_cpu: f64,
+        other_mem: f64,
+        other_cpu: f64,
         latest: i64,
     }
+    // What runs beside the router: a server's store, deploys and builds are one program.
+    let (other, other_name) = if on_server() { ("forkrail-server", "Server program") } else { ("forkrail-vector", "Vector") };
     // Counters are cumulative: a window's use is the last sample less the first.
     let hosts: Vec<Host> = db
         .query(
@@ -818,10 +871,10 @@ pub async fn routers(ctx: &Ctx, since: &str) -> Result<()> {
                         sumIf(c.used, c.name = 'network_receive_bytes_total') / greatest(max(c.seconds), 1) AS rx,
                         sumIf(c.used, c.name = 'network_transmit_bytes_total') / greatest(max(c.seconds), 1) AS tx,
                         maxIf(c.last, c.name = 'tcp_connections_total' AND c.state = 'established') AS tcp_established,
-                        sumIf(c.last, c.name = 'cgroup_memory_current_bytes' AND c.cgroup LIKE '%forkrail-router@%') AS router_mem,
-                        sumIf(c.used, c.name = 'cgroup_cpu_usage_seconds_total' AND c.cgroup LIKE '%forkrail-router@%') / greatest(max(c.seconds), 1) AS router_cpu,
-                        sumIf(c.last, c.name = 'cgroup_memory_current_bytes' AND c.cgroup LIKE '%forkrail-vector%') AS vector_mem,
-                        sumIf(c.used, c.name = 'cgroup_cpu_usage_seconds_total' AND c.cgroup LIKE '%forkrail-vector%') / greatest(max(c.seconds), 1) AS vector_cpu,
+                        sumIf(c.last, c.name = 'cgroup_memory_current_bytes' AND c.cgroup LIKE '%forkrail-router%') AS router_mem,
+                        sumIf(c.used, c.name = 'cgroup_cpu_usage_seconds_total' AND c.cgroup LIKE '%forkrail-router%') / greatest(max(c.seconds), 1) AS router_cpu,
+                        sumIf(c.last, c.name = 'cgroup_memory_current_bytes' AND c.cgroup LIKE '%{other}%') AS other_mem,
+                        sumIf(c.used, c.name = 'cgroup_cpu_usage_seconds_total' AND c.cgroup LIKE '%{other}%') / greatest(max(c.seconds), 1) AS other_cpu,
                         max(c.latest) AS latest
                  FROM (
                      SELECT h.router_region AS router_region, h.router AS router, h.name AS name,
@@ -864,7 +917,8 @@ pub async fn routers(ctx: &Ctx, since: &str) -> Result<()> {
     for h in &hosts {
         let t = traffic.iter().find(|t| t.router_region == h.router_region);
         let per_sec = t.map_or(0.0, |t| t.requests as f64 / h.seconds.max(1.0));
-        println!("{} {} (last sample {} UTC, over {})", h.router_region, h.router, format_us(h.latest), secs(h.seconds));
+        let region = if on_server() { String::new() } else { format!("{} ", h.router_region) };
+        println!("{region}{} (last sample {} UTC, over {})", h.router, format_us(h.latest), secs(h.seconds));
         println!("  CPU        {:.1}% of {:.0} vCPUs busy, load {:.2}", h.cpu_busy * 100.0, h.cpus, h.load1);
         println!(
             "  Memory     {} available of {} ({:.0}% used)",
@@ -880,16 +934,20 @@ pub async fn routers(ctx: &Ctx, since: &str) -> Result<()> {
             t.map_or("-".to_owned(), |t| count(t.peak_minute))
         );
         println!(
-            "  Router     {:.1}% of a vCPU, {} memory; Vector {:.1}%, {}",
+            "  Router     {:.1}% of a vCPU, {} memory; {other_name} {:.1}%, {}",
             h.router_cpu * 100.0,
             bytes(h.router_mem as u64),
-            h.vector_cpu * 100.0,
-            bytes(h.vector_mem as u64)
+            h.other_cpu * 100.0,
+            bytes(h.other_mem as u64)
         );
         let mut hints = Vec::new();
         // A t4g's baseline is 20% of each vCPU (t4g.small, medium) or 30-40% (large and up); past
         // it, surplus credits cost $0.04 a vCPU-hour.
-        if h.cpu_busy > 0.2 {
+        if on_server() {
+            if h.cpu_busy > 0.8 {
+                hints.push("the processor is over 80% busy: a server with more of them would answer sooner");
+            }
+        } else if h.cpu_busy > 0.2 {
             hints.push("CPU is above a t4g.small's 20% baseline: check CPUCreditBalance, or move to a larger or c7g instance");
         }
         if h.mem_available / h.mem_total.max(1.0) < 0.25 {
@@ -944,11 +1002,35 @@ pub async fn usage(ctx: &Ctx, project: Option<&str>, since: &str, daily: bool) -
     let rows: Vec<UsageRow> = db
         .query(&sql, &[("since", since_us.to_string()), ("project", project.unwrap_or_default().to_owned())])
         .await?;
-    println!(
-        "Usage since {} UTC{}: public requests, estimated at us-east-1 prices",
-        format_us(since_us),
-        project.map(|p| format!(", {p}")).unwrap_or_default()
-    );
+    let whose = project.map(|p| format!(", {p}")).unwrap_or_default();
+    if on_server() {
+        println!("Usage since {} UTC{whose}: public requests", format_us(since_us));
+        println!(
+            "{:<24}  {:>10}  {:>10}  {:>10}  {:>10}  {:>10}  {:>10}",
+            if daily { "DAY" } else { "PROJECT" },
+            "REQUESTS",
+            "CPU",
+            "OPEN",
+            "IN",
+            "OUT",
+            "VERCEL"
+        );
+        let mut sum = UsageRow::default();
+        for row in &rows {
+            print_servers_usage(&row.key, row);
+            sum.add(row);
+        }
+        if rows.len() > 1 {
+            print_servers_usage("total", &sum);
+        }
+        println!();
+        println!("CPU: what the requests used of a processor. OPEN: how long the app was awake.");
+        for line in ABOUT_VERCEL {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    println!("Usage since {} UTC{whose}: public requests, estimated at us-east-1 prices", format_us(since_us));
     println!(
         "{:<16}  {:>9}  {:>9}  {:>9}  {:>9}  {:>8}  {:>8}  {:>8}  {:>9}  {:>9}",
         if daily { "DAY" } else { "PROJECT" },
@@ -974,11 +1056,17 @@ pub async fn usage(ctx: &Ctx, project: Option<&str>, since: &str, daily: bool) -
     println!("LAMBDA: GB-seconds at ${LAMBDA_GB_SECOND}/GB-s (arm64) and invocations at $0.20/M. EGRESS: ${EGRESS_GB}/GB to the");
     println!("internet (an accelerator in front of the routers would add its own). HOP: Lambda to router, ${LAMBDA_ROUTER_GB}/GB");
     println!("each way. Not included: the routers and the analytics box, shared by every project.");
-    println!("VERCEL: fluid compute (active CPU from each path's measured CPU, 2 GB while workers were open),");
-    println!("$0.60/M invocations, $2/M CDN requests, $0.15/GB Fast Data Transfer (no included TB) and $0.06/GB");
-    println!("Fast Origin Transfer, at iad1 prices. A rough estimate.");
+    for line in ABOUT_VERCEL {
+        println!("{line}");
+    }
     Ok(())
 }
+
+const ABOUT_VERCEL: [&str; 3] = [
+    "VERCEL: fluid compute (active CPU from each path's measured CPU, 2 GB while workers were open),",
+    "$0.60/M invocations, $2/M CDN requests, $0.15/GB Fast Data Transfer (no included TB) and $0.06/GB",
+    "Fast Origin Transfer, at iad1 prices. A rough estimate.",
+];
 
 #[derive(Deserialize, Default)]
 struct UsageRow {
@@ -1033,6 +1121,20 @@ impl UsageRow {
             + self.requests as f64 * (VERCEL_INVOCATION + VERCEL_CDN_REQUEST)
             + out_gb * (VERCEL_FDT_GB + VERCEL_FOT_GB)
     }
+}
+
+/// A server costs the same however much it's used: what each project used of it, without prices.
+fn print_servers_usage(key: &str, row: &UsageRow) {
+    println!(
+        "{:<24}  {:>10}  {:>10}  {:>10}  {:>10}  {:>10}  {:>10}",
+        clip(key, 24),
+        count(row.requests),
+        secs(row.cpu_s),
+        secs(row.open_s),
+        bytes(row.bytes_in),
+        bytes(row.bytes_out),
+        dollars(row.vercel())
+    );
 }
 
 fn print_usage(key: &str, row: &UsageRow) {
@@ -1282,7 +1384,11 @@ fn ms(value: f64) -> String {
 }
 
 fn secs(value: f64) -> String {
-    if value >= 3600.0 { format!("{:.1} h", value / 3600.0) } else { format!("{value:.0} s") }
+    match value {
+        v if v >= 3600.0 => format!("{:.1} h", v / 3600.0),
+        v if v > 0.0 && v < 1.0 => format!("{:.0} ms", v * 1000.0),
+        v => format!("{v:.0} s"),
+    }
 }
 
 fn bytes(n: u64) -> String {
@@ -1300,6 +1406,11 @@ fn bytes(n: u64) -> String {
 
 fn dollars(value: f64) -> String {
     if value >= 100.0 { format!("${value:.0}") } else { format!("${value:.2}") }
+}
+
+/// The list's column for a region. A server is one place, so there it has none.
+fn region_column(text: &str) -> String {
+    if on_server() { String::new() } else { format!("{text:<9}  ") }
 }
 
 fn dash(text: &str) -> &str {

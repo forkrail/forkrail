@@ -69,6 +69,16 @@ pub struct Routes {
     /// set when the install's first store is made. None: the routers answer neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_host: Option<String>,
+    /// On a server of one's own without a domain for its apps: its public address, where each host
+    /// has an HTTPS port of its own (`crate::ports`): `shop.forkrail.internal` → 5001. Installs
+    /// elsewhere have none of the three.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ports: BTreeMap<String, u16>,
+    /// The ports held for builds that aren't published yet, and until when (Unix seconds).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub held_ports: BTreeMap<String, u64>,
     /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
     #[serde(flatten)]
     pub unknown: crate::unknown::Unknown,
@@ -366,6 +376,10 @@ pub struct ProjectRouting {
     /// Routers from before them keep them as they are and send nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drains: Vec<crate::drains::Drain>,
+    /// On a server: what's done with more visitors than it can take (`crate::busy`). Routers on AWS
+    /// ignore it.
+    #[serde(default, skip_serializing_if = "crate::busy::Busy::is_default")]
+    pub busy: crate::busy::Busy,
     /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
     #[serde(flatten)]
     pub unknown: crate::unknown::Unknown,
@@ -457,6 +471,7 @@ impl ProjectRouting {
             && self.shield.is_none()
             && self.drains.is_empty()
             && self.edge_configs.is_empty()
+            && self.busy.is_default()
     }
 
     /// Whether it has redirects or rules to run on its requests.
@@ -629,6 +644,10 @@ pub struct Deployment {
     /// Workers the router may run for this deployment at once; the router's default if unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_workers: Option<u32>,
+    /// On a server: the size of the disk its project keeps files on (`crate::boxes::Disk`), when it has
+    /// one. Production has one, previews another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gb: Option<u32>,
     /// Retire a worker this long after its last request, in ms (see `FORKRAIL_IDLE_MS`); the
     /// router's default if unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -687,6 +706,9 @@ pub struct Deployment {
     /// them, and answer the app's queue calls with an error.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queues: Vec<crate::queue::Consumer>,
+    /// The programs it keeps running while it's its project's production (see `crate::daemons`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemons: Option<crate::daemons::Daemons>,
     /// When it was created (Unix seconds), for skew protection's maximum age. Entries from before
     /// it have none and are never pinned to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -734,6 +756,11 @@ pub fn valid_skew_id(name: &str) -> bool {
 }
 
 impl Deployment {
+    /// The disk its boxes have: production's, or for a preview the one its project's previews share.
+    pub fn disk(&self) -> Option<crate::boxes::Disk> {
+        Some(crate::boxes::disk(&self.project, self.target.as_deref() != Some("preview"), self.disk_gb?))
+    }
+
     /// Run one request per worker, with no spares: concurrent compute off, classic Lambda, what
     /// `"fluid": false` asks for on Vercel. Concurrent requests get environments of their own, and
     /// so outbound IPs of their own; one request's failure takes no other with it. A worker is kept only as long as that's
@@ -818,6 +845,32 @@ impl Routes {
         self.deployments.get(id).map(|d| (id.as_str(), d))
     }
 
+    /// Each deployment's share of a server's processors (`busy::Priority::weight`), where it isn't the
+    /// ordinary one: its project's priority, and the lowest for every preview.
+    pub fn weights(&self) -> std::collections::HashMap<String, u32> {
+        use crate::busy::Priority;
+        let of = |d: &Deployment| match d.target.as_deref() {
+            Some("preview") => Priority::Low,
+            _ => self.projects.get(&d.project).and_then(|p| p.busy.priority).unwrap_or_default(),
+        };
+        self.deployments.iter().map(|(id, d)| (id, of(d))).filter(|(_, p)| *p != Priority::Normal).map(|(id, p)| (id.clone(), p.weight())).collect()
+    }
+
+    /// Every project's production deployment: what `<project>.<base>` and its production domains
+    /// point at.
+    pub fn production_ids(&self, base: Option<&str>) -> std::collections::BTreeSet<&String> {
+        let mut ids = std::collections::BTreeSet::new();
+        if let Some(base) = base {
+            let projects: std::collections::BTreeSet<&str> = self.deployments.values().map(|d| d.project.as_str()).collect();
+            ids.extend(projects.into_iter().filter_map(|project| {
+                let id = self.hosts.get(&format!("{project}.{base}"))?;
+                (self.deployments.get(id)?.project == project).then_some(id)
+            }));
+        }
+        ids.extend(self.domains.iter().filter(|(_, d)| d.production()).filter_map(|(domain, _)| self.hosts.get(domain)));
+        ids
+    }
+
     /// The custom domain `host` is, by name or by a wildcard one label up, and its entry's name.
     pub fn domain(&self, host: &str) -> Option<(&str, &CustomDomain)> {
         if let Some((name, d)) = self.domains.get_key_value(host) {
@@ -851,6 +904,9 @@ impl Routes {
                     return Err(format!("deployment {id}: bad or repeated schedule {:?}", s.key));
                 }
             }
+            if let Some(daemons) = &deployment.daemons {
+                crate::daemons::check(daemons).map_err(|e| format!("deployment {id}: {e}"))?;
+            }
             for c in &deployment.queues {
                 if !c.path.starts_with('/') || c.path.starts_with("//") || c.path.contains(['?', '#', '\\']) {
                     return Err(format!("deployment {id}: queue consumer path {:?} isn't a path", c.path));
@@ -871,6 +927,9 @@ impl Routes {
             }
             if deployment.max_inflight == Some(0) || deployment.max_workers == Some(0) {
                 return Err(format!("deployment {id}: max_inflight and max_workers must be at least 1"));
+            }
+            if deployment.disk_gb.is_some_and(|gb| !(1..=crate::boxes::MAX_DISK_GB).contains(&gb)) {
+                return Err(format!("deployment {id}: a disk has 1 to {} GB", crate::boxes::MAX_DISK_GB));
             }
             if deployment.max_duration_s == 0 {
                 return Err(format!("deployment {id}: max_duration_s must be at least 1"));
@@ -1028,6 +1087,12 @@ pub fn acme_delegation(domain: &str, base: &str) -> String {
     format!("{}._acme.{base}", crate::hex(&digest[..8]))
 }
 
+/// Whether `base` is a name that only means something inside (`forkrail.internal`, on a server
+/// without a domain; `forkrail.test`): nobody's browser finds it, and it gets no certificate.
+pub fn private_base(base: &str) -> bool {
+    ["test", "internal"].contains(&base.rsplit('.').next().unwrap_or_default())
+}
+
 /// Whether `host` is exactly one label under `base`, as `<project>.forkrail.com` and
 /// `<project>-<id>.forkrail.com` are: what the base domain's wildcard certificate covers. Both
 /// must already be normalised.
@@ -1067,6 +1132,7 @@ mod tests {
             max_inflight: None,
             cpu_target_pct: None,
             max_workers: Some(5),
+            disk_gb: None,
             idle_ms: None,
             headroom_pct: None,
             max_duration_s: 60,
@@ -1081,6 +1147,7 @@ mod tests {
             images: None,
             schedules: Vec::new(),
             queues: Vec::new(),
+            daemons: None,
             created: None,
             skew_id: None,
             next: None,
@@ -1109,6 +1176,19 @@ mod tests {
         assert!(routes.validate().is_err());
         routes.projects.insert("p".into(), auto);
         routes.validate().unwrap();
+    }
+
+    #[test]
+    fn a_deployments_share_of_the_processors() {
+        use crate::busy::{Busy, Priority};
+        let mut routes = Routes::default();
+        for (id, project, target) in [("a1", "shop", None), ("a2", "shop", Some("preview")), ("b1", "blog", Some("production"))] {
+            routes.deployments.insert(id.into(), Deployment { target: target.map(str::to_owned), ..deployment(project, "1") });
+        }
+        assert_eq!(routes.weights(), [("a2".to_owned(), 25)].into());
+        routes.projects.entry("shop".into()).or_default().busy = Busy { priority: Some(Priority::High), ..Busy::default() };
+        routes.projects.entry("blog".into()).or_default().busy = Busy { priority: Some(Priority::Low), ..Busy::default() };
+        assert_eq!(routes.weights(), [("a1".to_owned(), 400), ("a2".to_owned(), 25), ("b1".to_owned(), 25)].into());
     }
 
     #[test]

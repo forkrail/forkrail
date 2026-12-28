@@ -263,7 +263,11 @@ impl Server {
             "list_databases" => {
                 let list: Value = self.client()?.ask("databases/op", json!({ "op": "list" })).await?;
                 let linked: Vec<Value> = list["links"].as_array().into_iter().flatten().map(|l| json!({ "provider": l["partner"], "account": l["account"] })).collect();
-                Ok(json!({ "databases": list["databases"], "linked": linked }))
+                let mut out = json!({ "databases": list["databases"], "linked": linked });
+                if list["here"] == true {
+                    out["next"] = json!("This install is on a server with a Postgres of its own: create_database with the provider `server` needs no account.");
+                }
+                Ok(out)
             }
             "create_database" => {
                 let a: CreateDatabaseArgs = parse(args)?;
@@ -936,6 +940,7 @@ fn tools() -> Vec<Value> {
                 "output": { "type": "boolean", "description": "The app's output (what it printed) instead of its requests." },
                 "search": { "type": "string", "description": "With output: lines containing this, any case." },
                 "level": { "type": "string", "description": "With output: error, warning or info." },
+                "program": { "type": "string", "description": "Where Forkrail runs on a server: what this always-on program (`daemons` in vercel.json) printed, by its name." },
                 "request": { "type": "string", "description": "One request's id: it in full, with what the app printed while it ran." },
             }),
             &["project"],
@@ -990,10 +995,10 @@ fn tools() -> Vec<Value> {
         tool(
             "create_database",
             "Create a database",
-            "Make a Postgres (at neon, supabase or prisma), Redis (at upstash) or SQLite (at turso) database in the person's own account at that provider, which bills it. The account must be linked first, by the person in the dashboard (Settings, Integrations): if it isn't, say so; never ask for a key. Then call connect_database.",
+            "Make a Postgres (at neon, supabase or prisma), Redis (at upstash) or SQLite (at turso) database in the person's own account at that provider, which bills it. The account must be linked first, by the person in the dashboard (Settings, Integrations): if it isn't, say so; never ask for a key. On an install that's on a server of one's own (list_databases says so), the provider `server` makes a Postgres on that server, with no account to link: pick it there unless the person names another. Then call connect_database.",
             json!({
                 "kind": { "type": "string", "enum": ["postgres", "redis", "sqlite"] },
-                "provider": { "type": "string", "enum": ["neon", "supabase", "prisma", "upstash", "turso"], "description": "neon, supabase or prisma for postgres, upstash for redis, turso for sqlite." },
+                "provider": { "type": "string", "enum": ["neon", "supabase", "prisma", "upstash", "turso", "server"], "description": "neon, supabase or prisma for postgres (server for an install on a server of one's own), upstash for redis, turso for sqlite." },
                 "name": { "type": "string", "description": "1-64 of a-z, 0-9, _ and -." },
                 "region": { "type": "string", "description": "The region the app's functions run in (us-east-1, fra1, ...): it's made at the provider's nearest. Left out, the install's own region." },
             }),

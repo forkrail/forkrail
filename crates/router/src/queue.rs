@@ -280,7 +280,7 @@ pub async fn dialed(mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrit
     let Some((project, environment)) = registry.worker_scope(&worker_id, &token) else {
         return Err(format!("queue call from {worker_id}: unknown worker or bad token").into());
     };
-    let deployment = worker_id.split_once('.').map(|(d, _)| d.to_owned()).unwrap_or_default();
+    let deployment = worker_id.split_once('.').map(|(d, _)| forkrail_common::daemons::split(d).0.to_owned()).unwrap_or_default();
     forkrail_common::ack_preface(&mut stream).await?;
     let scope = Arc::new(Scope { project, environment, deployment, worker: worker_id });
     let service = hyper::service::service_fn(move |req: Request<Incoming>| {

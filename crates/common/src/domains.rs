@@ -63,6 +63,9 @@ pub enum CertMethod {
     Delegated,
     /// HTTP-01: the domain points here already, and every router answers the challenge on port 80.
     Http,
+    /// DNS-01 on a server of one's own: the base domain's `_acme-challenge` has an NS record that
+    /// names the server, which answers the question itself.
+    Own,
 }
 
 impl CertMethod {
@@ -71,6 +74,7 @@ impl CertMethod {
             CertMethod::Cloudflare => "cloudflare",
             CertMethod::Delegated => "delegated",
             CertMethod::Http => "http",
+            CertMethod::Own => "own",
         }
     }
 }

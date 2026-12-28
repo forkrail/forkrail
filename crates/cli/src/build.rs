@@ -58,6 +58,9 @@ pub struct Request {
     pub target: Target,
     /// The install's base domain, for the deployment's URLs.
     pub base_domain: String,
+    /// Where the project's hosts are reached, on a server without a domain for its apps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<crate::state::Ports>,
     /// The project's env vars for the target.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -225,6 +228,12 @@ pub struct Build {
     /// the deployment's record like its schedules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queues: Vec<forkrail_common::queue::Consumer>,
+    /// `daemons`: programs its deployment runs beside the app while it's production (`daemons.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub daemons: Vec<forkrail_common::daemons::Daemon>,
+    /// Its package is for its daemons alone: nothing in it answers requests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
     /// Its functions in `api/`, by file, when that's what it runs (Vercel's zero-config functions):
     /// for people to read, in the deployment's record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -390,7 +399,8 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
         }
     }
     if let Some(version) = &spec.version {
-        log.info(&format!("{}, on Lambda's {}", version.describe(spec.language.name()), version.runtime));
+        let on = if crate::place::on_server() { String::new() } else { format!(", on Lambda's {}", version.runtime) };
+        log.info(&format!("{}{on}", version.describe(spec.language.name())));
     }
     // For the record only: the framework an API is written with (a site's is the one that builds
     // it), who is deploying, and the commit the folder is at.
@@ -484,6 +494,9 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
             nodeapp::install_packages(dir, spec.config.as_ref(), opts.install, &env, log)?;
         }
         let package: Option<Value> = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+        if let Some(script) = ["vercel-build", "build"].into_iter().find(|s| package.as_ref().is_some_and(|p| p["scripts"][s].is_string())) {
+            log.info(&format!("note: {} runs as it is, and package.json's `{script}` script isn't run", spec.entry));
+        }
         backend_packages = nodeapp::runtime_packages(dir, package.as_ref(), &dir.join(&spec.entry), made.path(), &env, log);
         // `@vercel/node` also serves an entry that exports its app (`module.exports = app`, an
         // Express app's usual form on Vercel) without listening: such an app never started, and
@@ -493,6 +506,20 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
             extra.files.push((name.clone(), path));
             spec.entry = name;
         }
+    }
+    // A project of programs that run in the background alone (daemons.rs): its files are their
+    // source and not a site, and a page of forkrail's own answers at its address. Unless its build
+    // makes a `public` folder.
+    let background = crate::daemons::alone(dir, &spec).then(|| spec.framework.take()).flatten();
+    if let Some(other) = &background {
+        let page = made.path().join("page");
+        std::fs::create_dir_all(&page)?;
+        std::fs::write(page.join("index.html"), crate::daemons::page(&request.project))?;
+        spec.framework = Some(framework::Framework { output: page.to_string_lossy().into_owned(), find: framework::Output::Fixed, ..other.clone() });
+    }
+    // Their packages are installed like an app's, when nothing else is there that installs them.
+    if !spec.daemons.is_empty() && spec.language == Language::Node && !opts.prebuilt && spec.framework.as_ref().is_some_and(|f| f.build.is_none()) {
+        nodeapp::install_packages(dir, spec.config.as_ref(), opts.install, &env, log)?;
     }
     // A framework builds the app: its server is the function (if it makes one), its output's
     // public folder (a static site's whole output) the static files.
@@ -520,6 +547,9 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
             }
             crate::vercel::use_server(&mut spec, server)?;
         }
+    }
+    if let Some(other) = background.filter(|_| std::fs::read_dir(dir.join("public")).is_ok_and(|mut files| files.next().is_some())) {
+        spec.framework = Some(other);
     }
     // A Next.js static export (`output: 'export'`) has no server: its exported folder is the
     // deployment, a static site with the routes Vercel's Next builder puts around one
@@ -795,7 +825,27 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
         Ok(prepared)
     };
     let mut static_files = if django.is_none() { prepare_statics(None)? } else { None };
-    let (package, source_sha256, source_files) = if static_only {
+    // The programs that run beside the app: the project as it is now, in the same package.
+    let (beside, daemons) = crate::daemons::files(dir, &spec, out)?;
+    let packing = package::Options { beside, ..opts.package.clone() };
+    let background = static_only && !daemons.is_empty();
+    if background && spec.framework.as_ref().is_some_and(|f| f.whole_folder()) && public.as_deref() == Some(dir) {
+        log.info("warning: the whole project is the site, so the files of its `daemons` can be read by anyone at its address: put the site's own in a `public` folder");
+    }
+    let (package, source_sha256, source_files) = if background {
+        let Some(prepared) = &static_files else {
+            bail!("there's nothing to serve: {} has no files", public.as_deref().unwrap_or(dir).display());
+        };
+        let path = out.join(PACKAGE_FILE);
+        let package = if spec.language == Language::Python {
+            package::build_with(dir, &spec, &package::collect(dir, spec.language)?, &package::Extra::default(), &packing, &path, &env, log)?
+        } else {
+            package::build_entries(&Default::default(), None, &packing, &path, log)?
+        };
+        log.info(&format!("package: {} entries, {:.1} MB zipped ({:.0} MB unzipped), for its `daemons`", package.entries, package.zipped as f64 / 1e6, package.unzipped as f64 / 1e6));
+        let source = package::hash_of(&[&prepared.id, &package.sha256]);
+        (Some(package), source, prepared.files)
+    } else if static_only {
         let Some(prepared) = &static_files else {
             bail!("there's nothing to serve: {} has no files", public.as_deref().unwrap_or(dir).display());
         };
@@ -804,7 +854,7 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
         // Next's files stay where its build left them, links as links, each with its own time.
         // Next loads its compiled pages by their paths.
         let pack = crate::modulepack::Wanted::new(&spec.runtime(), &spec.entry, vec![next.manifest.server_dir()], &env);
-        let package = package::build_entries(&next.entries, pack.as_ref(), &opts.package, &out.join(PACKAGE_FILE), log)?;
+        let package = package::build_entries(&next.entries, pack.as_ref(), &packing, &out.join(PACKAGE_FILE), log)?;
         log.info(&format!(
             "package: {}, {} entries, {:.1} MB zipped ({:.0} MB unzipped)",
             next_server.describe(),
@@ -835,7 +885,7 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
                 unread.leave_out(&mut packaged, named, log);
             }
         }
-        let package = package::build_with(&app_dir, &spec, &packaged, &extra, &opts.package, &out.join(PACKAGE_FILE), &env, log)?;
+        let package = package::build_with(&app_dir, &spec, &packaged, &extra, &packing, &out.join(PACKAGE_FILE), &env, log)?;
         if django.is_some() {
             static_files = prepare_statics(django.as_deref())?;
         }
@@ -919,7 +969,7 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
         target: request.target,
         built: now_rfc3339(),
         language: spec.language,
-        runtime: (!static_only).then(|| spec.runtime()),
+        runtime: (!static_only || background).then(|| spec.runtime()),
         entry: spec.entry.clone(),
         memory_mb: spec.memory_mb,
         max_duration_s: spec.max_duration_s,
@@ -948,6 +998,8 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
         kept_source,
         schedules: spec.schedules.clone(),
         queues: spec.queues.clone(),
+        daemons,
+        background,
         functions: match &imported {
             Some(imported) => imported.functions.clone(),
             None => spec.file_functions().map(|f| f.files()).unwrap_or_default(),
@@ -995,6 +1047,9 @@ pub fn build(dir: &Path, request: &Request, opts: &Options, out: &Path, log: &dy
     if !build.queues.is_empty() {
         let names: Vec<String> = build.queues.iter().map(|c| format!("{} → {}", c.topic, c.path)).collect();
         log.info(&format!("queue consumers: {}", names.join(", ")));
+    }
+    for daemon in &build.daemons {
+        log.info(&format!("runs always, while it's production: {}", crate::daemons::describe(daemon)));
     }
     let mut json = serde_json::to_vec_pretty(&build)?;
     json.push(b'\n');
@@ -1185,6 +1240,7 @@ pub fn build_env(request: &Request, git: Option<&GitCommit>, skew: bool) -> BTre
         id: &request.id,
         target: request.target,
         base_domain: &request.base_domain,
+        ports: request.ports.as_ref(),
         git,
         branch_url: branch_url.as_deref(),
         user: &request.env,
@@ -1219,6 +1275,7 @@ mod tests {
             name: None,
             target: Target::Preview,
             base_domain: "example.dev".into(),
+            ports: None,
             env: [("API_KEY".to_owned(), "k".to_owned()), ("AWS_REGION".to_owned(), "x".to_owned()), ("CI".to_owned(), "0".to_owned())].into(),
             git: None,
             deployer: None,
@@ -1238,7 +1295,7 @@ mod tests {
         elf.resize(18, 0);
         elf.extend(183u16.to_le_bytes());
         std::fs::write(&bootstrap, elf).unwrap();
-        Options { package: package::Options { bootstrap, python: "python3.13".into(), no_cache: false }, prebuilt: false, install: framework::Install::IfMissing }
+        Options { package: package::Options { bootstrap, python: "python3.13".into(), no_cache: false, beside: Default::default() }, prebuilt: false, install: framework::Install::IfMissing }
     }
 
     #[test]

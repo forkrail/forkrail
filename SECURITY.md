@@ -1,7 +1,8 @@
 # Security
 
-forkrail runs in your own AWS account, with the rights it needs to deploy and serve your apps, so
-a security problem in it can reach that account. Please tell us about one privately.
+forkrail runs in your own AWS account or on your own server, with the rights it needs to deploy and
+serve your apps, so a security problem in it can reach that account or server. Please tell us about
+one privately.
 
 ## Reporting a problem
 

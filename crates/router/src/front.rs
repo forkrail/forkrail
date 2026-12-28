@@ -50,7 +50,7 @@ const EDGE_UA: &str = "Amazon CloudFront";
 const VIEWER_ADDRESS: &str = "cloudfront-viewer-address";
 const VIEWER_JA4: &str = "cloudfront-viewer-ja4-fingerprint";
 /// CloudFront's id for the request, as its logs name it.
-const EDGE_ID: &str = "x-amz-cf-id";
+pub const EDGE_ID: &str = "x-amz-cf-id";
 
 /// How long an idle HTTP/1 connection from CloudFront is kept: past the longest keep-alive a
 /// distribution can ask for (300 s), so CloudFront is always the one that closes it.

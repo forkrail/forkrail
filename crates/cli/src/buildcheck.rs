@@ -85,12 +85,15 @@ pub async fn take(ctx: &Ctx, message: &str, by: &str) -> Result<Option<Result<St
     let done = at(ctx, &look, by).await.transpose();
     // Whatever that came to: an end that couldn't be handled, a build sent again on the large
     // builder and one whose record can't be read are all still going.
-    let going = match ctx.store.get_value::<DeploymentRecord>(&state::deployment_key(&look.build)).await {
-        Ok(rec) => rec.is_some_and(|rec| rec.status.in_progress()),
-        Err(_) => true,
+    let status = match ctx.store.get_value::<DeploymentRecord>(&state::deployment_key(&look.build)).await {
+        Ok(rec) => rec.map(|rec| rec.status),
+        Err(_) => Some(Status::Building),
     };
-    if going {
-        send(ctx, &look).await?;
+    match status {
+        // On a server, where it waits for its turn as long as that takes.
+        Some(Status::Queued) => send(ctx, &Look { since: state::now_secs(), ..look }).await?,
+        Some(Status::Building) => send(ctx, &look).await?,
+        _ => {}
     }
     Ok(done)
 }

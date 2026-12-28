@@ -2,27 +2,33 @@
 //! concurrent compute), the IAM role its functions run as, and the private targets its apps
 //! reach. Like Vercel's project settings, a change applies to the next deploy or redeploy, never
 //! to deployments that exist; a deployment's `vercel.json` wins over the function settings. The
-//! cap on requests per worker with concurrent compute on is the exception: it applies at once.
+//! cap on requests per worker with concurrent compute on, and on a server the number of copies,
+//! are the exceptions: they apply at once.
 //!
 //! Deleting a project (`delete`) takes everything of it out of the install.
 
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail};
+use forkrail_common::boxes::MAX_DISK_GB;
 use forkrail_common::install::{DASHBOARD_PROJECT, WEB_TABLE, cancel_key, function_name, previews_prefix};
-use forkrail_common::routes::Routes;
+use forkrail_common::routes::{DEFAULT_MAX_DURATION_S, DEFAULT_MEMORY_MB, Routes};
 use serde::{Deserialize, Serialize};
 
 use crate::deploy::{Ctx, check_project, log, new_project, project_record, warn};
 use crate::publish::{DELETE_HOLDER, Lock};
 use crate::secrets::Secrets;
 use crate::state::{self, Project, ROUTES_KEY, s3_error};
-use crate::{remote, schedules, storage};
+use crate::{place, remote, schedules, storage};
 
 /// Lambda's limits on a function's memory, in MB.
 pub const MEMORY_MB: std::ops::RangeInclusive<u32> = 128..=10_240;
 /// The longest a request may run, in seconds: Lambda's limit.
 pub const MAX_DURATION_S: std::ops::RangeInclusive<u64> = 1..=900;
+/// The same on a server of one's own, which stops no program by itself: a day.
+pub const MAX_DURATION_S_ON_SERVER: std::ops::RangeInclusive<u64> = 1..=86_400;
+/// Copies of an app on a server of one's own. Unset, one for each of its processors.
+pub const COPIES: std::ops::RangeInclusive<u32> = 1..=64;
 /// Requests one worker may take at once with concurrent compute on. 1 is concurrent compute off
 /// (`Deployment::single`), which is its own setting. The dashboard offers less for a small
 /// function (about one per 50 MB of memory, at least the routers' 10).
@@ -38,6 +44,12 @@ pub struct Change {
     /// to the router's default. Applied at once to its deployments that run concurrent compute,
     /// in the routing table, as well as kept for its next ones.
     pub max_inflight: Option<Option<u32>>,
+    /// On a server: the most copies of each of its deployments that run at once
+    /// (`Project::max_workers`); `Some(None)` back to one for each processor. Applied at once.
+    pub copies: Option<Option<u32>>,
+    /// On a server: the size of its disk in GB (disks.rs); `Some(None)`: its apps get none from
+    /// now on, and the files stay. Applied at once.
+    pub disk_gb: Option<Option<u32>>,
     /// An IAM role by name or ARN; `Some(None)` for the shared forkrail-worker.
     pub role: Option<Option<String>>,
     pub egress: Option<Vec<String>>,
@@ -61,6 +73,11 @@ pub struct Change {
     /// The regions its functions run in, by AWS's or Vercel's names (regions.rs `parse`);
     /// `Some(None)` back to the default, the home region alone.
     pub regions: Option<Option<Vec<String>>>,
+    /// Whether its repository's deployments are built on GitHub's machines, on a server.
+    pub builds_on_github: Option<bool>,
+    /// On a server: its priority, how long visitors wait in line, and where they go when it has no time, which live in
+    /// the routing table and apply at once (busy.rs).
+    pub busy: crate::busy::Change,
 }
 
 /// forkrail's own roles, which no project may run as (the dashboard's is the dashboard
@@ -83,7 +100,7 @@ const INTERNAL_ROLES: [&str; 13] = [
 
 impl Change {
     pub fn is_empty(&self) -> bool {
-        self.project_file_unchanged() && self.skew.is_empty() && self.keep_warm.is_none() && self.analytics.is_none()
+        self.project_file_unchanged() && self.skew.is_empty() && self.keep_warm.is_none() && self.analytics.is_none() && self.busy.is_empty()
     }
 
     /// Whether only keep-warm changes, which needs no redeploy to apply.
@@ -91,10 +108,11 @@ impl Change {
         self.project_file_unchanged() && self.skew.is_empty() && self.keep_warm.is_some()
     }
 
-    /// Whether only the cap on requests per worker changes, which applies at once.
-    pub fn only_max_inflight(&self) -> bool {
-        self.max_inflight.is_some()
-            && Change { max_inflight: None, ..self.clone() }.project_file_unchanged()
+    /// Whether only the cap on requests per worker or on copies changes, or the disk, or what a busy
+    /// app does, which apply at once.
+    pub fn only_caps(&self) -> bool {
+        (self.max_inflight.is_some() || self.copies.is_some() || self.disk_gb.is_some() || !self.busy.is_empty())
+            && Change { max_inflight: None, copies: None, disk_gb: None, ..self.clone() }.project_file_unchanged()
             && self.skew.is_empty()
             && self.keep_warm.is_none()
             && self.analytics.is_none()
@@ -112,6 +130,8 @@ impl Change {
             && self.max_duration_s.is_none()
             && self.concurrent.is_none()
             && self.max_inflight.is_none()
+            && self.copies.is_none()
+            && self.disk_gb.is_none()
             && self.role.is_none()
             && self.egress.is_none()
             && self.framework.is_none()
@@ -120,6 +140,12 @@ impl Change {
             && self.output_directory.is_none()
             && self.auto_assign_domains.is_none()
             && self.regions.is_none()
+            && self.builds_on_github.is_none()
+    }
+
+    /// Whether only the place its builds run at changes, which needs no redeploy to apply.
+    pub fn only_builds_on_github(&self) -> bool {
+        self.builds_on_github.is_some() && Change { builds_on_github: None, ..self.clone() }.is_empty()
     }
 
     /// Whether only skew protection changes, which needs no redeploy to apply.
@@ -128,21 +154,19 @@ impl Change {
     }
 
     pub fn check(&self) -> Result<()> {
+        self.check_place(place::on_server(), place::memory_mb)?;
+        self.check_anywhere()
+    }
+
+    /// `check` without what depends on where the install is, which its dashboard knows and a computer
+    /// that's signed in to it doesn't.
+    pub fn check_anywhere(&self) -> Result<()> {
         self.skew.clone().check()?;
+        self.busy.check()?;
         if let Some(Some(forkrail_common::routes::KeepWarm::Count(n))) = self.keep_warm
             && n > forkrail_common::routes::KEEP_WARM_MAX
         {
             bail!("keep-warm {n}: at most {} environments per region", forkrail_common::routes::KEEP_WARM_MAX);
-        }
-        if let Some(Some(mb)) = self.memory_mb
-            && !MEMORY_MB.contains(&mb)
-        {
-            bail!("memory {mb} MB: Lambda allows {} to {} MB", MEMORY_MB.start(), MEMORY_MB.end());
-        }
-        if let Some(Some(s)) = self.max_duration_s
-            && !MAX_DURATION_S.contains(&s)
-        {
-            bail!("maxDuration {s} s: from {} to {} seconds", MAX_DURATION_S.start(), MAX_DURATION_S.end());
         }
         if let Some(Some(n)) = self.max_inflight
             && !MAX_INFLIGHT.contains(&n)
@@ -181,6 +205,50 @@ impl Change {
             if let Some(Some(value)) = value {
                 crate::build_settings::clean(key, value)?;
             }
+        }
+        Ok(())
+    }
+
+    /// What only Lambda, or only a server of one's own, has settings for, and each one's limits.
+    fn check_place(&self, on_server: bool, server_mb: fn() -> u32) -> Result<()> {
+        if on_server {
+            if self.concurrent.is_some() || self.max_inflight.is_some() {
+                bail!("this is a server: a running app takes its requests together, as many as come, so there's nothing to set. --copies says how many of it may run");
+            }
+            if self.regions.is_some() {
+                bail!("this server is the one place its apps run in: there are no regions to choose");
+            }
+            if let Some(Some(mb)) = self.memory_mb
+                && !(*MEMORY_MB.start()..=server_mb()).contains(&mb)
+            {
+                bail!("memory limit {mb} MB: from {} MB to the server's own {} MB", MEMORY_MB.start(), server_mb());
+            }
+        } else if self.copies.is_some() {
+            bail!("copies are for an app on a server of one's own: Lambda starts as many as requests need, and `forkrail limits` caps them");
+        } else if self.disk_gb.is_some() {
+            bail!("a disk is for an app on a server of one's own: on AWS, keep files in Files (`forkrail blob`) or a database");
+        } else if !self.busy.is_empty() {
+            bail!("priority, waiting in line and overflow are for an app on a server of one's own: Lambda starts as many of it as visitors need");
+        } else if let Some(Some(mb)) = self.memory_mb
+            && !MEMORY_MB.contains(&mb)
+        {
+            bail!("memory {mb} MB: Lambda allows {} to {} MB", MEMORY_MB.start(), MEMORY_MB.end());
+        }
+        let seconds = if on_server { MAX_DURATION_S_ON_SERVER } else { MAX_DURATION_S };
+        if let Some(Some(s)) = self.max_duration_s
+            && !seconds.contains(&s)
+        {
+            bail!("maxDuration {s} s: from {} to {} seconds", seconds.start(), seconds.end());
+        }
+        if let Some(Some(n)) = self.copies
+            && !COPIES.contains(&n)
+        {
+            bail!("{n} copies: from {} to {}", COPIES.start(), COPIES.end());
+        }
+        if let Some(Some(gb)) = self.disk_gb
+            && !(1..=MAX_DISK_GB).contains(&gb)
+        {
+            bail!("a disk of {gb} GB: from 1 to {MAX_DISK_GB}");
         }
         Ok(())
     }
@@ -292,6 +360,9 @@ pub async fn update(ctx: &Ctx, project: &str, change: &Change, create: bool) -> 
         if let Some(on) = change.analytics {
             crate::web_analytics::set(ctx, project, on).await?;
         }
+        if !change.busy.is_empty() {
+            crate::busy::update(ctx, project, &change.busy).await?;
+        }
         return Ok(p);
     }
     if create && !ctx.store.exists(&state::project_key(project)).await? {
@@ -300,6 +371,10 @@ pub async fn update(ctx: &Ctx, project: &str, change: &Change, create: bool) -> 
     // Regions functions can't run in yet are refused now, rather than at the next deploy.
     if let Some(Some(names)) = &change.regions {
         crate::regions::check_ready(ctx, &crate::regions::parse(names)?).await?;
+    }
+    // Made before anything says it's there, or it's said now that the server has no room for it.
+    if let Some(Some(gb)) = change.disk_gb {
+        crate::disks::make(ctx, project, gb).await?;
     }
     let p = ctx
         .store
@@ -320,6 +395,12 @@ pub async fn update(ctx: &Ctx, project: &str, change: &Change, create: bool) -> 
             }
             if let Some(v) = change.max_inflight {
                 p.max_inflight = v;
+            }
+            if let Some(v) = change.copies {
+                p.max_workers = v;
+            }
+            if let Some(v) = change.disk_gb {
+                p.disk_gb = v;
             }
             if let Some(v) = &change.role {
                 p.role = v.clone();
@@ -352,12 +433,32 @@ pub async fn update(ctx: &Ctx, project: &str, change: &Change, create: bool) -> 
                     None => Vec::new(),
                 };
             }
+            if let Some(on) = change.builds_on_github {
+                if on && !place::on_server() {
+                    bail!("builds run in this install's own builder: only a server of one's own can have GitHub run them");
+                }
+                if on && p.git.is_none() {
+                    bail!("{project} has no connected GitHub repository, whose builds GitHub could run");
+                }
+                p.builds_on_github = on;
+            }
             Ok(p)
         })
         .await?;
     if let Some(max_inflight) = change.max_inflight {
         let changed = follow_max_inflight(ctx, project, max_inflight).await?;
         log(&format!("{project}: {changed} deployments running concurrent compute take {}; the routers apply it within seconds", inflight_words(max_inflight)));
+    }
+    if let Some(copies) = change.copies {
+        let changed = follow_max_workers(ctx, project, copies).await?;
+        log(&format!("{project}: its {} run{} as {}, from now on", if changed == 1 { "deployment" } else { "deployments" }, if changed == 1 { "s" } else { "" }, copies_words(copies)));
+    }
+    if let Some(gb) = change.disk_gb {
+        crate::disks::follow(ctx, project, gb).await?;
+        log(&format!("{project}: {}", crate::disks::words(gb)));
+        if gb.is_none() {
+            log("a disk it had stays on the server with its files, for when it's turned on again, until the project is deleted");
+        }
     }
     if !change.skew.is_empty() {
         crate::skew::update(ctx, project, &change.skew).await?;
@@ -368,7 +469,61 @@ pub async fn update(ctx: &Ctx, project: &str, change: &Change, create: bool) -> 
     if let Some(on) = change.analytics {
         crate::web_analytics::set(ctx, project, on).await?;
     }
+    if !change.busy.is_empty() {
+        crate::busy::update(ctx, project, &change.busy).await?;
+    }
     Ok(p)
+}
+
+/// The project's cap on workers, on each of its deployments in the routing table: a pool whose
+/// entry changes is replaced, so requests in flight finish on its workers and new ones start on a
+/// fresh pool. How many changed.
+pub async fn follow_max_workers(ctx: &Ctx, project: &str, max_workers: Option<u32>) -> Result<usize> {
+    let mut changed = 0;
+    crate::edge::update_routes(ctx, |routes| {
+            let mut routes = routes.unwrap_or_default();
+            changed = 0;
+            for d in routes.deployments.values_mut().filter(|d| d.project == project) {
+                if d.max_workers != max_workers {
+                    d.max_workers = max_workers;
+                    changed += 1;
+                }
+            }
+            routes.validate().map_err(anyhow::Error::msg)?;
+            Ok(routes)
+        })
+        .await?;
+    Ok(changed)
+}
+
+/// What a project's apps get on a server, a line each, as `forkrail project` shows it.
+pub fn on_server_lines(memory_mb: Option<u32>, max_duration_s: Option<u64>, copies: Option<u32>, disk_gb: Option<u32>) -> String {
+    let or_default = |v: Option<String>, default: String| v.unwrap_or_else(|| format!("default ({default})"));
+    format!(
+        "memory limit: {}\nmaxDuration:  {}\ncopies:       {}\ndisk:         {}",
+        or_default(memory_mb.map(|m| format!("{m} MB")), format!("{DEFAULT_MEMORY_MB} MB")),
+        or_default(max_duration_s.map(|s| format!("{s} s")), format!("{DEFAULT_MAX_DURATION_S} s")),
+        copies.map_or_else(|| or_default(None, copies_words(None)), |n| copies_words(Some(n))),
+        crate::disks::words(disk_gb),
+    )
+}
+
+/// When the settings that a deployment is made with take effect.
+pub fn next_deploy_note(on_server: bool) -> &'static str {
+    if on_server {
+        "takes effect on the next deploy or redeploy; a deployment's vercel.json wins over the memory limit, maxDuration and the build settings"
+    } else {
+        "takes effect on the next deploy or redeploy; a deployment's vercel.json wins over memory, maxDuration, concurrent compute (its `fluid`), regions and the build settings"
+    }
+}
+
+/// How many copies of an app a server runs, in words.
+pub fn copies_words(copies: Option<u32>) -> String {
+    match copies {
+        Some(1) => "one copy".to_owned(),
+        Some(n) => format!("up to {n} copies, as visits need them"),
+        None => "up to one copy for each processor, as visits need them".to_owned(),
+    }
 }
 
 /// The project's cap on requests per worker on each of its deployments in the routing table that
@@ -489,13 +644,14 @@ pub async fn delete(ctx: &Ctx, project: &str) -> Result<Deleted> {
     .await;
     lock.release(ctx).await;
     done?;
+    crate::disks::remove(project).await;
     log(&format!(
-        "deleted {project}: {} deployment{}, {} domain{}, its function in {}, {} env var value{}, {} stored file{}",
+        "deleted {project}: {} deployment{}, {} domain{}, {}{} env var value{}, {} stored file{}",
         out.deployments,
         plural(out.deployments),
         out.domains.len(),
         plural(out.domains.len()),
-        if out.functions.is_empty() { "no region".to_owned() } else { out.functions.join(", ") },
+        if out.functions.is_empty() { String::new() } else { format!("its function in {}, ", out.functions.join(", ")) },
         out.env_vars,
         plural(out.env_vars),
         out.files,
@@ -559,8 +715,10 @@ async fn remove_everything(
     // just below, by its one tag.
     ctx.store
         .update::<Routes, _>(ROUTES_KEY, |routes| {
-            let mut routes = routes.unwrap_or_default();
+            let before = routes.unwrap_or_default();
+            let mut routes = before.clone();
             dropped = drop_from_routes(&mut routes, project, &wanted);
+            forkrail_common::ports::keep(&before, &mut routes, crate::retention::now());
             routes.validate().map_err(anyhow::Error::msg)?;
             Ok(routes)
         })
@@ -582,7 +740,10 @@ async fn remove_everything(
     let function = function_name(project);
     for region in regions {
         if ctx.lambda_in(region).delete_function(&function, project).await.with_context(|| format!("in {region}"))? {
-            out.functions.push(region.clone());
+            // A server has its one place, and no regions.
+            if !crate::place::on_server() {
+                out.functions.push(region.clone());
+            }
         }
     }
     // Its workflow runs, ended or not (Workflows' table would keep one that waits 400 days, and an
@@ -645,6 +806,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_server_and_lambda_each_have_their_own_settings() {
+        let of = |change: Change, on_server| change.check_place(on_server, || 1967).map_err(|e| e.to_string());
+        let copies = |n| Change { copies: Some(Some(n)), ..Default::default() };
+        assert_eq!((of(copies(1), true), of(copies(64), true)), (Ok(()), Ok(())));
+        assert!(of(copies(0), true).is_err() && of(copies(65), true).is_err());
+        assert!(of(copies(2), false).unwrap_err().contains("server"));
+        assert!(of(Change { copies: Some(None), ..Default::default() }, false).is_err());
+
+        for change in [
+            Change { concurrent: Some(Some(false)), ..Default::default() },
+            Change { max_inflight: Some(Some(5)), ..Default::default() },
+            Change { regions: Some(None), ..Default::default() },
+        ] {
+            assert_eq!(of(change.clone(), false), Ok(()));
+            assert!(of(change, true).is_err());
+        }
+        let memory = |mb| Change { memory_mb: Some(Some(mb)), ..Default::default() };
+        assert_eq!((of(memory(1967), true), of(memory(10_240), false)), (Ok(()), Ok(())));
+        assert_eq!(of(memory(1968), true).unwrap_err(), "memory limit 1968 MB: from 128 MB to the server's own 1967 MB");
+        assert!(of(memory(64), true).is_err() && of(memory(10_241), false).is_err());
+        let seconds = |s| Change { max_duration_s: Some(Some(s)), ..Default::default() };
+        assert_eq!((of(seconds(86_400), true), of(seconds(900), false)), (Ok(()), Ok(())));
+        assert!(of(seconds(86_401), true).is_err() && of(seconds(901), false).is_err() && of(seconds(0), true).is_err());
+    }
+
+    #[test]
     fn checks() {
         assert!(Change { memory_mb: Some(Some(768)), max_duration_s: Some(Some(300)), ..Default::default() }.check().is_ok());
         assert!(Change { memory_mb: Some(None), ..Default::default() }.check().is_ok());
@@ -663,10 +850,12 @@ mod tests {
         assert!(Change { max_inflight: Some(None), ..Default::default() }.check().is_ok());
         assert!(Change { max_inflight: Some(Some(1)), ..Default::default() }.check().is_err());
         assert!(Change { max_inflight: Some(Some(51)), ..Default::default() }.check().is_err());
-        assert!(Change { max_inflight: Some(Some(3)), ..Default::default() }.only_max_inflight());
-        assert!(!Change { max_inflight: Some(Some(3)), memory_mb: Some(None), ..Default::default() }.only_max_inflight());
+        assert!(Change { max_inflight: Some(Some(3)), ..Default::default() }.only_caps());
+        assert!(!Change { max_inflight: Some(Some(3)), memory_mb: Some(None), ..Default::default() }.only_caps());
         assert!(!Change { max_inflight: Some(Some(3)), ..Default::default() }.project_file_unchanged());
-        assert!(!Change { memory_mb: Some(None), ..Default::default() }.only_max_inflight());
+        assert!(Change { copies: Some(None), ..Default::default() }.only_caps());
+        assert!(!Change { copies: Some(None), ..Default::default() }.is_empty());
+        assert!(!Change { memory_mb: Some(None), ..Default::default() }.only_caps());
         assert!(Change { max_duration_s: Some(Some(0)), ..Default::default() }.check().is_err());
         assert!(Change { max_duration_s: Some(Some(901)), ..Default::default() }.check().is_err());
         assert!(Change { role: Some(Some("forkrail-dashboard".into())), ..Default::default() }.check().is_ok());

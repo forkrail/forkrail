@@ -77,9 +77,14 @@ pub enum Table {
     /// Workflow runs' events, as the World reports each write (`workflow.rs`): for the dashboard's
     /// runs.
     WorkflowEvents = 6,
+    /// These four only on a server (`rows.rs`): on AWS they go through the router's log.
+    Requests = 7,
+    Invocations = 8,
+    WebEvents = 9,
+    RouterEvents = 10,
 }
 
-const TABLES: [(Table, &str); 7] = [
+const TABLES: [(Table, &str); 11] = [
     (Table::AppLogs, "app_logs"),
     (Table::Outgoing, "outgoing"),
     (Table::Usage, "usage"),
@@ -87,6 +92,10 @@ const TABLES: [(Table, &str); 7] = [
     (Table::DrainDeliveries, "drain_deliveries"),
     (Table::QueueEvents, "queue_events"),
     (Table::WorkflowEvents, "workflow_events"),
+    (Table::Requests, "requests"),
+    (Table::Invocations, "invocations"),
+    (Table::WebEvents, "web_events"),
+    (Table::RouterEvents, "router_events"),
 ];
 
 impl Table {
@@ -179,6 +188,10 @@ pub fn start(cfg: Config) -> Result<Flusher, BoxError> {
             Mutex::new(Vec::new()),
             Mutex::new(Vec::with_capacity(16 << 10)),
             Mutex::new(Vec::with_capacity(16 << 10)),
+            Mutex::new(Vec::new()),
+            Mutex::new(Vec::new()),
+            Mutex::new(Vec::new()),
+            Mutex::new(Vec::new()),
         ],
         wake: Notify::new(),
         router_fields: format!("\"router_region\":{},\"router\":{},", json_string(&cfg.router_region), json_string(&cfg.router)),
@@ -215,7 +228,7 @@ fn json_string(text: &str) -> String {
     serde_json::to_string(text).expect("strings serialize")
 }
 
-fn push_json(out: &mut Vec<u8>, text: &str) {
+pub fn push_json(out: &mut Vec<u8>, text: &str) {
     serde_json::to_writer(&mut *out, text).expect("strings serialize");
 }
 
@@ -381,6 +394,21 @@ impl Sink {
         r
     }
 
+    /// What a deployment used of a server of one's own (`boxes.rs`), beside the ledger's counts: it
+    /// costs nothing.
+    pub fn used(&self, project: &str, deployment: &str, meter: &str, quantity: u64) {
+        let mut r = Vec::with_capacity(256);
+        let _ = write!(r, "{{\"time\":{},", now_seconds() as u64);
+        r.extend_from_slice(self.router_fields.as_bytes());
+        for (name, value) in [("project", project), ("deployment", deployment), ("meter", meter)] {
+            let _ = write!(r, "\"{name}\":");
+            push_json(&mut r, value);
+            r.push(b',');
+        }
+        let _ = write!(r, "\"quantity\":{quantity},\"cost_n\":0}}\n");
+        self.usage_backlog(&r);
+    }
+
     /// One thing that happened to a queue message (`queue.rs`).
     pub fn queue_event(&self, e: &QueueEvent<'_>) {
         self.row(Table::QueueEvents, 512 + e.detail.len(), |r| {
@@ -436,6 +464,16 @@ impl Sink {
         r.extend_from_slice(self.router_fields.as_bytes());
         let zone = row.zone.map_or("", |z| z.name());
         let _ = write!(r, "\"time\":{time},\"meter\":\"{}\",\"zone\":\"{zone}\",\"quantity\":{},\"cost_n\":{}}}\n", row.meter.name(), row.quantity, row.cost);
+    }
+
+    /// One of the router's own log lines, from its fields: each part ends in a comma.
+    pub fn log_row(&self, table: Table, fields: &[&[u8]]) {
+        self.row(table, 128 + fields.iter().map(|f| f.len()).sum::<usize>(), |row| {
+            let _ = write!(row, "{{\"time\":{:.6},", now_seconds());
+            fields.iter().for_each(|f| row.extend_from_slice(f));
+            row.extend_from_slice(self.router_fields.as_bytes().strip_suffix(b",").unwrap_or_default());
+            row.extend_from_slice(b"}\n");
+        });
     }
 
     fn row(&self, table: Table, room: usize, write: impl FnOnce(&mut Vec<u8>)) {
@@ -953,10 +991,10 @@ fn alive(pid: u32) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    fn sink() -> Sink {
+    pub fn sink() -> Sink {
         Sink {
             buffers: Default::default(),
             wake: Notify::new(),
@@ -1048,7 +1086,7 @@ mod tests {
         assert_eq!((body.len(), batches), (big.len(), 1));
     }
 
-    fn rows(sink: &Sink, table: Table) -> Vec<serde_json::Value> {
+    pub fn rows(sink: &Sink, table: Table) -> Vec<serde_json::Value> {
         let taken = sink.take(table);
         std::str::from_utf8(&taken).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
     }

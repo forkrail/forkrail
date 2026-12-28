@@ -225,7 +225,8 @@ pub fn app_failed(project: &str, deployment: &str, worker: &str, request: Option
     let direct = sink::get().map(|sink| (&**sink, sink.prefix(project, deployment, worker)));
     let said = std::iter::once("Error: the app couldn't start, so no request reached it.").chain(error.lines());
     let now = Instant::now();
-    for line in said {
+    // A microsecond apart: the pages order them by their time.
+    for (ts, line) in (0u32..).map(|n| ts + f64::from(n) / 1e6).zip(said) {
         let line = clip(line, MAX_LINE);
         if !limiter.admit(Kind::Line, request, line.len(), now) {
             continue;
@@ -234,6 +235,14 @@ pub fn app_failed(project: &str, deployment: &str, worker: &str, request: Option
             Some((sink, prefix)) => sink.app_line(prefix, ts, request, "stderr", &line),
             None => info!(project, deployment, worker, request, stream = "stderr", line_ts = ts, line = line.as_str(), "app log"),
         }
+    }
+}
+
+/// A line of forkrail's own in a deployment's log, about `worker`.
+pub fn note(project: &str, deployment: &str, worker: &str, stream: &str, line: &str) {
+    match sink::get() {
+        Some(sink) => sink.app_line(&sink.prefix(project, deployment, worker), 0.0, None, stream, line),
+        None => info!(project, deployment, worker, stream, line, "app log"),
     }
 }
 

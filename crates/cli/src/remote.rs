@@ -41,6 +41,7 @@ use crate::buildlog::{self, BuildLog, Mask, Stream};
 use crate::deploy::{self, Ctx, check_project, hosts_for, log};
 use crate::git;
 use crate::package::TempDir;
+use crate::place;
 use crate::progress::{self, Progress};
 use crate::publish::{self, Destination, Files};
 use crate::report::{self, Echo, Endpoint, Line, Report};
@@ -61,6 +62,8 @@ pub const END_FILE: &str = "end.json";
 pub const JOBS_DIR_ENV: &str = "FORKRAIL_BUILDER_JOBS_DIR";
 /// How often `follow` looks for new lines and for the deployment's end.
 const FOLLOW_EVERY: Duration = Duration::from_millis(700);
+/// And on a server, whose store is beside it.
+const FOLLOW_EVERY_HERE: Duration = Duration::from_millis(150);
 
 /// What the builder is invoked with. The URLs reach only this build's own objects, for `URL_TTL`;
 /// the key writes only this deployment's log, and only while it builds.
@@ -327,6 +330,8 @@ pub const MAX_UPLOAD_ZIP_BYTES: u64 = 1 << 30;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadUrl {
     pub exists: bool,
+    /// On a server of one's own a path alone, at the dashboard's address: its store is reached
+    /// through the router.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// To send with the PUT, as given.
@@ -350,7 +355,14 @@ pub async fn upload_url(ctx: &Ctx, project: &str, sha256: &str, bytes: u64) -> R
     }
     let kms = ctx.env_key(&ctx.install.home_region).await?;
     let (url, headers) = ctx.store.presign_put_sealed(&key, UPLOAD_URL_TTL, &kms, sha256, bytes).await?;
+    let url = if crate::place::on_server() { at_the_dashboard(&url)? } else { url };
     Ok(UploadUrl { exists: false, url: Some(url), headers })
+}
+
+/// Where the router takes what `url`, an address of a server's own store, was signed for.
+fn at_the_dashboard(url: &str) -> Result<String> {
+    let path = url.split_once("://").and_then(|(_, rest)| rest.split_once('/')).map(|(_, path)| path);
+    Ok(format!("{}{}", forkrail_common::boxes::UPLOADS_PATH, path.with_context(|| format!("{url:?} has no path"))?))
 }
 
 /// `forkrail deploy --remote`.
@@ -546,9 +558,22 @@ impl Reserved {
 /// or `forget` end it if that never happens.
 pub async fn reserve(ctx: &Ctx, r: Reserve) -> Result<Reserved> {
     check_project(&r.project)?;
-    let dest = Destination::read(ctx, &r.project, r.target, r.git.as_ref()).await?;
+    let mut dest = Destination::read(ctx, &r.project, r.target, r.git.as_ref()).await?;
     // Chosen first, so the build knows its URL.
     let id = forkrail_common::random_hex(4);
+    if dest.settings.ports.is_some() {
+        // And the ports of its hosts, on a server that has no domain for them.
+        let base = &dest.settings.base_domain;
+        let branch = crate::system_env::build_branch_url(&r.project, base, r.target, r.via == Via::Git, r.git.as_ref());
+        let hosts: Vec<String> = hosts_for(&r.project, &id, base, true).into_iter().chain(branch).collect();
+        let routes = crate::edge::update_routes(ctx, |routes| {
+            let mut routes = routes.unwrap_or_default();
+            forkrail_common::ports::hold(&mut routes, &r.project, &hosts, crate::retention::now());
+            Ok(routes)
+        })
+        .await?;
+        dest.settings.ports = state::Ports::in_table(&routes);
+    }
     let how = Begin {
         via: r.via,
         deployer: r.deployer,
@@ -701,6 +726,27 @@ async fn job_for(ctx: &Ctx, project: &str, target: Target, dashboard: Option<&st
     })
 }
 
+/// `job` with new addresses, for a server's build that waited so long for its turn that its own may
+/// not last until it's done.
+pub async fn with_new_addresses(ctx: &Ctx, job: &Value) -> Result<Value> {
+    let old: Job = serde_json::from_value(job.clone()).context("not a build's job")?;
+    let rec = deploy::record(ctx, &old.id).await?;
+    let upload = rec.upload.as_ref().context("its source isn't recorded")?;
+    let source = stored_source(ctx, &old.project, &upload.value().sha256).await?.context("its source isn't kept any more")?;
+    let settings = ctx.store.settings().await?;
+    let new = job_for(ctx, &old.project, rec.target, settings.dashboard.as_deref(), &old.id, &old.key, &source).await?;
+    Ok(serde_json::to_value(Job { sent_ms: old.sent_ms, again: old.again, ..new })?)
+}
+
+/// The job of a server's build that is made again though its builder said how it ended: that word is
+/// taken back, before anyone acts on it (`buildcheck`).
+pub async fn once_more(ctx: &Ctx, job: &Value) -> Result<Value> {
+    let new = with_new_addresses(ctx, job).await?;
+    let text = |name: &str| job[name].as_str().unwrap_or_default();
+    ctx.store.delete(&build_key(text("project"), text("id"), END_FILE)).await?;
+    Ok(new)
+}
+
 /// No build for a paused project (spend protection: its budget or the install's is reached, or a
 /// person paused it): a build costs too, and the routers would serve nothing of it.
 async fn refuse_paused(ctx: &Ctx, project: &str) -> Result<()> {
@@ -735,6 +781,10 @@ const MAX_BUILDER_RUN_MS: u64 = 16 * 60 * 1000;
 /// builder can run, so a made-up notice can't claim a cost that pauses the install.
 async fn count_cost(ctx: &Ctx, run: &Run, builder: &str, recorded_ms: Option<u64>) {
     use forkrail_common::prices::{self, Meter};
+    // On a server of one's own a build costs nothing.
+    if place::on_server() {
+        return;
+    }
     let sent = run.sent_ms.max(recorded_ms.unwrap_or(0));
     let ms = run.ended_ms.unwrap_or_else(now_ms).saturating_sub(sent).min(MAX_BUILDER_RUN_MS);
     let (mb, x86) = match ctx.lambda.client.get_function_configuration().function_name(builder).send().await {
@@ -913,7 +963,7 @@ async fn end(ctx: &Ctx, run: &Run, answer: Result<Outcome, Unanswered<'_>>, by: 
     };
     if let Some(limit) = limit {
         note = Some(account_limit_note(limit));
-    } else if oom && rec.status_now().in_progress() && rec.builder.as_deref() == Some(BUILDER_FUNCTION) {
+    } else if oom && !place::on_server() && rec.status_now().in_progress() && rec.builder.as_deref() == Some(BUILDER_FUNCTION) {
         match again_large(ctx, run, &rec).await {
             Ok(done) => return Ok(done),
             Err(e) => note = Some(format!("building it again on the large builder failed: {e:#}")),
@@ -1041,7 +1091,9 @@ fn account_limit_note(limit: u32) -> String {
 
 /// What a build that ran out of memory with nowhere bigger to go can do.
 fn memory_advice(on_large: bool, note: Option<&str>) -> String {
-    let advice = if on_large {
+    let advice = if place::on_server() {
+        "give builds on this server more (FORKRAIL_BUILD_MEMORY_MB), add swap, or build it with `forkrail deploy --local` on a machine with more memory"
+    } else if on_large {
         "it ran out on the large builder too: build it with `forkrail deploy --local` on a machine with more memory, or give the large builder more (deploy/install/builder.yaml: LargeMemorySize, at most Lambda's 10,240 MB)"
     } else {
         "build it with `forkrail deploy --local` on a machine with more memory, or give the builder more (deploy/install/builder.yaml: MemorySize, at most Lambda's 10,240 MB)"
@@ -1052,6 +1104,8 @@ fn memory_advice(on_large: bool, note: Option<&str>) -> String {
     }
 }
 
+/// The end of a builder's line when it fetches a language that its machine hasn't, for a server.
+pub const FIRST_FETCH: &str = ", which isn't on this machine yet";
 /// What a build sent again on the large builder says first, its log going on after the first build's.
 pub(crate) const AGAIN: &str = "The build ran out of the builder's memory: building it again on the large builder, where this project's next builds start too";
 
@@ -1114,7 +1168,10 @@ async fn again_large(ctx: &Ctx, run: &Run, rec: &DeploymentRecord) -> Result<Str
 fn stopped(condition: &str, response: Option<&Value>, on_large: bool) -> String {
     let (kind, message) = error_of(response);
     if condition == "EventAgeExceeded" {
-        return "no builder was free for 30 minutes; try again, or build with --local".to_owned();
+        return match place::on_server() {
+            true => "it waited a day for its turn on this server; deploy it again".to_owned(),
+            false => "no builder was free for 30 minutes; try again, or build with --local".to_owned(),
+        };
     }
     if out_of_memory(response) {
         return match on_large {
@@ -1124,7 +1181,10 @@ fn stopped(condition: &str, response: Option<&Value>, on_large: bool) -> String 
         };
     }
     if kind.contains("Timedout") || message.contains("timed out") {
-        return format!("the builder stopped at Lambda's 15 minutes ({message}); build with --local for longer builds");
+        return match place::on_server() {
+            true => format!("the build took too long and was stopped ({message})"),
+            false => format!("the builder stopped at Lambda's 15 minutes ({message}); build with --local for longer builds"),
+        };
     }
     match (kind.is_empty(), message.is_empty()) {
         (true, true) => format!("the builder stopped without answering ({})", if condition.is_empty() { "no condition" } else { condition }),
@@ -1283,7 +1343,7 @@ async fn keep_whole_log(ctx: &Ctx, run: &Run, more: &[Line]) -> Option<String> {
     match joined.await {
         Ok(()) => Some(key),
         Err(e) => {
-            eprintln!("warning: deployment {}'s log couldn't be kept whole in S3: {e:#}", run.id);
+            eprintln!("warning: deployment {}'s log couldn't be kept whole: {e:#}", run.id);
             None
         }
     }
@@ -1356,6 +1416,22 @@ struct Row {
     text: String,
 }
 
+/// The whole log of deployment `id`, as the analytics store has it.
+pub async fn stored_lines(ctx: &Ctx, id: &str) -> Result<Vec<report::Line>> {
+    let analytics = Analytics::connect(ctx).await?;
+    let mut lines: Vec<report::Line> = Vec::new();
+    loop {
+        let after = lines.last().map_or(0, |l| l.seq);
+        let sql = "SELECT seq, toUnixTimestamp64Milli(time) AS t, stream, text FROM build_logs \
+                   WHERE deployment = {id:String} AND seq > {after:UInt32} ORDER BY seq LIMIT 1 BY seq LIMIT 5000";
+        let rows = analytics.query::<report::Line>(sql, &[("id", id.to_owned()), ("after", after.to_string())]).await?;
+        if rows.is_empty() {
+            return Ok(lines);
+        }
+        lines.extend(rows);
+    }
+}
+
 /// Follow a remote build's log as it's written (from ClickHouse, as the dashboard reads it) into
 /// `progress`, until the deployment ends; how it ended. Ctrl-C stops the following, not the build.
 pub async fn follow(ctx: &Ctx, started: &Started, progress: &Progress) -> Result<DeploymentRecord> {
@@ -1398,11 +1474,13 @@ pub async fn follow(ctx: &Ctx, started: &Started, progress: &Progress) -> Result
         }
         let rec = deploy::record(ctx, id).await?;
         let status = rec.status_now();
+        progress.queued(status == Status::Queued);
         if !status.in_progress() {
             // Its last lines and its copy in S3 come a moment after the record says it ended.
             let since = *ended.get_or_insert_with(Instant::now);
-            let settled = rec.log.as_ref().is_some_and(|l| l.kept.is_some() || l.lines > 0) || status == Status::Canceled;
-            if (settled && since.elapsed() > Duration::from_secs(2)) || since.elapsed() > Duration::from_secs(20) {
+            let kept = rec.log.as_ref().is_some_and(|l| l.kept.is_some());
+            let settled = kept || rec.log.as_ref().is_some_and(|l| l.lines > 0) || status == Status::Canceled;
+            if kept && !live || (settled && since.elapsed() > Duration::from_secs(2)) || since.elapsed() > Duration::from_secs(20) {
                 let rec = deploy::record(ctx, id).await?;
                 if let Some(key) = rec.log.as_ref().and_then(|l| l.kept.clone())
                     && let Ok(Some(bytes)) = ctx.store.get_bytes(&key).await
@@ -1416,7 +1494,7 @@ pub async fn follow(ctx: &Ctx, started: &Started, progress: &Progress) -> Result
             }
         }
         tokio::select! {
-            _ = tokio::time::sleep(FOLLOW_EVERY) => {}
+            _ = tokio::time::sleep(if crate::place::on_server() { FOLLOW_EVERY_HERE } else { FOLLOW_EVERY }) => {}
             _ = &mut ctrl_c => {
                 progress.left(id);
                 return deploy::record(ctx, id).await;

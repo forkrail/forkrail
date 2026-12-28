@@ -50,6 +50,7 @@ pub const ANALYTICS_CERT_KEY: &str = "state/analytics/ca.pem";
 
 /// Secrets, as SSM SecureStrings in the home region.
 pub const CLICKHOUSE_READER_PARAM: &str = "/forkrail/clickhouse/reader";
+pub const CLICKHOUSE_BUILDLOG_PARAM: &str = "/forkrail/clickhouse/buildlog";
 pub const CLOUDFLARE_TOKEN_PARAM: &str = "/forkrail/cloudflare-api-token";
 /// The routers' shared key for the firewall's challenge passes: 32 random bytes as hex
 /// (SecureString), made by `test-env.sh push` if missing.
@@ -210,6 +211,8 @@ pub fn function_name(project: &str) -> String {
 /// The builder (deploy/install/builder.yaml): the Lambda function remote builds run in, and the
 /// SNS topic Lambda reports each build's end to, which the control function listens on.
 pub const BUILDER_FUNCTION: &str = "forkrail-builder";
+/// On a server of one's own, what only it has is asked of this one: its backups (crates/server).
+pub const SERVER_FUNCTION: &str = "forkrail-server";
 /// The builder with more memory (builder.yaml `LargeMemorySize`): a build that ran out of the
 /// builder's memory is sent to it once, and its project's builds start there from then on.
 pub const BUILDER_LARGE_FUNCTION: &str = "forkrail-builder-large";
@@ -217,6 +220,8 @@ pub const BUILDER_LARGE_FUNCTION: &str = "forkrail-builder-large";
 /// that takes them from it: to the team's webhooks, its members' notifications and their email
 /// (deploy/install/notify.yaml, deploy/notify).
 pub const EVENTS_QUEUE: &str = "forkrail-events";
+/// The queue of projects to pause for their spending (deploy/install/control.yaml).
+pub const SPEND_QUEUE: &str = "forkrail-spend";
 pub const NOTIFY_FUNCTION: &str = "forkrail-notify";
 pub const BUILDS_TOPIC: &str = "forkrail-builds";
 

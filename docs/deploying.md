@@ -325,6 +325,10 @@ forkrail schedules enable my-api --all
 
 The dashboard's Schedules page does the same, with each schedule's runs, and the logs page filters by schedule. Anyone on the team sees them; members and owners run and change them.
 
+### Programs that always run
+
+Workers, bots and consumers that no request starts (`daemons` in `vercel.json`) run where Forkrail is on a server of your own: [how](server.md#programs-that-always-run). On AWS a deploy that has them is refused, since Lambda runs an app only while it answers requests: use a queue's consumer or a schedule there.
+
 ### Queues and workflows
 
 Apps that use Vercel Queues (`@vercel/queue`) or the Workflow SDK (`workflow` 4 and later) run as they are, with no keys and no settings. The install keeps the messages and the runs in your AWS account (its `queues` stack: a queue, a bucket for big messages, two DynamoDB tables and an EventBridge Scheduler group), and the routers deliver each message to the deployment that sent it.

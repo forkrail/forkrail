@@ -2,6 +2,7 @@
 //! may do what the install needs, the region, the account's limits, the domain on Cloudflare, and
 //! whether forkrail is in the account already. Every check reads; none writes.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use aws_config::SdkConfig;
@@ -21,7 +22,7 @@ pub enum Verdict {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     pub verdict: Verdict,
     pub detail: String,
     pub fix: Option<String>,
@@ -30,13 +31,13 @@ pub struct Check {
 
 impl Check {
     fn pass(name: &'static str, detail: impl Into<String>) -> Self {
-        Check { name, verdict: Verdict::Pass, detail: detail.into(), fix: None, link: None }
+        Check { name: name.into(), verdict: Verdict::Pass, detail: detail.into(), fix: None, link: None }
     }
     fn warn(name: &'static str, detail: impl Into<String>, fix: impl Into<String>, link: Option<String>) -> Self {
-        Check { name, verdict: Verdict::Warn, detail: detail.into(), fix: Some(fix.into()), link }
+        Check { name: name.into(), verdict: Verdict::Warn, detail: detail.into(), fix: Some(fix.into()), link }
     }
     fn fail(name: &'static str, detail: impl Into<String>, fix: impl Into<String>, link: Option<String>) -> Self {
-        Check { name, verdict: Verdict::Fail, detail: detail.into(), fix: Some(fix.into()), link }
+        Check { name: name.into(), verdict: Verdict::Fail, detail: detail.into(), fix: Some(fix.into()), link }
     }
 }
 

@@ -188,6 +188,7 @@ class Live:
         self.domain, self.prefix, self.words, self.aws_words = args.domain, args.prefix, shlex.split(args.cli), shlex.split(args.aws)
         self.one, self.two = f"{args.prefix}one", f"{args.prefix}two"
         self.dir = args.dir
+        self.server = args.server
         self.key = open(os.path.join(self.dir, "key")).read().strip()
         self.state_file = os.path.join(self.dir, "state.json")
         self.state = json.load(open(self.state_file)) if os.path.exists(self.state_file) else {}
@@ -332,7 +333,7 @@ def options(live, checks):
     checks.ok("options: a failed delivery comes again, with count 2", [g["count"] for g in got] == [1, 2], str([g["count"] for g in got]))
     checks.ok("options: an idempotency key sends once", same[0].get("messageId") and same[0] == same[1] and len(live.seen(c)) == 1, str(same)[:160])
     checks.ok("options: a batch of 3 arrives", isinstance(batch, list) and len(live.seen(d)) == 3, str(batch)[:160])
-    big = eventually(lambda: [x for x in live.kept.values() if live.seen(d) and x["topic"] == "orders-big"], 15) or []
+    big = eventually(lambda: live.seen(d) and [x for x in live.kept.values() if x["topic"] == "orders-big"], 15) or []
     checks.ok("options: a 300 KB message arrives whole", whole.get("messageId") in [x["message"] for x in big] and max(x["bytes"] for x in big) > 300_000, str(whole)[:120])
 
 
@@ -553,6 +554,10 @@ def rights(live, checks):
 CHECKS = {f.__name__: f for f in (long, deliver, options, turns, gave_up, private, isolation, runs, paused, rights)}
 
 
+SERVER = "the install is a server of one's own: leaves out what asks AWS itself"
+AWS_ALONE = {"rights"}
+
+
 def run_checks(live, names):
     checks = Checks()
     for name in names:
@@ -648,6 +653,10 @@ def deploy(live):
     # A preview needs its project first, and is open to this script.
     live.cli("protection", "set", live.one, "--scope", "off")
     ids["preview"] = deployment_of(live.cli("deploy", app, "--project", live.one)[1], live.one)
+    if live.server:
+        # `seen` asks every copy of the app only where each takes a few requests; a server's takes them all.
+        for name in (live.one, live.two):
+            live.cli("project", name, "--copies", "1")
     live.save(deployments=ids)
     print(json.dumps(ids))
     return 0
@@ -669,7 +678,11 @@ def main():
     p.add_argument("--cli", default="forkrail --aws")
     p.add_argument("--aws", default="aws")
     p.add_argument("--only", default="")
+    p.add_argument("--server", action="store_true", help=SERVER)
     args = p.parse_args()
+    if args.server and args.aws == "aws":
+        # Else what looks into the install would ask whichever AWS account this computer is signed in to.
+        p.error("--server needs --aws too: a command that runs the AWS CLI with the server's own store as its AWS_ENDPOINT_URL")
     if args.what == "write":
         return write(args.dir)
     if not args.domain:
@@ -677,7 +690,7 @@ def main():
     live = Live(args)
     if args.what == "check":
         only = [n for n in args.only.split(",") if n]
-        return run_checks(live, [n for n in CHECKS if not only or n in only])
+        return run_checks(live, [n for n in CHECKS if (not only or n in only) and not (args.server and n in AWS_ALONE)])
     return {"deploy": deploy, "late": late, "forget": forget}[args.what](live)
 
 

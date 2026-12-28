@@ -246,11 +246,14 @@ impl Workflows {
         }
         let table = var("FORKRAIL_WORKFLOW_TABLE")?;
         use aws_config::{BehaviorVersion, Region};
-        let config = aws_config::defaults(BehaviorVersion::latest())
-            .region(Region::new(var("FORKRAIL_WORKFLOW_REGION").unwrap_or_else(|| region.to_owned())))
-            .timeout_config(aws_config::timeout::TimeoutConfig::builder().connect_timeout(Duration::from_secs(5)).operation_timeout(Duration::from_secs(20)).build())
-            .load()
-            .await;
+        // A server of one's own is in no region (`region` is empty): the SDK then takes AWS_REGION.
+        let region = var("FORKRAIL_WORKFLOW_REGION").or_else(|| Some(region.to_owned()).filter(|r| !r.is_empty()));
+        let mut loader = aws_config::defaults(BehaviorVersion::latest())
+            .timeout_config(aws_config::timeout::TimeoutConfig::builder().connect_timeout(Duration::from_secs(5)).operation_timeout(Duration::from_secs(20)).build());
+        if let Some(region) = region {
+            loader = loader.region(Region::new(region));
+        }
+        let config = loader.load().await;
         Some(Store::Aws(Box::new(AwsStore { dynamodb: aws_sdk_dynamodb::Client::new(&config), table })))
     }
 

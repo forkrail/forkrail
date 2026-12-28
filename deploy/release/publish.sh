@@ -3,7 +3,8 @@
 # v<version>: the release folder deploy/aws/bundle.sh made, as one tar file that `forkrail
 # install` downloads for its own version (crates/cli/src/install/download.rs); the CLI for macOS
 # and Linux, which install.sh fetches, and for Windows, which install.ps1 fetches; and the two
-# scripts themselves. Each file has a .sha256 beside it.
+# scripts themselves; and the files servers install forkrail from, with their script. Each file has a
+# .sha256 beside it.
 # REPO is also where forkrail's source is published, so its README is this repository's README.md.
 # GitHub serves the downloads, so a release costs nothing to host.
 #
@@ -14,6 +15,11 @@
 #   deploy/release/publish.sh DIR --pack     only the release file, its .sha256 (signed, with
 #                                            FORKRAIL_RELEASE_SIGNING_KEY) and forkrail-latest.json, in
 #                                            DIR.out: a release to try upgrades with from a bucket
+#
+# Everything but --pack and --windows takes the servers' files from DIR.server, which
+# deploy/release/server.sh made from the same commit. The packs that servers' builds fetch are a
+# release of their own, `tools`, whose files are named by what's in them: those that aren't there yet
+# are added first.
 #
 # Only the files manifest.json names are packed, and the dashboard's build is checked first: no
 # source (bundle.sh builds it without), no source maps or .env files, nothing that looks like a key.
@@ -96,6 +102,31 @@ if [ "$DRY" != --dry-run ]; then
   own_key="$(grep -v '^#' "$ROOT/deploy/release/release-key.pub" | grep -m1 . | tr -d '[:space:]')"
   dir_key="$(sed -n 's/^ *"release_key": "\([^"]*\)".*/\1/p' "$DIR/manifest.json")"
   [ -n "$own_key" ] && [ "$dir_key" = "$own_key" ] || die "$DIR was built to trust another release key ($dir_key), not deploy/release/release-key.pub's: make it again with bundle.sh, without FORKRAIL_RELEASE_KEY"
+fi
+SERVER="$DIR.server"
+SERVER_ARCHS="x86_64 aarch64"
+if [ -z "$ONLY" ]; then
+  said() { sed -n "s/^ *\"$2\": \"\([^\"]*\)\".*/\1/p" "$1"; }
+  how="make them with deploy/release/server.sh WEB_DIR $SERVER"
+  [ -f "$SERVER/server.json" ] || die "$SERVER has no files for servers: $how"
+  for what in version commit release_key; do
+    [ "$(said "$SERVER/server.json" "$what")" = "$(said "$DIR/manifest.json" "$what")" ] || die "$SERVER isn't of the same $what as $DIR: $how"
+  done
+  for arch in $SERVER_ARCHS; do
+    file="forkrail-server-linux-$arch.tar.gz"
+    # Its .sha256 names it with the version (deploy/server/pack.sh), which is what gets signed.
+    [ "$(cat "$SERVER/$file.sha256" 2>/dev/null)" = "$(shasum -a 256 "$SERVER/$file" | cut -d' ' -f1)  forkrail-server-$version-linux-$arch.tar.gz" ] || die "$SERVER/$file isn't what its .sha256 says: $how"
+    # Every pack it names is there, as it was made.
+    python3 - "$SERVER/tools/tools-$arch.json" <<'PY' || die "$SERVER/tools isn't what $file fetches from: $how"
+import hashlib, json, os, sys
+folder = os.path.dirname(sys.argv[1])
+for pack in json.load(open(sys.argv[1]))["packs"].values():
+    with open(f"{folder}/{pack['file']}", "rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != pack["sha256"]:
+            sys.exit(f"{pack['file']} isn't what tools-*.json says")
+PY
+    tar -xzOf "$SERVER/$file" ./tools.json | cmp -s - "$SERVER/tools/tools-$arch.json" || die "$SERVER/$file names other packs than $SERVER/tools has: $how"
+  done
 fi
 min_cli="$(sed -n 's/^ *"min_cli": "\([^"]*\)".*/\1/p' "$ROOT/deploy/release/release.json")"
 printf '%s\n%s\n' "$min_cli" "$version" | sort -C -V || [ "$min_cli" = "$version" ] || die "deploy/release/release.json's min_cli ($min_cli) is newer than this version ($version)"
@@ -210,20 +241,30 @@ for script in $scripts; do
   cp "$ROOT/deploy/release/$script" "$OUT/$script"
   sum "$OUT/$script"
 done
+if [ -z "$ONLY" ]; then
+  for arch in $SERVER_ARCHS; do cp "$SERVER/forkrail-server-linux-$arch.tar.gz" "$SERVER/forkrail-server-linux-$arch.tar.gz.sha256" "$OUT/"; done
+  ! LC_ALL=C grep -n '[^[:print:][:space:]]' "$ROOT/deploy/server/install.sh" || die "deploy/server/install.sh has non-ASCII characters"
+  cp "$ROOT/deploy/server/install.sh" "$OUT/server-install.sh"
+  sum "$OUT/server-install.sh"
+fi
 [ "$ONLY" = windows ] || cp "$DIR/LICENSE" "$DIR/NOTICE" "$DIR/THIRD-PARTY-NOTICES.txt" "$OUT/"
 
 if [ "$ONLY" != windows ]; then
   # What an install's daily look for a new release reads (crates/cli/src/install/upgrade.rs `Latest`).
-  python3 - "$ROOT/deploy/release/release.json" "$version" > "$OUT/forkrail-latest.json" <<'PY'
-import json, sys
+  python3 - "$ROOT/deploy/release/release.json" "$version" "$OUT" > "$OUT/forkrail-latest.json" <<'PY'
+import glob, json, sys
 about = json.load(open(sys.argv[1]))
-print(json.dumps({"version": sys.argv[2], "notes": about.get("notes", []), "monthly_usd": about.get("monthly_usd", 0), "min_cli": about.get("min_cli", sys.argv[2])}, indent=2))
+servers = bool(glob.glob(sys.argv[3] + "/forkrail-server-linux-*.tar.gz"))
+print(json.dumps({"version": sys.argv[2], "notes": about.get("notes", []), "monthly_usd": about.get("monthly_usd", 0), "min_cli": about.get("min_cli", sys.argv[2]), "servers": servers}, indent=2))
 PY
   # Signed by this machine's own CLI, which refuses a key that isn't the one it was built with.
   signer="$ROOT/target/$(rustc -vV | sed -n 's/^host: //p')/release/forkrail"
   if [ -f "$SIGNING_KEY" ]; then
     [ -x "$signer" ] || die "no CLI for this machine at $signer to sign the release with"
-    "$signer" release-key sign --key "$SIGNING_KEY" "$OUT/forkrail-release-$version.tar.sha256"
+    for signed in "$OUT/forkrail-release-$version.tar.sha256" "$OUT"/forkrail-server-linux-*.tar.gz.sha256; do
+      # --pack has none for servers.
+      [ ! -f "$signed" ] || "$signer" release-key sign --key "$SIGNING_KEY" "$signed"
+    done
   else
     log "dry run without FORKRAIL_RELEASE_SIGNING_KEY: the release isn't signed"
   fi
@@ -246,9 +287,22 @@ or on Windows, in PowerShell:
 
     irm https://forkrail.com/install.ps1 | iex
 
-then run \`forkrail install\`. On a Mac you can use the app instead: https://forkrail.com/download/mac (Forkrail.dmg). forkrail is open source under the Apache License 2.0.
+then run \`forkrail install\`, which puts forkrail in your AWS account. To run it on a server of your own instead, without AWS (Debian 12 or newer, Ubuntu 24.04 or newer), run there:
+
+    curl -fsSL https://forkrail.com/server | sudo sh
+
+On a Mac you can use the app instead: https://forkrail.com/download/mac (Forkrail.dmg). forkrail is open source under the Apache License 2.0.
 
 Already installed? Upgrade from the dashboard (Settings > Updates), or update the CLI as above and run \`forkrail upgrade\`."
+if [ -z "$ONLY" ]; then
+  # Before the release that names them. Never the newest release, which the downloads' addresses mean.
+  gh release view tools --repo "$REPO" >/dev/null 2>&1 ||
+    gh release create tools --repo "$REPO" --latest=false --title "Tools for servers" --notes "What forkrail on a server of your own fetches when a build or a database first needs it: languages, compilers and Postgres, as their makers publish them. Each file has its licences inside. Servers fetch these themselves, checked against the SHA-256 their release names."
+  there="$(gh release view tools --repo "$REPO" --json assets --jq '.assets[].name')"
+  for pack in "$SERVER"/tools/*.tar.gz; do
+    grep -qxF "$(basename "$pack")" <<< "$there" || { log "adding $(basename "$pack") to the tools"; gh release upload tools --repo "$REPO" "$pack"; }
+  done
+fi
 if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
   log "updating the release $tag in $REPO"
   gh release upload "$tag" --repo "$REPO" --clobber "$OUT"/*

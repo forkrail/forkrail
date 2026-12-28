@@ -596,9 +596,17 @@ impl Statics {
         }
     }
 
+    /// Write an object as `stored` reads it.
+    pub async fn keep(&self, key: &str, content_type: &str, bytes: Bytes, meta: HashMap<String, String>) -> Result<(), String> {
+        let Source::S3 { client, bucket } = &self.source else { return Err("only to a bucket".into()) };
+        crate::spend::ledger().s3(forkrail_common::prices::Meter::S3Put);
+        let sent = client.put_object().bucket(bucket).key(key).content_type(content_type).set_metadata(Some(meta)).body(bytes.into()).send().await;
+        sent.map(drop).map_err(|e| aws_sdk_s3::error::DisplayErrorContext(&e).to_string())
+    }
+
     /// The object at `key`, if it's no more than `max` bytes: read whole into memory, so a larger
     /// one is refused before it's read.
-    async fn fetch(&self, key: &str, max: u64) -> Result<Bytes, String> {
+    pub async fn fetch(&self, key: &str, max: u64) -> Result<Bytes, String> {
         let too_large = |size: u64| format!("{size} bytes, more than the {max} this may be");
         match &self.source {
             Source::S3 { client, bucket } => {

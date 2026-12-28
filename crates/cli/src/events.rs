@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use forkrail_common::routes::private_base;
+
 use crate::deploy::Ctx;
-use crate::state::{DeploymentRecord, Settings, Target, now_ms};
+use crate::state::{DeploymentRecord, Ports, Settings, Target, now_ms};
 
 pub const DEPLOYMENT_CREATED: &str = "deployment.created";
 pub const DEPLOYMENT_SUCCEEDED: &str = "deployment.succeeded";
@@ -64,7 +66,7 @@ pub fn deployment_payload(rec: &DeploymentRecord, settings: &Settings) -> Value 
         "deployment": {
             "id": rec.id,
             "name": rec.project,
-            "url": rec.hosts.first(),
+            "url": address(rec, settings),
             "meta": meta,
             "via": rec.via,
             "deployer": rec.deployer,
@@ -82,6 +84,13 @@ pub fn deployment_payload(rec: &DeploymentRecord, settings: &Settings) -> Value 
     })
 }
 
+/// Where a deployment answers. On a server without a domain that's a port, which it has once it's
+/// published: until then nothing, not a name that only the server itself knows.
+fn address(rec: &DeploymentRecord, settings: &Settings) -> Option<String> {
+    let at = Ports::reached(settings.ports.as_ref(), rec.hosts.first()?);
+    (!private_base(&at)).then_some(at)
+}
+
 /// The install's settings, for links: read at most once a minute, since a deploy sends several.
 static SETTINGS: Mutex<Option<(Instant, Settings)>> = Mutex::new(None);
 const SETTINGS_FOR: Duration = Duration::from_secs(60);
@@ -96,6 +105,8 @@ pub async fn deployment(ctx: &Ctx, kind: &str, rec: &DeploymentRecord) {
         return;
     }
     let kept = SETTINGS.lock().unwrap().as_ref().filter(|(at, _)| at.elapsed() < SETTINGS_FOR).map(|(_, s)| s.clone());
+    // It may have got its port since.
+    let kept = kept.filter(|s| s.ports.is_none() || address(rec, s).is_some());
     let settings = match kept {
         Some(s) => s,
         None => match ctx.store.settings().await {
@@ -114,10 +125,19 @@ pub async fn deployment(ctx: &Ctx, kind: &str, rec: &DeploymentRecord) {
 
 /// Send an event with this payload to the install's queue: best effort.
 pub async fn emit(ctx: &Ctx, kind: &str, payload: Value) {
+    emit_as(ctx, None, kind, payload).await;
+}
+
+/// `emit`, under an id of its own: what's told again under the same one isn't told twice.
+pub async fn emit_as(ctx: &Ctx, id: Option<String>, kind: &str, payload: Value) {
     if quiet() {
         return;
     }
-    let body = envelope(kind, &ctx.install.home_region, payload).to_string();
+    let mut body = envelope(kind, &ctx.install.home_region, payload);
+    if let Some(id) = id {
+        body["id"] = id.into();
+    }
+    let body = body.to_string();
     let config = aws_sdk_sqs::config::Builder::from(&ctx.config).region(aws_config::Region::new(ctx.install.home_region.clone())).build();
     let sent = aws_sdk_sqs::Client::from_conf(config).send_message().queue_url(ctx.install.events_queue_url()).message_body(body).send().await;
     if let Err(e) = sent {
@@ -165,5 +185,13 @@ mod tests {
         rec.target = Target::Preview;
         let p = deployment_payload(&rec, &Settings::default());
         assert!(p["target"].is_null() && p["links"]["deployment"].is_null());
+        // On a server without a domain it's a port of the address, once it has one.
+        rec.hosts = vec!["shop-a1b2c3d4.forkrail.internal".into()];
+        let url = |of: &[(&str, u16)]| {
+            let ports = Ports { address: "203.0.113.7".into(), of: of.iter().map(|(host, port)| ((*host).to_owned(), *port)).collect() };
+            deployment_payload(&rec, &Settings { ports: Some(ports), ..Default::default() })["deployment"]["url"].clone()
+        };
+        assert_eq!(url(&[]), Value::Null);
+        assert_eq!(url(&[("shop-a1b2c3d4.forkrail.internal", 20_001)]), "203.0.113.7:20001");
     }
 }

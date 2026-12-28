@@ -3,6 +3,7 @@
 //! API (github.rs). One connection per request; a request that fails on the way, or that is
 //! answered 5xx or 429, is tried again a few times.
 
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -216,7 +217,19 @@ impl Http {
         Err(last.expect("tried"))
     }
 
-    async fn once(&self, method: Method, url: &str, body: Option<Bytes>, headers: &[(&str, &str)]) -> Result<Response<Incoming>> {
+    /// The encrypted end of a connection to `host`, whose certificate must be its own.
+    pub async fn secure(&self, host: &str, tcp: TcpStream) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let name = ServerName::try_from(host.to_owned()).with_context(|| format!("not a host's name: {host}"))?;
+        self.connector.connect(name, tcp).await.with_context(|| format!("TLS with {host}"))
+    }
+
+    /// One request, once, whatever it answers: its body comes as it's read.
+    pub async fn once(&self, method: Method, url: &str, body: Option<Bytes>, headers: &[(&str, &str)]) -> Result<Response<Incoming>> {
+        self.once_at(None, method, url, body, headers).await
+    }
+
+    /// `once`, of the machine at `at` whatever address the URL's host has.
+    pub async fn once_at(&self, at: Option<SocketAddr>, method: Method, url: &str, body: Option<Bytes>, headers: &[(&str, &str)]) -> Result<Response<Incoming>> {
         let uri: hyper::Uri = url.parse().context("not a URL")?;
         let https = match uri.scheme_str() {
             Some("https") => true,
@@ -230,12 +243,21 @@ impl Http {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
-            .header(HOST, authority)
             .header(USER_AGENT, concat!("forkrail/", env!("CARGO_PKG_VERSION")));
+        // One of the caller's own is for a server that's asked by its address.
+        if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("host")) {
+            request = request.header(HOST, authority);
+        }
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
+        let connect = async {
+            match at {
+                Some(at) => TcpStream::connect(at).await,
+                None => TcpStream::connect((host.as_str(), port)).await,
+            }
+        };
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
             .context("connecting timed out")?
             .with_context(|| format!("connecting to {host}:{port}"))?;

@@ -198,10 +198,10 @@ pub fn node_version(dir: &Path) -> Result<Version> {
     match NODE_MAJORS.iter().find(|major| sets.iter().any(|set| set.overlaps(**major))) {
         Some(major) => {
             let warning = (range.trim().split('.').count() == 3 && range.trim().chars().all(|c| c.is_ascii_digit() || c == '.'))
-                .then(|| format!("{from} names a whole version: Lambda runs the newest {major}.x"));
+                .then(|| format!("{from} names a whole version: the app runs on the newest {major}.x"));
             Ok(node(*major, Some(from), warning))
         }
-        None if sets.iter().any(|set| set.overlaps(26)) => bail!("{from}: Node 26 is still a preview on Lambda; use 24.x or 22.x"),
+        None if sets.iter().any(|set| set.overlaps(26)) => bail!("{from}: Node 26 isn't offered yet; use 24.x or 22.x"),
         None => bail!("{from} takes none of the Node versions offered ({}): Node 20 and older are past their end of life", NODE_MAJORS.map(|m| format!("{m}.x")).join(", ")),
     }
 }
@@ -404,7 +404,7 @@ mod tests {
         }
         assert!(node("20.x").unwrap_err().to_string().contains("end of life"));
         assert!(node("18").is_err());
-        assert!(node("26.x").unwrap_err().to_string().contains("preview"));
+        assert!(node("26.x").unwrap_err().to_string().contains("isn't offered yet"));
         assert!(node("not a range ^^").is_err());
     }
 

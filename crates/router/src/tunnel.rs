@@ -44,6 +44,8 @@ const EGRESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// in a round trip of up to 250 ms rather than 1.
 const STREAM_WINDOW: u32 = 256 << 10;
 const FAR_STREAM_WINDOW: u32 = 1 << 20;
+/// The same between the router and an app on this very server.
+const HERE_STREAM_WINDOW: u32 = 64 << 10;
 /// All of a tunnel's together: more than its streams' own allow, since half of it is what h2 takes
 /// of small frames unread, each counted as 256 bytes (`forkrail_common::gather`).
 const CONNECTION_WINDOW: u32 = 64 << 20;
@@ -165,8 +167,14 @@ type TunnelStream = tokio_rustls::server::TlsStream<TcpStream>;
 /// reading leaves a response's unread, so every request a worker takes at once (at most 50,
 /// `max_inflight`) has room for its own, and the rest is for its WebSockets (`proxy/socket.rs`).
 /// Before 2026-12-25 one had hyper's 2 MB of 16, and eight stopped downloads froze their instance.
-fn windows(far: bool) -> (u32, u32) {
-    (if far { FAR_STREAM_WINDOW } else { STREAM_WINDOW }, CONNECTION_WINDOW)
+/// On a server of one's own a copy of the app takes a thousand, over no distance at all.
+fn windows(far: bool, on_server: bool) -> (u32, u32) {
+    let of_one = match (on_server, far) {
+        (true, _) => HERE_STREAM_WINDOW,
+        (false, true) => FAR_STREAM_WINDOW,
+        (false, false) => STREAM_WINDOW,
+    };
+    (of_one, CONNECTION_WINDOW)
 }
 
 async fn worker(mut stream: TunnelStream, preface: Preface, accepted_at: Instant, registry: &Registry) -> Result<(), BoxError> {
@@ -183,7 +191,7 @@ async fn worker(mut stream: TunnelStream, preface: Preface, accepted_at: Instant
     // open, dropping hyper's would send nothing.
     let kill = wire::hold(stream.get_ref().0);
     let region = &pool.config().region;
-    let (of_one, of_all) = windows(!region.is_empty() && *region != registry.here());
+    let (of_one, of_all) = windows(!region.is_empty() && *region != registry.here(), pool.config().on_server);
     // Roles flip here: the worker dialed us, but we are the HTTP/2 client.
     let (sender, conn) = http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
@@ -279,9 +287,9 @@ mod tests {
 
     #[test]
     fn every_request_of_a_worker_may_be_left_unread() {
-        for far in [false, true] {
-            let (of_one, of_all) = windows(far);
-            assert!(50 * of_one <= of_all - of_all / 8, "and an eighth for its sockets");
+        for (far, on_server, requests) in [(false, false, 50), (true, false, 50), (false, true, 800)] {
+            let (of_one, of_all) = windows(far, on_server);
+            assert!(requests * of_one <= of_all - of_all / 8, "and an eighth for its sockets");
         }
     }
 

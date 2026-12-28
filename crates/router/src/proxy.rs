@@ -50,6 +50,7 @@ use crate::statics::{Statics, Unreadable};
 /// The response cache's part of a request (`crate::cache`): what's served from it, and how a
 /// function's answer is kept.
 mod cached;
+mod elsewhere;
 mod middleware;
 mod nextjs;
 pub(crate) mod socket;
@@ -102,7 +103,7 @@ async fn run_for_router(proxy: Arc<Proxy>, request: Request<Incoming>) -> Respon
     log.host = normalize_host(&host);
     log.deployment = Some(deployment);
     log.project = target.project.clone();
-    log.region = target.region.clone();
+    log.region = ran_in(&target);
     log.method = head.method.clone();
     log.path = head.uri.path().to_owned();
     log.function = Some(FunctionLog::of(pool.config()));
@@ -115,6 +116,42 @@ async fn run_for_router(proxy: Arc<Proxy>, request: Request<Incoming>) -> Respon
     let (client, response) = oneshot::channel();
     tokio::spawn(exchange(head, body, pool, Version::HTTP_2, proxy, log, effects, client));
     response.await.unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "worker failed"))
+}
+
+/// One of the server's own apps, which no visitor reaches: `function`'s newest version, posted
+/// JSON (`images.rs`). Its requests have no line in the access log.
+pub fn own_app(proxy: Arc<Proxy>, function: &str, at_once: u32) -> crate::images::OwnApp {
+    let pool = proxy.registry.own_pool(function, at_once);
+    Box::new(move |json| Box::pin(ask_own(proxy.clone(), pool.clone(), json)))
+}
+
+/// One request to a server's own app (`own_app`): its answer's body, if that's a 200.
+async fn ask_own(proxy: Arc<Proxy>, pool: Arc<Pool>, json: Bytes) -> Result<Bytes, String> {
+    let name = pool.project().to_owned();
+    // With a scheme and a host: HTTP/2 to a worker doesn't take a bare path.
+    let uri = Uri::builder().scheme("http").authority(name.as_str()).path_and_query("/").build().map_err(|e| e.to_string())?;
+    let headers = HeaderMap::from_iter([(CONTENT_TYPE, HeaderValue::from_static("application/json")), (CONTENT_LENGTH, HeaderValue::from(json.len()))]);
+    let head = UpstreamHead { host: name.clone(), method: Method::POST, uri, headers, payload: 0 };
+    let mut log = AccessLog::spent();
+    log.written = false;
+    log.quiet = true;
+    log.request_id = forkrail_common::quick_id();
+    log.host = name.clone();
+    log.project = name;
+    log.method = Method::POST;
+    log.path = "/".to_owned();
+    log.function = Some(FunctionLog::of(pool.config()));
+    log.started = Instant::now();
+    log.bytes_in = Some(json.len() as u64);
+    pool.logs().begin(&log.request_id);
+    log.app_logs = Some(pool.logs().clone());
+    let (client, response) = oneshot::channel();
+    tokio::spawn(exchange(head, UpstreamBody::Buffered { bytes: json, _room: None }, pool, Version::HTTP_2, proxy, log, Effects::default(), client));
+    let response = response.await.map_err(|_| "its worker failed".to_owned())?;
+    if response.status() != StatusCode::OK {
+        return Err(format!("it answered {}", response.status()));
+    }
+    response.into_body().collect().await.map(|b| b.to_bytes()).map_err(|e| e.to_string())
 }
 
 /// What the worker measured and how its request ran, back on its answer for the router that sent
@@ -170,6 +207,11 @@ const MAX_LOGGED_ENCODING: usize = 64;
 /// How long a URL elsewhere that a rewrite sends to may take to start answering.
 const EXTERNAL_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long an app's other address may take to take a connection, and to answer when the app here has
+/// no limit of its own.
+const CONNECT_ELSEWHERE: Duration = Duration::from_secs(3);
+const MAX_WAIT_ELSEWHERE: Duration = Duration::from_secs(60);
+
 /// For URLs elsewhere that rewrites send to: public addresses only (`PublicResolver`).
 pub type External = Client<HttpsConnector<HttpConnector<PublicResolver>>, ProxyBody>;
 
@@ -207,6 +249,11 @@ pub struct Proxy {
     pub statics: Option<Arc<Statics>>,
     /// The client for rewrites to URLs elsewhere; `None` if it couldn't be built.
     pub external: Option<External>,
+    /// The client for the other addresses of apps on a server (`elsewhere.rs`): what doesn't take a
+    /// connection soon isn't waited for.
+    elsewhere: Option<External>,
+    /// A server's own public address, whose ports are its hosts' (`ports.rs`).
+    pub address: Option<std::net::IpAddr>,
     /// Where the issuer writes HTTP-01 key authorizations, which port 80 answers for custom
     /// domains; `None` answers none.
     pub challenges: Option<Challenges>,
@@ -282,13 +329,8 @@ impl Proxy {
     pub fn new(registry: Arc<Registry>, buffer_bytes: usize, buffer_total: usize, geo: Arc<Geo>, statics: Option<Arc<Statics>>) -> Self {
         let buffer_total = buffer_total.clamp(1, Semaphore::MAX_PERMITS).min(u32::MAX as usize);
         let buffered = Arc::new(Semaphore::new(buffer_total));
-        let external = match external_client() {
-            Ok(client) => Some(client),
-            Err(e) => {
-                warn!(error = %e, "no client for rewrites to other sites; they'll answer 502");
-                None
-            }
-        };
+        let client = |connect| external_client(connect).inspect_err(|e| warn!(error = %e, "no client for other sites; rewrites to them will answer 502")).ok();
+        let (external, elsewhere) = (client(None), client(Some(CONNECT_ELSEWHERE)));
         Self {
             registry,
             buffer_bytes,
@@ -298,6 +340,8 @@ impl Proxy {
             geo,
             statics,
             external,
+            elsewhere,
+            address: None,
             challenges: None,
             schedules: None,
             firewalls: Firewalls::new(),
@@ -369,6 +413,27 @@ pub async fn handle(mut req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketA
     Ok(response)
 }
 
+/// `handle` for a request on `port`, one host's own on a server without a domain (`ports.rs`).
+pub async fn handle_port(mut req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketAddr, port: u16) -> Result<Response<ResponseBody>, Infallible> {
+    let host = proxy.registry.port_host(port);
+    let Some(address) = proxy.address else { return Ok(error(StatusCode::NOT_FOUND, "")) };
+    if let Err(status) = crate::ports::enter(&mut req, address, port, host.as_deref()) {
+        return Ok(match status {
+            StatusCode::NOT_FOUND => coded(status, "NOT_FOUND", "Nothing is served on this port."),
+            _ => coded(StatusCode::MISDIRECTED_REQUEST, "MISDIRECTED_REQUEST", "The request names a host this port isn't for."),
+        });
+    }
+    let dashboards = host.and_then(|host| proxy.registry.project_of(&host)).is_some_and(|(project, _)| project == forkrail_common::install::DASHBOARD_PROJECT);
+    crate::ports::take_own(req.headers_mut(), port);
+    let mut response = handle(req, proxy, peer, Entry::Https).await?;
+    if response.extensions().get::<crate::ports::Own>().is_some() {
+        crate::ports::name_own(response.headers_mut(), port);
+    } else if !dashboards {
+        crate::ports::refuse_dashboards(response.headers_mut());
+    }
+    Ok(response)
+}
+
 /// A request's answer, compressed for a client that takes it.
 async fn compressed(mut req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketAddr, entry: Entry) -> Result<Response<ResponseBody>, Infallible> {
     // An answer the app sent as it is goes out compressed to a client that takes it, as Vercel's CDN
@@ -380,7 +445,7 @@ async fn compressed(mut req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketA
     // An app's cookies on the base domain or under it stay its host's (`own_host.rs`).
     let held = crate::own_host::held(&cookie_scope_host(&req, &proxy, peer, entry), proxy.registry.base_domain());
     if !accepts.any() {
-        let mut response = answer_request(req, proxy, peer, entry).await?;
+        let mut response = answered(req, proxy, peer, entry).await?;
         if held {
             crate::own_host::own_cookies(response.headers_mut());
         }
@@ -389,7 +454,7 @@ async fn compressed(mut req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketA
     let method = req.method().clone();
     let wire = Arc::new(crate::compress::Wire::default());
     req.extensions_mut().insert(wire.clone());
-    let mut response = answer_request(req, proxy, peer, entry).await?;
+    let mut response = answered(req, proxy, peer, entry).await?;
     if held {
         crate::own_host::own_cookies(response.headers_mut());
     }
@@ -408,6 +473,16 @@ fn cookie_scope_host<B>(req: &Request<B>, proxy: &Proxy, peer: SocketAddr, entry
         _ => None,
     };
     viewers.map_or_else(|| request_host(req), |host| normalize_host(&host))
+}
+
+/// `answer_request`, whose visitor also hears when a page is from here again (`elsewhere.rs`).
+async fn answered(req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketAddr, entry: Entry) -> Result<Response<ResponseBody>, Infallible> {
+    let was_away = elsewhere::was_away(&req);
+    let mut response = answer_request(req, proxy, peer, entry).await?;
+    if was_away {
+        elsewhere::is_here(&mut response);
+    }
+    Ok(response)
 }
 
 /// A client's request, answered as the app and the deployment's rules say.
@@ -475,6 +550,19 @@ async fn answer_request(
             response.headers_mut().remove(hyper::header::CONNECTION);
         }
         return Ok(response);
+    }
+    // A build on GitHub's machines, asking this server for its work.
+    // Or a source on its way to the server's store.
+    let (build, source) = (req.uri().path().starts_with(crate::builds::PATH), req.uri().path().starts_with(forkrail_common::boxes::UPLOADS_PATH));
+    if entry == Entry::Https && (build || source) {
+        let host = request_host(&req);
+        if crate::builds::is_the_dashboard(&proxy, &host) {
+            if source {
+                return Ok(crate::uploads::answer(req).await);
+            }
+            let visible = crate::builds::visible(&req, &host);
+            return Ok(crate::builds::answer(req, &visible).await);
+        }
     }
     // A function's call to its own project, with the visitor's headers copied (Astro's edge
     // middleware): from here on it is the visitor's, as on Vercel (`visitor.rs`).
@@ -569,7 +657,8 @@ async fn answer_request(
         log.location = proxy.geo.lookup(peer.ip().to_canonical());
         log.rule = Some("files".to_owned());
         log.bytes_in = Some(req.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0));
-        let (response, owner) = files.handle(req, &host, proxy.images.as_deref(), proxy.external.as_ref()).await;
+        let visible = crate::builds::visible(&req, &host);
+        let (response, owner) = files.handle(req, &visible, proxy.images.as_deref(), proxy.external.as_ref()).await;
         log.project = owner;
         log.bytes_out = response.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).or_else(|| response.body().size_hint().exact()).unwrap_or(0);
         return Ok(log.finish_now(response, "files"));
@@ -590,8 +679,9 @@ async fn answer_request(
     // A function's server `track` names its visitor's address (`insights.rs`), in a header taken
     // off below with every `x-vercel-*` a client sends.
     let tracked_for = server_tracked_for(&req);
+    let by_port = req.extensions().get::<crate::ports::Visible>().is_some().then(|| request_host(&req));
     let (mut head, body) = to_upstream(req, peer, &log.request_id, entry, &log.location, &proxy.registry.here());
-    log.host = normalize_host(&head.host);
+    log.host = by_port.clone().unwrap_or_else(|| normalize_host(&head.host));
     let host_scope = proxy.registry.project_of(&log.host);
     let host_project = host_scope.as_ref().map(|(project, _)| project.clone());
     // A paused project (spend protection, `budgets.rs`): nothing of it runs or is served, its
@@ -683,7 +773,7 @@ async fn answer_request(
     }
     log.deployment = target.deployment.clone();
     log.project = target.project.clone();
-    log.region = target.region.clone();
+    log.region = ran_in(&target);
     log.edge_on = proxy.edge_cache.keeps(&target.project);
     log.spend_begin();
     log.function = target.pool.as_ref().map(|pool| FunctionLog::of(pool.config()));
@@ -721,11 +811,16 @@ async fn answer_request(
     }
     if entry == Entry::Https
         && let Some(gate) = &target.protection
-        && let Err((response, outcome)) = guard(gate, &head, peer, &mut log)
+        && let Err((mut response, outcome)) = guard(gate, &head, peer, &mut log)
     {
+        response.extensions_mut().insert(crate::ports::Own);
         return Ok(log.finish_now(response, outcome));
     }
+    let page_from = crate::cache::cookie(&head.headers, crate::overflow::COOKIE).map(str::to_owned);
     protection::strip_cookies(&mut head.headers);
+    if by_port.is_some() && target.project != forkrail_common::install::DASHBOARD_PROJECT {
+        crate::ports::strip_dashboards(&mut head.headers);
+    }
     // Web Analytics' and Speed Insights' paths (`insights.rs`), before the deployment's own routes.
     if let Some(ask) = crate::insights::ask(&head.method, head.uri.path()) {
         return Ok(insights(&proxy, &target, &head, body, peer, ask, tracked_for, log).await);
@@ -734,6 +829,19 @@ async fn answer_request(
     // calls a middleware or speaks its protocol.
     head.headers.remove(forkrail_common::FUNCTION_HEADER);
     middleware::strip_client_headers(&mut head.headers);
+    let mut leave = elsewhere::leave(&proxy, &target, &mut head, &log, page_from, socket.is_some()).await;
+    if let Some(elsewhere::Leave::Now(away)) = &leave {
+        let deadline = tokio::time::Instant::now() + target.pool.as_ref().map_or(MAX_WAIT_ELSEWHERE, |pool| pool.max_duration());
+        // Only what's there can answer a form or an action of its page's.
+        if !(safe_to_repeat(&head) && body.is_end_stream()) {
+            return Ok(elsewhere::send(&proxy, away, body.boxed(), false, deadline, client_version, log).await.unwrap_or_else(|log| log.finish_now(error(StatusCode::BAD_GATEWAY, "the app's other address failed"), "overflow_failed")));
+        }
+        match elsewhere::send(&proxy, away, Full::new(Bytes::new()).map_err(|never| match never {}).boxed(), true, deadline, client_version, log).await {
+            Ok(response) => return Ok(response),
+            Err(stays) => log = stays,
+        }
+        leave = None;
+    }
     // A Next.js deployment: its config, and the headers its visitors may send it.
     let next = match &target.next {
         Some(next) => {
@@ -765,7 +873,7 @@ async fn answer_request(
         let mut routed = route(&proxy, &target, &head, guarded, &mut log).await;
         if let Routed::Middleware(pending) = routed {
             let incoming = body.take().expect("not read yet");
-            match middleware::run(&proxy, &target, &mut head, incoming, *pending, client_version, &mut log).await {
+            match middleware::run(&proxy, &target, &mut head, incoming, *pending, client_version, &mut leave, &mut log).await {
                 middleware::Ran::Answered(response) => return Ok(response),
                 middleware::Ran::Routed(next, upstream) => {
                     routed = next;
@@ -867,6 +975,7 @@ async fn answer_request(
         log.app_logs = Some(pool.logs().clone());
     }
 
+    effects.leave = leave;
     // The exchange with a worker runs in a task of its own, since hyper drops this handler when
     // the client leaves. A request no worker has yet goes with its client; one a worker has runs
     // on until the app answers (see `abandon`).
@@ -916,7 +1025,7 @@ async fn exchange(
                 log.queue += queued.elapsed();
                 return log.write("client_gone");
             }
-            acquired = tokio::time::timeout_at(deadline, pool.acquire(&route, &tried, alone)) => acquired,
+            acquired = tokio::time::timeout_at(deadline, pool.acquire_for(&log.client, &route, &tried, alone, elsewhere::Leave::may(effects.leave.as_ref(), &body))) => acquired,
         };
         log.queue += queued.elapsed();
         let lease = match acquired {
@@ -932,6 +1041,28 @@ async fn exchange(
                 log.worker = Some(crash.worker.clone());
                 let response = start_failed_response(&head.headers, &log.request_id);
                 return answer(client, log.finish_now(response, "app_failed"));
+            }
+            Ok(Err(Unavailable { elsewhere: true, .. })) if let Some(elsewhere::Leave::When(away)) = &effects.leave => {
+                let sent = elsewhere::send(&proxy, away, body.take().expect("read in full"), true, deadline, client_version, log);
+                match tokio::select! {
+                    biased;
+                    () = client.closed() => return,
+                    sent = sent => sent,
+                } {
+                    Ok(response) => return answer(client, response),
+                    // It stands in line here.
+                    Err(stays) => log = stays,
+                }
+                effects.leave = None;
+                continue;
+            }
+            Ok(Err(Unavailable { busy, elsewhere, retry_after, .. })) if busy || elsewhere => {
+                let response = busy_response(&head.headers, &log.request_id, retry_after);
+                return answer(client, log.finish_now(response, "busy"));
+            }
+            Ok(Err(unavailable)) if pool.config().on_server => {
+                let response = starting_response(&head.headers, &log.request_id, unavailable.retry_after);
+                return answer(client, log.finish_now(response, "unavailable"));
             }
             Ok(Err(unavailable)) => return answer(client, log.finish_now(service_unavailable(unavailable.retry_after), "unavailable")),
             Err(_) => return answer(client, log.finish_now(timed_out(), "timeout")),
@@ -956,6 +1087,7 @@ async fn exchange(
             warn!(request = %log.request_id, worker = %lease.worker.id, "max duration reached before the response started");
             return answer(client, log.finish_now(timed_out(), "timeout"));
         };
+        lease.answered();
         // Another attempt is only for a client still waiting.
         let retry = |log: &AccessLog, body: &UpstreamBody, client: &oneshot::Sender<_>| {
             log.attempts < MAX_ATTEMPTS && body.replayable() && safe_to_repeat(&head) && !client.is_closed() && pool.take_retry()
@@ -1683,6 +1815,14 @@ impl FunctionLog {
     }
 }
 
+/// Where a request for `target` runs, as its line says it.
+fn ran_in(target: &Target) -> String {
+    match &target.pool {
+        Some(pool) if pool.config().on_server => forkrail_common::busy::HERE.to_owned(),
+        _ => target.region.clone(),
+    }
+}
+
 impl AccessLog {
     fn new(req: &Request<Incoming>, peer: SocketAddr) -> Self {
         let agent = req.headers().get(hyper::header::USER_AGENT).map(|v| truncate(&String::from_utf8_lossy(v.as_bytes()), MAX_LOGGED_AGENT));
@@ -2296,7 +2436,7 @@ fn safe_to_repeat(head: &UpstreamHead) -> bool {
 /// Everything of the upstream request but its body, so it can be sent again.
 #[derive(Clone)]
 struct UpstreamHead {
-    /// The `Host` the client sent, as it sent it.
+    /// The `Host` the client sent, as it sent it: what the app is told it's asked for.
     host: String,
     method: Method,
     uri: Uri,
@@ -2319,13 +2459,15 @@ impl UpstreamHead {
 
 fn to_upstream(req: Request<Incoming>, peer: SocketAddr, request_id: &str, entry: Entry, location: &Location, region: &str) -> (UpstreamHead, Incoming) {
     let (mut parts, body) = req.into_parts();
+    // On a port of its own the request is routed by a name the visitor never sees (`ports.rs`).
+    let visible = parts.extensions.remove::<crate::ports::Visible>().map(|v| v.0.to_string());
     let host = parts
         .headers
         .get(HOST)
         .and_then(|h| h.to_str().ok())
         .map(str::to_owned)
-        .or_else(|| parts.uri.authority().map(|a| a.to_string()))
-        .unwrap_or_else(|| "localhost".to_owned());
+        .or_else(|| parts.uri.authority().map(|a| a.to_string()));
+    let host = visible.or(host).unwrap_or_else(|| "localhost".to_owned());
     // As the client sent it, before anything here is taken off or added.
     let payload = payload_head(parts.uri.path_and_query().map_or("/", |pq| pq.as_str()), &host, &parts.headers);
     strip_hop_by_hop(&mut parts.headers);
@@ -2474,9 +2616,10 @@ async fn acme_challenge<B>(req: &Request<B>, proxy: &Proxy) -> Option<Response<R
         return None;
     }
     let host = req.headers().get(HOST).and_then(|h| h.to_str().ok()).map(normalize_host).unwrap_or_default();
-    // Only the table's custom domains, and only tokens shaped like Let's Encrypt's: anything
-    // else costs no read.
-    let found = if crate::acme::valid_token(token) && proxy.registry.is_custom_domain(&host) { challenges.get(token).await } else { None };
+    // Only the table's custom domains and a server's own address, and only tokens shaped like
+    // Let's Encrypt's: anything else costs no read.
+    let ours = proxy.registry.is_custom_domain(&host) || crate::ports::is_address(&host, proxy.address);
+    let found = if crate::acme::valid_token(token) && ours { challenges.get(token).await } else { None };
     Some(match found {
         Some(body) => {
             info!(%host, token, "answered an HTTP challenge");
@@ -2528,6 +2671,14 @@ pub async fn port80<B>(req: Request<B>, proxy: Arc<Proxy>, peer: SocketAddr) -> 
             Decision::RateLimited { retry_after, .. } => return rate_limited(retry_after),
             _ => {}
         }
+    }
+    // The server's bare address, on a server without a domain: its dashboard's port.
+    if proxy.address.is_some_and(|address| host == address.to_string())
+        && let Some(dashboard) = proxy.registry.dashboard_port()
+    {
+        let mut response = error(StatusCode::TEMPORARY_REDIRECT, "");
+        response.headers_mut().insert(LOCATION, HeaderValue::from_str(&format!("https://{host}:{dashboard}/")).expect("an address and a port"));
+        return response;
     }
     redirect(&req)
 }
@@ -2960,6 +3111,8 @@ struct Effects {
     /// A Next.js page Next is asked to make again at once: the old copy, which goes out instead
     /// if Next's answer is a 5xx (`cached::nextjs::from_store`).
     stale: Option<Box<cached::StaleCopy>>,
+    /// On a server: where it goes when the app has no time for it.
+    leave: Option<elsewhere::Leave>,
 }
 
 /// A copy for another request the router makes on the same routing (Image Optimization fetching
@@ -2982,6 +3135,7 @@ impl Clone for Effects {
             for_router: self.for_router,
             run_alone: self.run_alone,
             stale: None,
+            leave: None,
         }
     }
 }
@@ -3730,8 +3884,9 @@ fn with_query(uri: &Uri, query: &str) -> Uri {
     }
 }
 
-fn external_client() -> Result<External, BoxError> {
+fn external_client(connect: Option<Duration>) -> Result<External, BoxError> {
     let mut http = HttpConnector::new_with_resolver(PublicResolver);
+    http.set_connect_timeout(connect);
     http.enforce_http(false);
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_provider_and_platform_verifier(rustls::crypto::ring::default_provider())?
@@ -3867,7 +4022,7 @@ async fn external(proxy: &Proxy, head: UpstreamHead, body: ProxyBody, url: &str,
     log.encoding = header_text(&parts.headers, CONTENT_ENCODING);
     log.ttfb = Some(started.elapsed());
     log.expected_out = parts.headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
-    Response::from_parts(parts, ExternalBody { upstream, log: Some(log) }.boxed())
+    Response::from_parts(parts, ExternalBody { upstream, log: Some(log), outcome: "external", _going: None }.boxed())
 }
 
 /// The answer from a URL elsewhere, passed on as it arrives. Writes the access log line when it
@@ -3875,6 +4030,9 @@ async fn external(proxy: &Proxy, head: UpstreamHead, body: ProxyBody, url: &str,
 struct ExternalBody {
     upstream: Incoming,
     log: Option<AccessLog>,
+    /// What the log says once it's all there.
+    outcome: &'static str,
+    _going: Option<crate::overflow::Going>,
 }
 
 impl Body for ExternalBody {
@@ -3898,7 +4056,7 @@ impl Body for ExternalBody {
             }
             None => {
                 if let Some(log) = this.log.take() {
-                    log.write("external");
+                    log.write(this.outcome);
                 }
                 Poll::Ready(None)
             }
@@ -3918,7 +4076,7 @@ impl Drop for ExternalBody {
     fn drop(&mut self) {
         if let Some(log) = self.log.take() {
             let complete = log.expected_out == Some(log.bytes_out);
-            log.write(if complete { "external" } else { "client_gone" });
+            log.write(if complete { self.outcome } else { "client_gone" });
         }
     }
 }
@@ -3977,6 +4135,22 @@ fn error_page(request: &HeaderMap, request_id: &str, status: StatusCode, code: &
         *response.body_mut() = Full::new(Bytes::from(page)).map_err(|never| match never {}).boxed();
         response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
     }
+    response
+}
+
+/// On a server: the app has all the requests it can work on, and this one's time in line is over
+/// (`forkrail_common::busy`).
+fn busy_response(request: &HeaderMap, request_id: &str, retry_after: Duration) -> Response<ResponseBody> {
+    let mut response = error_page(request, request_id, StatusCode::SERVICE_UNAVAILABLE, "APP_BUSY", "This site is busy. Try again in a moment.", Icon::Failed);
+    response.headers_mut().insert(RETRY_AFTER, HeaderValue::from(retry_after.as_secs().max(1)));
+    response
+}
+
+/// On a server: the app starts, or is about to be started again, and the request has waited for it as
+/// long as one does.
+fn starting_response(request: &HeaderMap, request_id: &str, retry_after: Duration) -> Response<ResponseBody> {
+    let mut response = error_page(request, request_id, StatusCode::SERVICE_UNAVAILABLE, "APP_STARTING", "This site is starting. Try again in a moment.", Icon::Failed);
+    response.headers_mut().insert(RETRY_AFTER, HeaderValue::from(retry_after.as_secs().max(1)));
     response
 }
 
@@ -5014,6 +5188,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn port_80_answers_for_the_servers_own_address() {
+        let dir = std::env::temp_dir().join(format!("forkrail-challenges-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = "aB3-_aB3-_aB3-_aB3-_";
+        std::fs::write(dir.join(token), "the key authorization").unwrap();
+        let (spawner, _spawned) = crate::pool::tests::hanging_spawner();
+        let registry = Registry::new(None, crate::registry::Backend::Local(std::path::PathBuf::new()), crate::pool::tests::single(), Some(Pool::new(crate::pool::tests::single(), spawner)), None);
+        let mut proxy = Proxy::new(registry, 1 << 20, 64 << 20, Geo::open(std::path::PathBuf::from("/nonexistent")), None);
+        proxy.address = Some("203.0.113.7".parse().unwrap());
+        proxy.challenges = Some(Challenges::new(crate::certs::Store::Dir(dir.clone())));
+        let proxy = Arc::new(proxy);
+        for (host, status) in [("203.0.113.7", 200), ("203.0.113.7:80", 200), ("203.0.113.8", 404), ("evil.example", 404)] {
+            let req = Request::get(format!("{ACME_CHALLENGE_PATH}{token}")).header(HOST, host).body(()).unwrap();
+            let response = port80(req, proxy.clone(), "198.51.100.1:4000".parse().unwrap()).await;
+            assert_eq!(response.status(), status, "{host}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..] == b"the key authorization", status == 200);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_servers_own_app_answers_the_router() {
+        let (spawner, _spawned) = crate::pool::tests::hanging_spawner();
+        let pool = Pool::new(crate::pool::tests::single(), spawner);
+        tokio::spawn(pool.clone().reap());
+        let backend = crate::registry::Backend::Local(std::path::PathBuf::new());
+        let registry = Registry::new(None, backend, crate::pool::tests::single(), Some(pool.clone()), None);
+        let proxy = Arc::new(Proxy::new(registry, 1 << 20, 64 << 20, Geo::open(std::path::PathBuf::from("/nonexistent")), None));
+        let asked = tokio::spawn(ask_own(proxy, pool.clone(), Bytes::from_static(b"{\"w\":640}")));
+        let preface = loop {
+            match crate::pool::tests::spawned(&pool).pop() {
+                Some(p) => break p,
+                None => crate::pool::tests::settle().await,
+            }
+        };
+        pool.claim(&preface.worker_id, &preface.token).unwrap();
+        // It answers what it was asked, as a worker over a tunnel: HTTP/2.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                let said = format!("{} {} ", req.method(), req.uri().path());
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from([said.as_bytes(), &body].concat()))))
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(server_io), service).await;
+        });
+        let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new()).handshake(TokioIo::new(client_io)).await.unwrap();
+        tokio::spawn(conn);
+        pool.register(&preface, sender, None);
+        assert_eq!(asked.await.unwrap(), Ok(Bytes::from_static(b"POST / {\"w\":640}")));
+    }
+
+    #[tokio::test]
     async fn a_request_whose_worker_died_of_something_else_runs_again_alone() {
         let (status, _, body, another) = through_fakes(vec![Fake::Die, Fake::Answer(200, &[], b"fine")]).await;
         assert_eq!((status, &body[..], another), (200, &b"fine"[..], false));
@@ -5117,7 +5345,7 @@ mod tests {
         let registry = Registry::new(None, backend, crate::pool::tests::single(), Some(pool.clone()), None);
         let mut proxy = Proxy::new(registry, 1 << 20, 64 << 20, Geo::open(std::path::PathBuf::from("/nonexistent")), None);
         proxy.front = Arc::new(crate::front::Front::new(SECRET).unwrap());
-        proxy.shield.set_settings(crate::shield::Settings { connections: 256, requests: 3, block_for: Duration::from_secs(60) });
+        proxy.shield.set_settings(crate::shield::Settings { connections: 256, requests: 3, block_for: Duration::from_secs(60), ..Default::default() });
         let proxy = Arc::new(proxy);
         let edge: SocketAddr = "130.176.88.10:40000".parse().unwrap();
         let viewer = |address: &'static str| {

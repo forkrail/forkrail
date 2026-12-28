@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use ignore::WalkBuilder;
+use ignore::{DirEntry, WalkBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
@@ -25,10 +25,14 @@ use zip::{CompressionMethod, DateTime, ZipWriter};
 
 use crate::buildlog::{self, BuildLog};
 use crate::modulepack;
+use crate::place::{in_servers_builder, on_server, processor, say};
 use crate::vercel::{Language, Spec};
 
 /// Lambda's limit on a function's unzipped code.
-pub const MAX_UNZIPPED: u64 = 262_144_000;
+const MAX_UNZIPPED: u64 = 262_144_000;
+/// On a server of one's own there's only its disk: what no app needs, so a mistake (a dataset, a
+/// folder of builds) is said rather than kept in every deployment.
+const MAX_UNZIPPED_ON_SERVER: u64 = 2 << 30;
 /// Names never packaged: version control, local state, caches, virtualenvs, secrets.
 const EXCLUDED_NAMES: [&str; 8] = [".git", ".vercel", "__pycache__", ".venv", "venv", ".DS_Store", ".vercelignore", ".pytest_cache"];
 /// Added to every Python app: the shim serves the app with uvicorn, with uvloop and httptools, its
@@ -44,28 +48,52 @@ pub struct SourceFile {
     pub abs: PathBuf,
 }
 
+/// Whether a file or folder of this name is never packaged.
+pub(crate) fn left_out(name: &str) -> bool {
+    EXCLUDED_NAMES.contains(&name) || name.starts_with(".env")
+}
+
+/// What's in the project in `dir`, without what `leave` names (by its path in `dir`, and its name)
+/// and what `.vercelignore` lists. That file says what isn't sent to a build, and often lists
+/// `node_modules`: those the build installed afterwards are there all the same.
+pub(crate) fn walk(dir: &Path, leave: impl Fn(&str, &str) -> bool + Clone + Send + Sync + 'static) -> Result<Vec<DirEntry>> {
+    let walker = |from: &Path, packages: bool| {
+        let (leave, dir) = (leave.clone(), dir.to_path_buf());
+        let mut walk = WalkBuilder::new(from);
+        walk.standard_filters(false).follow_links(false);
+        if !packages {
+            walk.add_custom_ignore_filename(".vercelignore");
+        }
+        walk.filter_entry(move |entry| {
+            let name = entry.file_name().to_string_lossy();
+            let rel = entry.path().strip_prefix(&dir).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
+            let installed = !packages && name == "node_modules" && entry.file_type().is_some_and(|t| t.is_dir());
+            rel.is_empty() || !(installed || leave(&rel, &name))
+        });
+        walk.build().collect::<Result<Vec<DirEntry>, _>>().context("listing the project's files")
+    };
+    let mut found = walker(dir, false)?;
+    let installed: Vec<PathBuf> = found.iter().filter(|e| e.file_type().is_some_and(|t| t.is_dir())).map(|e| e.path().join("node_modules")).collect();
+    for packages in installed {
+        let rel = packages.strip_prefix(dir).unwrap_or(&packages).to_string_lossy().replace('\\', "/");
+        if packages.symlink_metadata().is_ok_and(|m| m.is_dir()) && !leave(&rel, "node_modules") {
+            found.extend(walker(&packages, true)?);
+        }
+    }
+    Ok(found)
+}
+
 /// The project's files, sorted, without the excluded names, `.env*` and what `.vercelignore` lists.
 /// Python, Go and Rust apps also leave out `node_modules`, and Rust its build's `target/`.
 pub fn collect(dir: &Path, language: Language) -> Result<Vec<SourceFile>> {
     let python = language != Language::Node;
     let rust = language == Language::Rust;
-    let walker = WalkBuilder::new(dir)
-        .standard_filters(false)
-        .add_custom_ignore_filename(".vercelignore")
-        .follow_links(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(move |entry| {
-            let name = entry.file_name().to_string_lossy();
-            let top = entry.depth() == 1;
-            !(EXCLUDED_NAMES.contains(&name.as_ref()) || name.starts_with(".env") || (python && name == "node_modules") || (rust && top && name == "target"))
-        })
-        .build();
+    let walked = walk(dir, move |rel, name| left_out(name) || (python && name == "node_modules") || (rust && rel == "target"))?;
     // A link is followed only to a file inside the project's repository (its folder, if it isn't
     // in one): a committed link to ~/.aws/credentials would otherwise package the deployer's own.
     let inside = repository_of(dir);
     let mut files = Vec::new();
-    for entry in walker {
-        let entry = entry.context("listing the project's files")?;
+    for entry in walked {
         let path = entry.path();
         // Symlinks to files are packaged as the file; directories behind links are skipped.
         if !path.is_file() {
@@ -100,6 +128,7 @@ pub fn source_hash(files: &[SourceFile]) -> Result<String> {
     Ok(forkrail_common::hex(&hasher.finalize()))
 }
 
+#[derive(Clone)]
 pub struct Options {
     /// The runtime binary for Linux arm64, packaged as `bootstrap`.
     pub bootstrap: PathBuf,
@@ -107,6 +136,8 @@ pub struct Options {
     pub python: String,
     /// Install the requirements again even if they're cached.
     pub no_cache: bool,
+    /// What goes in the package beside the app, by its name there: its daemons' files (`daemons.rs`).
+    pub beside: BTreeMap<String, Entry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,7 +233,7 @@ pub fn build_with(
     if spec.language == Language::Python {
         log.step(buildlog::INSTALLING);
         let version = python_version_of(spec);
-        let python = python_for(opts, &version)?;
+        let python = python_for(opts, &version, env, log)?;
         let (deps, cached) = python_deps(dir, spec, opts, env, log)?;
         deps_cached = Some(cached);
         if let (Some(settings), Some(into)) = (spec.backend.as_ref().and_then(|b| b.django_settings.as_deref()), &extra.collect_static) {
@@ -219,7 +250,8 @@ pub fn build_with(
     }
     add_tree(&mut entries, &app, "app")?;
 
-    let entries: BTreeMap<String, Entry> = entries.into_iter().map(|(name, file)| (name, Entry::file(file))).collect();
+    let mut entries: BTreeMap<String, Entry> = entries.into_iter().map(|(name, file)| (name, Entry::file(file))).collect();
+    entries.extend(opts.beside.clone());
     let wanted = modulepack::Wanted::new(&spec.runtime(), &spec.entry, Vec::new(), env);
     let (unzipped, count) = write_package(path, &entries, wanted.as_ref().map(|wanted| (modulepack::App::Folder(&app), wanted)), log)?;
     Ok(Package {
@@ -233,20 +265,19 @@ pub fn build_with(
     })
 }
 
-/// The bootstrap must be a Linux arm64 executable, or every worker would fail to start.
+/// The bootstrap must be a Linux executable for where it runs, or every worker would fail to start.
 fn check_bootstrap(path: &Path) -> Result<()> {
-    let mut head = [0u8; 20];
-    File::open(path)
-        .and_then(|mut f| f.read_exact(&mut head))
-        .with_context(|| format!("reading the runtime {}; build it with `cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.34 -p forkrail-runtime`, or set FORKRAIL_BOOTSTRAP", path.display()))?;
-    // ELF, 64-bit, little-endian, machine 183 (AArch64).
-    if &head[..4] != b"\x7fELF" || head[4] != 2 || head[5] != 1 || u16::from_le_bytes([head[18], head[19]]) != 183 {
-        bail!("{} isn't a Linux arm64 executable", path.display());
+    let processor = processor();
+    let runs = processor.runs(path).with_context(|| {
+        format!("build the runtime with `cargo zigbuild --release --target {}-unknown-linux-gnu.2.34 -p forkrail-runtime`, or set FORKRAIL_BOOTSTRAP", processor.machine)
+    })?;
+    if !runs {
+        bail!("{} isn't a Linux {} executable", path.display(), processor.name);
     }
     Ok(())
 }
 
-/// Set to 1 in the builder's image, which is Lambda's own Amazon Linux 2023 and Python on arm64:
+/// Set to 1 in the builder, which is Lambda's own Amazon Linux 2023 and Python:
 /// pip installs for the machine it runs on.
 pub const NATIVE_PYTHON_ENV: &str = "FORKRAIL_NATIVE_PYTHON";
 
@@ -263,7 +294,8 @@ pub fn requirements_file(dir: &Path, entry: &str) -> Option<PathBuf> {
 /// Pip's `--platform` tags for Lambda, when pip doesn't run on Lambda's own Linux: every glibc up
 /// to Amazon Linux 2023's 2.34, since pip matches only the tags it's given.
 fn lambda_platforms() -> Vec<String> {
-    std::iter::once("manylinux2014_aarch64".to_owned()).chain((17..=34).map(|glibc| format!("manylinux_2_{glibc}_aarch64"))).collect()
+    let machine = processor().machine;
+    std::iter::once(format!("manylinux2014_{machine}")).chain((17..=34).map(|glibc| format!("manylinux_2_{glibc}_{machine}"))).collect()
 }
 
 /// What installed requirements are cached under: it changes when they would.
@@ -284,7 +316,7 @@ fn python_version_of(spec: &Spec) -> String {
 
 /// The interpreter for Python `version`: `opts.python` if it's that version, else `pythonX.Y` on
 /// the PATH (the builder's image has each version Lambda runs).
-fn python_for(opts: &Options, version: &str) -> Result<String> {
+fn python_for(opts: &Options, version: &str, env: &BTreeMap<String, String>, log: &dyn BuildLog) -> Result<String> {
     let wanted = format!("python{version}");
     if Path::new(&opts.python).file_name().is_some_and(|n| n.to_string_lossy() == wanted) {
         return Ok(opts.python.clone());
@@ -301,6 +333,10 @@ fn python_for(opts: &Options, version: &str) -> Result<String> {
     // Beside the given one first (the builder's /var/lang/bin), then the PATH.
     if let Some(beside) = Path::new(&opts.python).parent().map(|d| d.join(&wanted)).filter(|p| p.is_file()) {
         return Ok(beside.display().to_string());
+    }
+    // Its first run on a server fetches it, which the log then says.
+    if in_servers_builder() {
+        buildlog::run(Command::new(&wanted).args(["-c", ""]), &wanted, env, log)?;
     }
     if reports(&wanted) {
         return Ok(wanted);
@@ -431,7 +467,7 @@ pub const PYTHON_DEPS_DONE: &str = ".complete";
 /// requirements haven't changed. Returns the directory and whether it was cached.
 fn python_deps(dir: &Path, spec: &Spec, opts: &Options, env: &BTreeMap<String, String>, log: &dyn BuildLog) -> Result<(PathBuf, bool)> {
     let version = python_version_of(spec);
-    let python = python_for(opts, &version)?;
+    let python = python_for(opts, &version, env, log)?;
     let requirements = requirements(dir, spec.python_entry())?;
     if requirements.source.is_none() && dir.join("pyproject.toml").is_file() {
         log.info("warning: pyproject.toml has no [project] dependencies, and there's no requirements.txt: only the server is installed");
@@ -449,7 +485,7 @@ fn python_deps(dir: &Path, spec: &Spec, opts: &Options, env: &BTreeMap<String, S
         return Ok((cache.join("python"), true));
     }
     let from = requirements.source.as_deref().map(|s| format!(" from {s}")).unwrap_or_default();
-    log.info(&if native { format!("installing Python {version} requirements{from}") } else { format!("installing Python {version} requirements{from} for Linux arm64") });
+    log.info(&if native { format!("installing Python {version} requirements{from}") } else { format!("installing Python {version} requirements{from} for Linux {}", processor().name) });
     let venv = cache_dir()?.join(format!("python-build-{version}"));
     if !venv.join("bin/python").is_file() {
         buildlog::run(Command::new(&python).args(["-m", "venv"]).arg(&venv), "creating the build venv", env, log)?;
@@ -647,6 +683,16 @@ fn zip_entries(path: &Path, entries: &BTreeMap<String, Entry>, read_whole_up_to:
     write_zip_then(path, entries, read_whole_up_to, |_| None)
 }
 
+/// The most a package may be, unzipped.
+pub fn max_unzipped() -> u64 {
+    if on_server() { MAX_UNZIPPED_ON_SERVER } else { MAX_UNZIPPED }
+}
+
+/// `max_unzipped`, and whose limit it is.
+pub fn limit_words() -> &'static str {
+    say("Lambda's 250 MB", "the 2 GB an app's package may be")
+}
+
 /// Write a package's zip, and make its module pack meanwhile (modulepack.rs), which goes in last
 /// when the package has room for it. Returns the size of its files, and how many entries it has.
 fn write_package(path: &Path, entries: &BTreeMap<String, Entry>, pack: Option<(modulepack::App, &modulepack::Wanted)>, log: &dyn BuildLog) -> Result<(u64, usize)> {
@@ -657,16 +703,16 @@ fn write_package(path: &Path, entries: &BTreeMap<String, Entry>, pack: Option<(m
         let making = pack.map(|(app, wanted)| scope.spawn(move || modulepack::make_for(&app, wanted, &|| zipped.get().copied(), log)));
         let written = write_zip_then(path, entries, READ_WHOLE_UP_TO, |total| {
             let _ = zipped.set(Instant::now());
-            let pack = making?.join().ok()?.filter(|pack| total + pack.bytes <= MAX_UNZIPPED)?;
+            let pack = making?.join().ok()?.filter(|pack| total + pack.bytes <= max_unzipped())?;
             Some((modulepack::FILE, made.get_or_init(|| pack).path()))
         });
         let _ = zipped.set(Instant::now());
         written
     });
     let unzipped = written?;
-    if unzipped > MAX_UNZIPPED {
+    if unzipped > max_unzipped() {
         let _ = std::fs::remove_file(path);
-        bail!("the package is {} MB unzipped, over Lambda's 250 MB", unzipped >> 20);
+        bail!("the package is {} MB unzipped, over {}", unzipped >> 20, limit_words());
     }
     if let Some(made) = made.get() {
         log.info(&made.describe());
@@ -750,6 +796,7 @@ pub fn build_entries(app: &BTreeMap<String, Entry>, pack: Option<&modulepack::Wa
     drop(runtime);
     let mut entries: BTreeMap<String, Entry> = app.iter().map(|(name, entry)| (format!("app/{name}"), entry.clone())).collect();
     entries.insert("bootstrap".to_owned(), Entry::file(&opts.bootstrap));
+    entries.extend(opts.beside.clone());
     let (unzipped, count) = write_package(path, &entries, pack.map(|wanted| (modulepack::App::Entries(app), wanted)), log)?;
     Ok(Package {
         zipped: std::fs::metadata(path)?.len(),
@@ -771,6 +818,11 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable(_: &Path) -> bool {
     false
+}
+
+/// One hash of several.
+pub fn hash_of(parts: &[&str]) -> String {
+    forkrail_common::hex(&Sha256::digest(parts.join("\n").as_bytes()))
 }
 
 pub fn file_sha256(path: &Path) -> Result<[u8; 32]> {
@@ -813,6 +865,11 @@ impl TempDir {
         let path = std::env::temp_dir().join(format!("forkrail-{what}-{}", forkrail_common::random_hex(6)));
         std::fs::create_dir_all(&path)?;
         Ok(Self(path))
+    }
+
+    /// `path`, a folder made for this alone, to be deleted in the end.
+    pub fn at(path: PathBuf) -> Self {
+        Self(path)
     }
 
     pub fn path(&self) -> &Path {
@@ -877,6 +934,9 @@ mod tests {
         // Node apps keep node_modules.
         let node: Vec<String> = collect(root, Language::Node).unwrap().into_iter().map(|f| f.rel).collect();
         assert!(node.contains(&"node_modules/x/index.js".to_owned()));
+        // Also when `.vercelignore` says not to send them: the build has installed its own.
+        std::fs::write(root.join(".vercelignore"), "node_modules\nnotes/\n*.csv\n").unwrap();
+        assert_eq!(collect(root, Language::Node).unwrap().into_iter().map(|f| f.rel).collect::<Vec<_>>(), node);
     }
 
     #[cfg(unix)]

@@ -55,6 +55,8 @@ struct State {
     /// How wide the spinner's line is on screen; 0 when there's none.
     drawn: usize,
     frame: usize,
+    /// The build stands in line on a server (`queued`).
+    queued: bool,
 }
 
 struct Doing {
@@ -70,6 +72,8 @@ struct Step {
     seen: Instant,
 }
 
+/// What's said until the build's first step.
+const WAITING: &str = "Waiting for the builder";
 /// More than `TAIL_LINES`: the tail leaves some of a step's lines out (`show_tail`).
 const TAIL_KEEP: usize = TAIL_LINES * 4;
 
@@ -94,7 +98,7 @@ impl Progress {
 
     /// On `out`; `spin` turns the spinner on a thread of its own.
     fn with(out: Box<dyn Write + Send>, logs: bool, live: bool, spin: bool) -> Self {
-        let state = State { out, began: Instant::now(), doing: None, step: None, tail: VecDeque::new(), drawn: 0, frame: 0 };
+        let state = State { out, began: Instant::now(), doing: None, step: None, tail: VecDeque::new(), drawn: 0, frame: 0, queued: false };
         let shared = Arc::new(Shared { logs, live, stop: AtomicBool::new(false), state: Mutex::new(state) });
         let ticker = spin.then(|| {
             let shared = shared.clone();
@@ -161,7 +165,23 @@ impl Progress {
             Some(page) => self.say(&format!("   Inspect: {page}")),
             None => self.say(&format!("   Deployment {id}")),
         }
-        self.begin("Waiting for the builder");
+        self.begin(WAITING);
+    }
+
+    /// Whether the build stands in line on a server that has others to do first: said once, and
+    /// how long it has waited until it's let in.
+    pub fn queued(&self, queued: bool) {
+        let mut state = self.state();
+        if state.queued == queued || queued && state.step.is_some() {
+            return;
+        }
+        state.queued = queued;
+        if queued {
+            state.print("   The server has other builds to do first: this one starts as soon as there's room");
+        }
+        if state.step.is_none() {
+            state.doing = Some(Doing { label: if queued { "Waiting for its turn" } else { WAITING }.to_owned(), since: Instant::now() });
+        }
     }
 
     /// One line of the build log, written at `at` (Unix milliseconds) if the line says.
@@ -186,6 +206,8 @@ impl Progress {
             }
             // A build sent again on the large builder takes twice as long: the terminal says why.
             Stream::Forkrail if text == crate::remote::AGAIN => state.print(&format!("!  {text}")),
+            // And one that waits for a compiler to be fetched.
+            _ if text.starts_with("Fetching ") && text.ends_with(crate::remote::FIRST_FETCH) => state.print(&format!("   {text}")),
             _ => {
                 state.tail.push_back((stream, text.into_owned()));
                 if state.tail.len() > TAIL_KEEP {
@@ -337,8 +359,24 @@ fn host_of(url: &str) -> &str {
 /// published: production's domain is among them. It isn't with `--skip-domain`, "Auto-assign custom
 /// domains" off, or the dashboard's while forkrail was upgraded (install/upgrade.rs `dashboard_taken`).
 pub fn went_live(project: &str, urls: &[String]) -> bool {
-    let production = format!("{project}.");
-    urls.iter().skip(1).any(|url| host_of(url).starts_with(&production))
+    urls.iter().skip(1).any(|url| is_productions(project, url))
+}
+
+/// Whether `url` is where production is: `<project>.<base>`, or on a server without a domain one
+/// of the ports for it.
+fn is_productions(project: &str, url: &str) -> bool {
+    let host = host_of(url);
+    match port_of(host) {
+        Some(port) => forkrail_common::ports::is_productions(port),
+        None => host.strip_prefix(project).is_some_and(|rest| rest.starts_with('.')),
+    }
+}
+
+/// The port of a server's address, where that's how its apps are told apart.
+fn port_of(host: &str) -> Option<u16> {
+    let (address, port) = host.rsplit_once(':')?;
+    address.parse::<std::net::IpAddr>().ok()?;
+    port.parse().ok()
 }
 
 /// A deployment's URLs as the terminal names them, the one people visit first: production's own
@@ -347,16 +385,15 @@ pub fn went_live(project: &str, urls: &[String]) -> bool {
 /// is production's, `<project>-git-<branch>.<base>` a branch's, and the first is the deployment's own
 /// (`deploy::hosts_for`).
 fn name_urls(project: &str, target: Option<Target>, urls: &[String]) -> Vec<(&'static str, String)> {
-    let production = format!("{project}.");
     let branch = format!("{project}{}", crate::deploy::BRANCH_INFIX);
     let mut named: Vec<(&'static str, String)> = urls
         .iter()
         .enumerate()
         .map(|(i, url)| {
             let host = host_of(url);
-            let what = if i > 0 && host.starts_with(&production) {
+            let what = if i > 0 && is_productions(project, url) {
                 "Production"
-            } else if i > 0 && host.starts_with(&branch) {
+            } else if i > 0 && (host.starts_with(&branch) || port_of(host).is_some()) {
                 "Branch"
             } else {
                 match target {
@@ -544,6 +581,11 @@ mod tests {
         assert_eq!(name_urls("shop", Some(Target::Production), std::slice::from_ref(&own)), [("Ready", own.clone())]);
         assert_eq!(name_urls("shop", Some(Target::Preview), &[own.clone(), branch.clone()]), [("Preview", own.clone()), ("Branch", branch)]);
         assert!(went_live("shop", &[own.clone(), live]) && !went_live("shop", std::slice::from_ref(&own)));
+        // On a server without a domain, the port says it.
+        let at = |port: u16| format!("https://203.0.113.7:{port}");
+        assert!(went_live("shop", &[at(20_000), at(5001)]) && !went_live("shop", &[at(20_000), at(20_001)]) && !went_live("shop", &[at(20_000)]));
+        assert_eq!(name_urls("shop", Some(Target::Production), &[at(20_000), at(5001)])[0], ("Production", at(5001)));
+        assert_eq!(name_urls("shop", Some(Target::Preview), &[at(20_000), at(20_001)])[1].0, "Branch");
         assert_eq!(name_urls("shop", None, std::slice::from_ref(&own)), [("Ready", own)]);
         // A project whose name starts another's isn't taken for it.
         let other = "https://shop-api-ffff0000.example.com".to_owned();
@@ -563,6 +605,21 @@ mod tests {
         assert!(text.contains("\r✓  Uploaded 812 files (14.2 MB) [") && text.ends_with("s]\n"), "{text:?}");
         drop(p);
         assert!(!screen.text().ends_with(' '), "nothing left drawn");
+    }
+
+    #[test]
+    fn a_build_that_stands_in_line_says_so_once() {
+        let screen = Screen::default();
+        let p = Progress::with(Box::new(screen.clone()), false, false, false);
+        p.building("1a2b3c4d", None);
+        for queued in [false, true, true, false, false] {
+            p.queued(queued);
+        }
+        assert_eq!(p.state().doing.as_ref().unwrap().label, WAITING);
+        p.line(Stream::Step, "Preparing", None);
+        p.queued(true);
+        assert_eq!(p.state().doing.as_ref().unwrap().label, "Preparing");
+        assert_eq!(screen.text().matches("other builds to do first").count(), 1, "{:?}", screen.text());
     }
 
     #[test]

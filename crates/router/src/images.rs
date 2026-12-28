@@ -26,6 +26,10 @@
 //! function reads it from the same bucket); a function's answer goes in the request, up to
 //! `MAX_INLINE_SOURCE`; a URL elsewhere the function fetches itself, behind its address guard.
 //! Requests for the same image at once share one call.
+//!
+//! On a server of one's own it's an app in a locked box like any other, started when it's needed
+//! and asleep after, which has no key to the store: the router reads the static file, sends it
+//! along, and keeps what comes back.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -44,6 +48,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 use tracing::warn;
 
+use crate::own_page::{Read, Reader};
 use crate::proxy::ResponseBody;
 use crate::statics::{CACHE_HEADER, Lru, Statics};
 
@@ -88,7 +93,26 @@ enum ConfigSlot {
 pub enum Optimizer {
     Lambda { client: aws_sdk_lambda::Client, function: String },
     Http { url: hyper::Uri, client: hyper_util::client::legacy::Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>> },
+    /// An app of this server's own. How it's asked comes once the proxy that does it is there
+    /// (`Images::run_with`).
+    Boxed(std::sync::OnceLock<Own>),
 }
+
+/// What a server has of its own to make images with.
+pub struct Own {
+    /// The optimizer's app.
+    pub app: OwnApp,
+    /// Reads images at the server's own addresses.
+    pub page: Reader,
+}
+
+/// Posts JSON to an app of the server's own (`proxy::own_app`), and gives its answer.
+pub type OwnApp = Box<dyn Fn(Bytes) -> std::pin::Pin<Box<dyn Future<Output = Result<Bytes, String>> + Send>> + Send + Sync>;
+
+/// How many images a server makes at once: each may hold a decoded picture in memory.
+pub const BOXED_AT_ONCE: u32 = 2;
+/// A larger static file isn't optimized on a server, where it passes through the router's memory.
+const MAX_BOXED_SOURCE: u64 = 20 << 20;
 
 /// An optimized image (or a source served as it is), as kept.
 #[derive(Debug)]
@@ -194,6 +218,9 @@ struct Answer {
     /// The image in base64, when it's small enough to send back; otherwise it's only in the store.
     #[serde(default)]
     body: Option<String>,
+    /// From an optimizer without a store: what the image is kept with, for the router to do it.
+    #[serde(default)]
+    kept_with: HashMap<String, String>,
 }
 
 fn yes() -> bool {
@@ -203,6 +230,55 @@ fn yes() -> bool {
 impl Images {
     pub fn new(store: Arc<Statics>, kept: Arc<Statics>, optimizer: Optimizer, memory_bytes: usize) -> Self {
         Self { store, kept, configs: Mutex::new(HashMap::new()), config_flights: Mutex::new(HashMap::new()), memory: Mutex::new(Lru::new(memory_bytes)), flights: Mutex::new(HashMap::new()), optimizer }
+    }
+
+    /// On a server: how the optimizer's app is asked.
+    pub fn run_with(&self, own: impl FnOnce() -> Own) {
+        if let Optimizer::Boxed(cell) = &self.optimizer {
+            cell.get_or_init(own);
+        }
+    }
+
+    /// Have the optimizer's app on this server make an image. It gets the source itself.
+    async fn boxed(&self, own: &std::sync::OnceLock<Own>, job: &mut Job) -> Result<Vec<u8>, Failure> {
+        let Some(own) = own.get() else { return Err(unavailable()) };
+        match &job.source {
+            JobSource::Key(key) => match self.store.fetch(key, MAX_BOXED_SOURCE).await {
+                Ok(bytes) => job.source = JobSource::Body(bytes),
+                Err(e) => {
+                    warn!(key, error = %e, "an image to optimize couldn't be read");
+                    return Err(unavailable());
+                }
+            },
+            JobSource::Url(url) => match (own.page)(url.clone(), job.loop_mark.clone(), MAX_BOXED_SOURCE as usize).await {
+                Ok(Read::Here { status, .. }) if !status.is_success() => return Err(Failure::BadUpstream),
+                Ok(Read::Here { headers, body, .. }) => {
+                    let said = |name: HeaderName| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+                    job.content_type = Some(said(CONTENT_TYPE).unwrap_or_default());
+                    job.cache_control = said(CACHE_CONTROL);
+                    job.source = JobSource::Body(body);
+                }
+                Ok(Read::Elsewhere(to)) if to == *url => {}
+                // Redirected to a host elsewhere, which isn't told the loop guard's mark.
+                Ok(Read::Elsewhere(to)) => {
+                    job.loop_mark = None;
+                    job.source = JobSource::Url(to);
+                }
+                Err(e) => return Err(Failure::other(StatusCode::BAD_GATEWAY, "OPTIMIZED_EXTERNAL_IMAGE_REQUEST_FAILED", &e)),
+            },
+            JobSource::Body(_) => {}
+        }
+        match tokio::time::timeout(OPTIMIZER_TIMEOUT, (own.app)(event(job).into())).await {
+            Ok(Ok(answer)) => Ok(answer.into()),
+            Ok(Err(e)) => {
+                warn!(error = %e, "the image optimizer failed");
+                Err(unavailable())
+            }
+            Err(_) => {
+                warn!("the image optimizer took too long");
+                Err(unavailable())
+            }
+        }
     }
 
     /// A deployment's settings, compiled once (they never change: they're named by content).
@@ -320,12 +396,13 @@ impl Images {
         self.make(job, false).await
     }
 
-    async fn make(&self, job: Job, remember: bool) -> Result<Arc<Optimized>, Failure> {
+    async fn make(&self, mut job: Job, remember: bool) -> Result<Arc<Optimized>, Failure> {
         let store = job.store.clone();
-        let event = event(&job);
         let started = Instant::now();
         let raw = match &self.optimizer {
+            Optimizer::Boxed(own) => self.boxed(own, &mut job).await?,
             Optimizer::Lambda { client, function } => {
+                let event = event(&job);
                 let _spent = crate::spend::ledger().invocation(job.owner.clone(), optimizer_memory_mb(), false);
                 let call = client.invoke().function_name(function).payload(aws_sdk_lambda::primitives::Blob::new(event)).send();
                 match tokio::time::timeout(OPTIMIZER_TIMEOUT, call).await {
@@ -346,7 +423,7 @@ impl Images {
                 }
             }
             Optimizer::Http { url, client } => {
-                let request = hyper::Request::post(url.clone()).header(CONTENT_TYPE, "application/json").body(Full::new(Bytes::from(event))).expect("a valid request");
+                let request = hyper::Request::post(url.clone()).header(CONTENT_TYPE, "application/json").body(Full::new(Bytes::from(event(&job)))).expect("a valid request");
                 let sent = async {
                     let response = client.request(request).await.map_err(|e| e.to_string())?;
                     response.into_body().collect().await.map(|b| b.to_bytes().to_vec()).map_err(|e| e.to_string())
@@ -379,11 +456,13 @@ impl Images {
                 }
             });
         }
+        let boxed = matches!(self.optimizer, Optimizer::Boxed(_));
         let bytes = match answer.body {
             Some(b64) => match base64::engine::general_purpose::STANDARD.decode(b64) {
                 Ok(bytes) => Bytes::from(bytes),
                 Err(_) => return Err(unavailable()),
             },
+            None if boxed => return Err(unavailable()),
             // Too big to send back: it's in the store.
             None => match self.kept.stored(&store).await {
                 Ok(Some(stored)) => stored.bytes,
@@ -402,6 +481,9 @@ impl Images {
             expires: answer.expires,
             created: answer.created,
         });
+        if boxed && let Err(e) = self.kept.keep(&store, &made.content_type, made.bytes.clone(), answer.kept_with).await {
+            warn!(key = store, error = %e, "an optimized image couldn't be kept: it's made again once it's out of memory");
+        }
         tracing::debug!(key = store, ms = started.elapsed().as_millis() as u64, bytes = made.bytes.len(), "image optimized");
         if remember {
             self.memory.lock().unwrap().put(store, made.clone(), made.bytes.len());

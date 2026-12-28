@@ -1,0 +1,2 @@
+# It uses nothing of it: a requirement with an app is what makes a folder a Python app.
+starlette

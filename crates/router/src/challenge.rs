@@ -179,6 +179,7 @@ pub fn solved(cookie: HeaderValue) -> Response<ResponseBody> {
     let mut response = Response::new(Full::new(Bytes::new()).map_err(|never| match never {}).boxed());
     *response.status_mut() = StatusCode::NO_CONTENT;
     response.headers_mut().insert(SET_COOKIE, cookie);
+    response.extensions_mut().insert(crate::ports::Own);
     response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     response
 }

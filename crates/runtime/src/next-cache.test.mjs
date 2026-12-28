@@ -206,6 +206,26 @@ test('one environment\'s page is every environment\'s, and the data cache is kep
   assert.deepEqual(await B.get('/gone', { kind: 'PAGES' }), { lastModified: (await B.get('/gone', { kind: 'PAGES' })).lastModified, value: null, cacheControl: undefined });
 });
 
+test('a fetch with a tag that its entry lacks is made anew, once', async () => {
+  const router = new Router();
+  const [a, b] = [router.worker(), router.worker()];
+  const [A, B] = [new a.IncrementalCache({}), new b.IncrementalCache({})];
+  const ask = (tags, softTags = []) => ({ kind: 'FETCH', tags, softTags, revalidate: 60 });
+  await A.set('k', fetched('one', ['x']), { fetchCache: true, tags: ['x'] });
+  assert.ok(await B.get('k', ask(['x'], ['_N_T_/a'])));
+  assert.ok(await B.get('k', ask([])), 'fewer are no reason');
+  assert.ok(await B.get('k', ask(['x', '_N_T_/b/layout'])), "nor are Next's own");
+  assert.equal(await B.get('k', ask(['y', 'a,b'])), null);
+  await B.set('k', fetched('two', ['y', 'a,b']), { fetchCache: true, tags: ['y', 'a,b'] });
+  await sleep(5);
+  for (const reader of [A, B]) {
+    for (const tags of [['x'], ['y', 'a,b'], ['x', 'y']]) assert.equal((await reader.get('k', ask(tags)))?.value.data.body, 'two', tags.join());
+  }
+  await A.revalidateTag('x');
+  await sleep(5);
+  assert.equal(await B.get('k', ask(['y', 'a,b'])), null, 'the tags it had still count');
+});
+
 test('a hot entry is read once: the process keeps it while its stream and marks are in step', async () => {
   const router = new Router();
   const [a, b] = [router.worker(), router.worker()];

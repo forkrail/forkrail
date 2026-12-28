@@ -153,7 +153,7 @@ impl Report {
                 Ok(Err(_)) => Delivery { refused: Some("the sender stopped".into()), ..Default::default() },
                 Err(_) => {
                     task.abort();
-                    eprintln!("note: some of the build log's lines didn't reach the dashboard live; the copy kept in S3 has them all");
+                    eprintln!("note: some of the build log's lines didn't reach the dashboard live; the copy kept with the deployment has them all");
                     Delivery { refused: Some(format!("the dashboard hadn't taken every line after {} s", FLUSH_WAIT.as_secs())), ..Default::default() }
                 }
             },

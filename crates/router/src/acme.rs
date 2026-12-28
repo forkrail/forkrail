@@ -44,7 +44,7 @@ use instant_acme::{
     OrderStatus, RetryPolicy,
 };
 use serde_json::{Value, json};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::BoxError;
 use crate::certs::Store;
@@ -93,6 +93,9 @@ pub struct Acme {
     /// The install's public IPv4 addresses (`FORKRAIL_PUBLIC_ADDRESSES`); otherwise what the base
     /// domain's wildcard resolves to.
     pub addresses: Vec<Ipv4Addr>,
+    /// On a server of one's own, where it answers DNS questions about the base domain's challenge
+    /// while it has one (`dns.rs`).
+    pub dns: Option<SocketAddr>,
     pub cache: AcmeCache,
 }
 
@@ -121,6 +124,11 @@ pub enum Method {
     Delegated { zone: String, target: String },
     /// HTTP-01, through the routers' port 80.
     Http,
+    /// HTTP-01 for a bare address, the server's own. Let's Encrypt gives those for 6 days
+    /// (its `shortlived` profile).
+    Address(std::net::IpAddr),
+    /// The TXT record `_acme-challenge.<base>`, which this server answers itself, at `listen`.
+    Own { listen: SocketAddr },
 }
 
 impl Method {
@@ -128,7 +136,8 @@ impl Method {
         match self {
             Method::Cloudflare { .. } => CertMethod::Cloudflare,
             Method::Delegated { .. } => CertMethod::Delegated,
-            Method::Http => CertMethod::Http,
+            Method::Http | Method::Address(_) => CertMethod::Http,
+            Method::Own { .. } => CertMethod::Own,
         }
     }
 }
@@ -163,7 +172,8 @@ impl Acme {
             return token.map_err(Into::into);
         }
         let token = read_token(self).await.map_err(|e| e.to_string());
-        if let Err(e) = &token {
+        // A server whose domains are at other providers has none, and needs none.
+        if let (Err(e), Some(_)) = (&token, &self.zone) {
             warn!(param = %self.token_param, error = %e, "no Cloudflare token: only HTTP challenges work until it can be read");
         }
         *self.cache.token.lock().unwrap() = Some((Instant::now(), token.clone()));
@@ -237,6 +247,11 @@ impl Acme {
 /// nameservers; never Let's Encrypt.
 pub async fn plan(acme: &Acme, name: &str, fresh: bool) -> Plan {
     let mut findings = DnsFindings::default();
+    if let Ok(address) = name.parse() {
+        let method = (acme.http01.is_some() && crate::proxy::is_public(address)).then_some(Method::Address(address));
+        let reason = method.is_none().then(|| format!("{address} isn't an address on the internet, and only those get certificates"));
+        return Plan { method, findings, reason };
+    }
     let wildcard = name.starts_with("*.");
     let bare = name.trim_start_matches("*.");
     let http = match acme.http() {
@@ -258,6 +273,21 @@ pub async fn plan(acme: &Acme, name: &str, fresh: bool) -> Plan {
         Err(e) => e.to_string(),
     };
     let looked = look(acme, &http, name, &mut findings).await;
+
+    // On a server of one's own, its domain's wildcard: the challenge is this server's to answer.
+    if let Some(listen) = acme.dns
+        && wildcard
+        && bare == acme.base
+    {
+        let record = format!("_acme-challenge.{bare}");
+        let missing = format!("add the record {record} NS {bare}");
+        return match own_delegation(&http, &record, bare).await {
+            Ok(true) if findings.points_here => Plan { method: Some(Method::Own { listen }), findings, reason: None },
+            Ok(true) => Plan { method: None, findings, reason: Some(format!("*.{bare} doesn't point here yet")) },
+            Ok(false) => Plan { method: None, findings, reason: Some(missing) },
+            Err(e) => Plan { method: None, findings, reason: Some(format!("{missing} (its DNS couldn't be read: {e})")) },
+        };
+    }
 
     // 2. The challenge delegated to the install's zone.
     if findings.delegated {
@@ -294,6 +324,20 @@ pub async fn plan(acme: &Acme, name: &str, fresh: bool) -> Plan {
     Plan { method: None, findings, reason: Some(reason) }
 }
 
+/// Whether the zone above `record` has an NS record there that names `server`. Asked of that zone's
+/// own servers, which answer with it as a referral: a resolver would go on and ask this server.
+async fn own_delegation(http: &Https, record: &str, server: &str) -> Result<bool, BoxError> {
+    let above = record.split_once('.').map_or(record, |(_, above)| above);
+    let mut last: BoxError = "no nameservers".into();
+    for zone in nameservers(http, above).await? {
+        match query(zone, record, NS).await {
+            Ok(answer) => return Ok(answer.servers.iter().any(|(owner, ns)| Answer::same(owner, record) && Answer::same(ns, server))),
+            Err(e) => last = format!("{zone}: {e}").into(),
+        }
+    }
+    Err(last)
+}
+
 /// Fill in what DNS says of `name`: where it points, and whether its challenge is delegated.
 async fn look(acme: &Acme, http: &Https, name: &str, findings: &mut DnsFindings) -> Result<(), BoxError> {
     let bare = name.trim_start_matches("*.");
@@ -302,7 +346,9 @@ async fn look(acme: &Acme, http: &Https, name: &str, findings: &mut DnsFindings)
     match first_cname(http, &challenge).await {
         Ok(Some(target)) => findings.delegated = target.eq_ignore_ascii_case(&expected),
         Ok(None) => {}
-        Err(e) => warn!(%challenge, error = %e, "looking up the challenge's CNAME failed"),
+        // The rest of what's read says what's wrong with the domain, and it's asked about for as long
+        // as the domain isn't ready.
+        Err(e) => debug!(%challenge, error = %e, "looking up the challenge's CNAME failed"),
     }
     // A wildcard points here when a name under it does.
     let probe = if name.starts_with("*.") { format!("forkrail-probe.{bare}") } else { bare.to_owned() };
@@ -371,10 +417,11 @@ pub async fn issue(acme: &Acme, name: &str, method: &Method, store: &Store) -> R
             let cloudflare = acme.cloudflare(Some(zone), &acme.base).await?;
             dns01(&account, &cloudflare, name, Some(target)).await
         }
-        Method::Http => {
+        Method::Http | Method::Address(_) => {
             let store = acme.http01.as_ref().ok_or("no HTTP-01 challenge store")?;
-            http01(&account, store, name).await
+            http01(&account, store, name, method).await
         }
+        Method::Own { listen } => own_dns01(&account, &acme.http()?, *listen, name, &acme.base).await,
     }
 }
 
@@ -420,11 +467,61 @@ async fn dns01(account: &Account, cloudflare: &Cloudflare, name: &str, target: O
     result
 }
 
+/// DNS-01 with this server as the challenge's own DNS server, for as long as it takes.
+async fn own_dns01(account: &Account, http: &Https, listen: SocketAddr, name: &str, base: &str) -> Result<Issued, BoxError> {
+    let record = format!("_acme-challenge.{base}");
+    let mut order = account.new_order(&NewOrder::new(&[Identifier::Dns(name.to_owned())])).await?;
+    let mut serving = Vec::new();
+    {
+        let mut authorizations = order.authorizations();
+        while let Some(authorization) = authorizations.next().await {
+            let mut authorization = authorization?;
+            match authorization.status {
+                AuthorizationStatus::Pending => {}
+                AuthorizationStatus::Valid => continue,
+                status => return Err(format!("authorization is {status:?}").into()),
+            }
+            let mut challenge = authorization.challenge(ChallengeType::Dns01).ok_or("Let's Encrypt offered no dns-01 challenge")?;
+            let value = challenge.key_authorization().dns_value();
+            serving.push(crate::dns::serve(listen, &record, base, vec![value.clone()]).await?);
+            wait_for_own(http, &record, &value).await?;
+            challenge.set_ready().await?;
+        }
+    }
+    let issued = finalize(&mut order, name).await;
+    drop(serving);
+    issued
+}
+
+/// Ask a resolver elsewhere for the challenge until it has it from this server: a port 53 that
+/// nobody can reach costs a failed validation otherwise.
+async fn wait_for_own(http: &Https, record: &str, value: &str) -> Result<(), BoxError> {
+    let deadline = tokio::time::Instant::now() + PROPAGATION_TIMEOUT;
+    loop {
+        let request = Request::get(format!("{DOH}?name={record}&type=TXT")).header("accept", "application/dns-json").body(Full::new(Bytes::new()))?;
+        let (status, body) = send(http, request).await?;
+        if status.is_success() && answers(&body, TXT.into(), record).iter().any(|v| v.trim_matches('"') == value) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() + PROPAGATION_POLL > deadline {
+            return Err(format!("nobody outside gets {record} from this server: let port 53 in, UDP and TCP, where the server's firewall is").into());
+        }
+        tokio::time::sleep(PROPAGATION_POLL).await;
+    }
+}
+
 /// HTTP-01: the key authorization in the challenge store, which every router serves on port 80.
-async fn http01(account: &Account, store: &Store, name: &str) -> Result<Issued, BoxError> {
+async fn http01(account: &Account, store: &Store, name: &str, method: &Method) -> Result<Issued, BoxError> {
     let mut written = Vec::new();
+    let identifier = match method {
+        Method::Address(address) => Identifier::Ip(*address),
+        _ => Identifier::Dns(name.to_owned()),
+    };
     let result = async {
-        let mut order = account.new_order(&NewOrder::new(&[Identifier::Dns(name.to_owned())])).await?;
+        let identifiers = [identifier];
+        let order = NewOrder::new(&identifiers);
+        let order = if matches!(method, Method::Address(_)) { order.profile("shortlived") } else { order };
+        let mut order = account.new_order(&order).await?;
         {
             let mut authorizations = order.authorizations();
             while let Some(authorization) = authorizations.next().await {
@@ -443,7 +540,11 @@ async fn http01(account: &Account, store: &Store, name: &str) -> Result<Issued, 
                 let key_authorization = challenge.key_authorization().as_str().to_owned();
                 store.put(&token, key_authorization.clone().into_bytes()).await?;
                 written.push(token.clone());
-                self_check(name, &token, &key_authorization).await?;
+                // A server may not reach its own public address from inside (behind a cloud's
+                // address translation), so there only Let's Encrypt can say.
+                if !matches!(method, Method::Address(_)) {
+                    self_check(name, &token, &key_authorization).await?;
+                }
                 challenge.set_ready().await?;
             }
         }
@@ -489,7 +590,7 @@ async fn self_check(name: &str, token: &str, key_authorization: &str) -> Result<
 async fn finalize(order: &mut instant_acme::Order, name: &str) -> Result<Issued, BoxError> {
     let status = order.poll_ready(&RetryPolicy::new().timeout(Duration::from_secs(120))).await?;
     if status != OrderStatus::Ready {
-        return Err(format!("order is {status:?}: {}", describe(&order.state().error)).into());
+        return Err(format!("order is {status:?}: {}", why_not(order).await).into());
     }
     let key = rcgen::KeyPair::generate()?;
     let mut params = rcgen::CertificateParams::new(vec![name.to_owned()])?;
@@ -500,11 +601,21 @@ async fn finalize(order: &mut instant_acme::Order, name: &str) -> Result<Issued,
     Ok(Issued { cert_pem, key_pem: key.serialize_pem() })
 }
 
-fn describe(problem: &Option<instant_acme::Problem>) -> String {
-    match problem {
-        Some(p) => p.detail.clone().unwrap_or_else(|| format!("{p:?}")),
-        None => "no detail".to_owned(),
+/// What Let's Encrypt says went wrong: the order itself rarely has it, its challenges do.
+async fn why_not(order: &mut instant_acme::Order) -> String {
+    let describe = |p: &instant_acme::Problem| p.detail.clone().unwrap_or_else(|| format!("{p:?}"));
+    if let Some(problem) = &order.state().error {
+        return describe(problem);
     }
+    let mut authorizations = order.authorizations();
+    while let Some(Ok(mut authorization)) = authorizations.next().await {
+        if let Ok(state) = authorization.refresh().await
+            && let Some(problem) = state.challenges.iter().find_map(|c| c.error.as_ref())
+        {
+            return describe(problem);
+        }
+    }
+    "no detail".to_owned()
 }
 
 /// Whether `token` is what Let's Encrypt gives and the routers serve: base64url, 16-128 long.
@@ -752,6 +863,8 @@ async fn resolve(http: &Https, name: &str) -> Result<Resolved, BoxError> {
 #[derive(Debug, Default)]
 struct Answer {
     records: Vec<(String, Data)>,
+    /// The NS records in it or in its authority section, where a zone says who has a name below it.
+    servers: Vec<(String, String)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -833,18 +946,27 @@ fn parse_answer(id: u16, msg: &[u8]) -> Result<Answer, String> {
         3 => return Ok(Answer::default()),
         rcode => return Err(format!("DNS error {rcode}")),
     }
-    let (questions, records) = (u16_at(4)?, u16_at(6)?);
+    let (questions, records, authority) = (u16_at(4)?, u16_at(6)?, u16_at(8)?);
     let mut pos = 12;
     for _ in 0..questions {
         pos = read_name(msg, pos)?.1 + 4;
     }
     let mut answer = Answer::default();
-    for _ in 0..records {
+    for i in 0..records.saturating_add(authority) {
         let (owner, next) = read_name(msg, pos)?;
         pos = next;
         let (rtype, len) = (u16_at(pos)?, u16_at(pos + 8)? as usize);
         pos += 10;
         let rdata = msg.get(pos..pos + len).ok_or("short DNS record")?;
+        if rtype == NS {
+            answer.servers.push((owner, read_name(msg, pos)?.0));
+            pos += len;
+            continue;
+        }
+        if i >= records {
+            pos += len;
+            continue;
+        }
         let data = match rtype {
             TXT => {
                 let (mut value, mut i) = (Vec::new(), 0);
@@ -977,6 +1099,22 @@ mod tests {
         let at = looped.len();
         looped.extend_from_slice(&[0xc0, at as u8]);
         assert!(parse_answer(7, &looped).is_err());
+    }
+
+    #[test]
+    fn a_referral_names_the_servers_below() {
+        // What a zone's own server says of a name it handed on: nothing in the answer, the name's
+        // NS record in the authority section, the server's address after it.
+        let mut msg = make_query(7, "_acme-challenge.apps.example.com", NS).unwrap();
+        msg[2] = 0x80;
+        msg[9] = 1;
+        msg[11] = 1;
+        // The name again (a pointer to the question's), and "apps.example.com" inside it.
+        msg.extend_from_slice(&[0xc0, 12, 0, 2, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 28]);
+        msg.extend_from_slice(&[0xc0, 28, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 7]);
+        let answer = parse_answer(7, &msg).unwrap();
+        assert!(answer.records.is_empty());
+        assert_eq!(answer.servers, [("_acme-challenge.apps.example.com".to_owned(), "apps.example.com".to_owned())]);
     }
 
     #[test]

@@ -24,7 +24,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub use forkrail_common::install::{ROUTES_KEY, SETTINGS_KEY, deployment_key, project_key};
-use forkrail_common::install::{STORE_KEY, state_key, table_item, table_kind};
+use forkrail_common::routes::{Routes, private_base};
+use forkrail_common::install::{DASHBOARD_PROJECT, STORE_KEY, state_key, table_item, table_kind};
 
 use crate::table::{Items, Mode, STORE_TTL, StoreConfig};
 
@@ -62,9 +63,50 @@ pub struct Settings {
     /// Without it nothing of CloudFront's is called.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_distribution: Option<String>,
+    /// On a server of one's own without a domain for its apps, where each host is reached. It's
+    /// the routing table's, read with these settings and never written with them.
+    #[serde(skip)]
+    pub ports: Option<Ports>,
     /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
     #[serde(flatten)]
     pub unknown: forkrail_common::unknown::Unknown,
+}
+
+/// A server's address and its hosts' ports there (`forkrail_common::ports`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ports {
+    pub address: String,
+    pub of: BTreeMap<String, u16>,
+}
+
+impl Ports {
+    pub fn in_table(routes: &Routes) -> Option<Self> {
+        Some(Ports { address: routes.address.clone()?, of: routes.ports.clone() })
+    }
+
+    /// Those of `project`'s hosts, for its build.
+    pub fn of_project(&self, project: &str) -> Self {
+        let own = |host: &str| host.strip_prefix(project).is_some_and(|rest| rest.starts_with(['.', '-']));
+        Ports { address: self.address.clone(), of: self.of.iter().filter(|(host, _)| own(host)).map(|(host, port)| (host.clone(), *port)).collect() }
+    }
+
+    /// What a visitor asks for to get to `host`: `203.0.113.7:5001`, or the host itself, where
+    /// that's a name on the internet.
+    pub fn reached(ports: Option<&Ports>, host: &str) -> String {
+        match ports.filter(|_| private_base(host)).and_then(|p| Some((&p.address, p.of.get(host)?))) {
+            Some((address, port)) => format!("{address}:{port}"),
+            None => host.to_owned(),
+        }
+    }
+
+    /// The host whose address that is; anything else is a host's name already.
+    pub fn named(ports: Option<&Ports>, address: &str) -> String {
+        let at = |p: &Ports| {
+            let port: u16 = address.strip_prefix(&p.address)?.strip_prefix(':')?.parse().ok()?;
+            p.of.iter().find(|(_, of)| **of == port).map(|(host, _)| host.clone())
+        };
+        ports.and_then(at).unwrap_or_else(|| address.to_owned())
+    }
 }
 
 fn default_base_domain() -> String {
@@ -80,6 +122,7 @@ impl Default for Settings {
             addresses: Vec::new(),
             memory_limits: BTreeMap::new(),
             edge_distribution: None,
+            ports: None,
             unknown: Default::default(),
         }
     }
@@ -87,10 +130,11 @@ impl Default for Settings {
 
 impl Settings {
     /// A host's URL: `https://`, except under `.test`, which resolves nowhere and has no
-    /// certificate.
+    /// certificate. On a server without a domain, its port on the server's address.
     pub fn url(&self, host: &str) -> String {
-        let scheme = if self.base_domain == "test" || self.base_domain.ends_with(".test") { "http" } else { "https" };
-        format!("{scheme}://{host}")
+        let at = Ports::reached(self.ports.as_ref(), host);
+        let plain = at == host && (self.base_domain == "test" || self.base_domain.ends_with(".test"));
+        format!("{}://{at}", if plain { "http" } else { "https" })
     }
 }
 
@@ -213,6 +257,9 @@ pub struct Project {
     /// default if unset. With concurrent compute off that's how many requests run at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_workers: Option<u32>,
+    /// On a server: the size of the disk its apps keep files on (disks.rs), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gb: Option<u32>,
     /// The IAM role its functions run as, by name or ARN; the shared `forkrail-worker` if unset.
     /// For apps that call AWS themselves, without keys in their env vars. Takes effect on the
     /// next deploy.
@@ -289,6 +336,10 @@ pub struct Project {
     /// builds don't run out first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub large_builds: Option<LargeBuilds>,
+    /// On a server of one's own: its repository's deployments are built on GitHub's machines, by the
+    /// workflow the dashboard gives (`crates/server/src/github.rs`), not on the server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub builds_on_github: bool,
     /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
     #[serde(flatten)]
     pub unknown: forkrail_common::unknown::Unknown,
@@ -519,6 +570,8 @@ pub const BUILD_TIMEOUT_S: u64 = 45 * 60;
 /// A deployment still `building` this long after it started stopped reporting (its CLI was killed,
 /// the machine slept): it reads as `error`.
 pub const STALE_AFTER_S: u64 = BUILD_TIMEOUT_S + 5 * 60;
+/// How long a build waits for its turn on a server at most (`Status::Queued`), which keeps the line.
+pub const LONGEST_WAIT_S: u64 = 24 * 60 * 60;
 
 impl Status {
     pub fn as_str(self) -> &'static str {
@@ -537,10 +590,11 @@ impl Status {
     }
 
     /// The status as it reads at `now` (Unix seconds) for a deployment that started at `since`:
-    /// one in progress for longer than any build may run has failed.
+    /// one in progress for longer than any build may run, or wait, has failed.
     pub fn at(self, since: &str, now: u64) -> Status {
+        let most = if self == Status::Queued { LONGEST_WAIT_S + STALE_AFTER_S } else { STALE_AFTER_S };
         match parse_rfc3339(since) {
-            Some(started) if self.in_progress() && now.saturating_sub(started) > STALE_AFTER_S => Status::Error,
+            Some(started) if self.in_progress() && now.saturating_sub(started) > most => Status::Error,
             _ => self,
         }
     }
@@ -761,6 +815,12 @@ pub struct DeploymentRecord {
     /// Its queue consumers, which a router delivers its queue messages to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queues: Vec<forkrail_common::queue::Consumer>,
+    /// `daemons`, which run while it's production, and whether its package is theirs alone
+    /// (`build::Build::background`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub daemons: Vec<forkrail_common::daemons::Daemon>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
     /// The deploy hook that made it, for `via: hook`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy_hook: Option<HookRef>,
@@ -1273,7 +1333,19 @@ impl Store {
     }
 
     pub async fn settings(&self) -> Result<Settings> {
-        Ok(self.get_value(SETTINGS_KEY).await?.unwrap_or_default())
+        let mut settings: Settings = self.get_value(SETTINGS_KEY).await?.unwrap_or_default();
+        let server = crate::place::on_server();
+        if server || private_base(&settings.base_domain) {
+            let routes = self.get_value::<Routes>(ROUTES_KEY).await?;
+            settings.ports = routes.as_ref().filter(|_| private_base(&settings.base_domain)).and_then(Ports::in_table);
+            // A server's own is where its names or ports have it now, unless it was given another.
+            if server && settings.dashboard.is_none() {
+                let base = &settings.base_domain;
+                let whole = routes.is_some_and(|r| r.domains.get(base).is_some_and(|d| d.project == DASHBOARD_PROJECT));
+                settings.dashboard = Some(settings.url(&if whole { base.clone() } else { format!("{DASHBOARD_PROJECT}.{base}") }));
+            }
+        }
+        Ok(settings)
     }
 
     /// Put `body` under `key` as it is.
@@ -1639,6 +1711,20 @@ mod tests {
         let settings = |base: &str| Settings { base_domain: base.into(), ..Default::default() };
         assert_eq!(settings("forkrail.com").url("atlas.forkrail.com"), "https://atlas.forkrail.com");
         assert_eq!(settings("forkrail.test").url("pyapp.forkrail.test"), "http://pyapp.forkrail.test");
+        // On a server without a domain: the port of its address, and a custom domain as it is.
+        let ports = Ports { address: "203.0.113.7".into(), of: [("shop.forkrail.internal".to_owned(), 5001)].into() };
+        let server = Settings { ports: Some(ports), ..settings("forkrail.internal") };
+        assert_eq!(server.url("shop.forkrail.internal"), "https://203.0.113.7:5001");
+        let named = |address| Ports::named(server.ports.as_ref(), address);
+        assert_eq!(named("203.0.113.7:5001"), "shop.forkrail.internal");
+        for other in ["203.0.113.7:5002", "203.0.113.70:5001", "203.0.113.7", "shop.example.com"] {
+            assert_eq!(named(other), other);
+        }
+        assert_eq!(server.url("shop.example.com"), "https://shop.example.com");
+        // The dashboard has a port with a domain too, beside its name.
+        let ports = Ports { address: "203.0.113.7".into(), of: [("forkrail-web.apps.example.com".to_owned(), 4747)].into() };
+        assert_eq!(Settings { ports: Some(ports), ..settings("apps.example.com") }.url("forkrail-web.apps.example.com"), "https://forkrail-web.apps.example.com");
+        assert!(!serde_json::to_string(&server).unwrap().contains("5001"), "the routing table's, never written here");
     }
 
     #[test]
@@ -1675,7 +1761,9 @@ mod tests {
         assert_eq!(Status::Building.at(&started, now_secs()), Status::Building);
         let long_ago = rfc3339(now_secs() - STALE_AFTER_S - 1);
         assert_eq!(Status::Building.at(&long_ago, now_secs()), Status::Error);
-        assert_eq!(Status::Queued.at(&long_ago, now_secs()), Status::Error);
+        // One that waits for its turn on a server may for a day.
+        assert_eq!(Status::Queued.at(&long_ago, now_secs()), Status::Queued);
+        assert_eq!(Status::Queued.at(&rfc3339(now_secs() - LONGEST_WAIT_S - STALE_AFTER_S - 1), now_secs()), Status::Error);
         // A finished one stays as it ended.
         assert_eq!(Status::Ready.at(&long_ago, now_secs()), Status::Ready);
         assert_eq!(Status::Canceled.at(&long_ago, now_secs()), Status::Canceled);

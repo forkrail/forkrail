@@ -1,6 +1,9 @@
 //! Types and helpers shared by the router, the Lambda worker runtime and the CLI.
 
+pub mod boxes;
+pub mod busy;
 pub mod codecache;
+pub mod daemons;
 pub mod default_rules;
 pub mod domains;
 pub mod drains;
@@ -14,7 +17,11 @@ pub mod gather;
 #[cfg(feature = "images")]
 pub mod images;
 pub mod install;
+#[cfg(feature = "kept")]
+pub mod kept;
 pub mod loops;
+pub mod own_cert;
+pub mod ports;
 pub mod prices;
 #[cfg(feature = "rules")]
 pub mod next;
@@ -29,6 +36,8 @@ pub mod rule_groups;
 #[cfg(feature = "rules")]
 pub mod rules;
 pub mod schedules;
+#[cfg(unix)]
+pub mod service;
 pub mod statics;
 pub mod unknown;
 pub mod websocket;
@@ -181,6 +190,9 @@ pub const LOCAL_PAYLOAD_ENV: &str = "FORKRAIL_LOCAL_PAYLOAD";
 /// mode the runtime prints the same `{"errorType", "errorMessage"}` and exits with 1.
 pub const APP_START_FAILED: &str = "AppStartFailed";
 
+/// How many seconds the app has until it's listening, where that isn't Lambda's to say.
+pub const START_SECS_ENV: &str = "FORKRAIL_START_SECS";
+
 /// What the worker returns when its invocation ends.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerReport {
@@ -205,6 +217,9 @@ pub struct WorkerReport {
     /// stream's `LogLine::Net` carried all but the last moments'). None when not asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_out: Option<u64>,
+    /// How a program that always runs ended (`daemons`): `exit code 1`, `SIGKILL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -282,6 +297,10 @@ const FEATURE_LEFT: &str = "left=";
 /// request: neither side counts it as in flight.
 pub const LOGS_PATH: &str = "/_forkrail/logs";
 pub const LOGS_TOKEN_HEADER: &str = "x-forkrail-logs-token";
+
+/// To a server's own store, beside `if-none-match`: hold the answer back this many seconds, or
+/// until there's another version.
+pub const STORE_WAIT_HEADER: &str = "x-forkrail-wait";
 
 /// One line of the app's output, or a note that lines were dropped, as the worker sends them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

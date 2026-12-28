@@ -112,9 +112,10 @@ pub fn node_app(runtime: &str, entry: &str) -> bool {
 }
 
 /// Whether a deployment of `target` running `runtime` and `entry` makes the project's code cache
-/// and is published with it: a production Node app's.
+/// and is published with it: a production Node app's. Not on a server, whose store has neither the
+/// workers' folders nor the layers' way of taking one.
 pub fn ships(target: Target, runtime: &str, entry: &str) -> bool {
-    target == Target::Production && node_app(runtime, entry)
+    target == Target::Production && node_app(runtime, entry) && !crate::place::on_server()
 }
 
 /// `0` in the project's env vars turns the cache off: the runtime uses none and gives none
@@ -689,6 +690,10 @@ async fn listed(ctx: &Ctx, region: &str, folder: &str) -> Result<Vec<String>> {
 
 /// Delete every deployment's own cache of `project` from `regions`.
 pub async fn forget_live(ctx: &Ctx, project: &str, regions: &[String]) -> Result<()> {
+    // A server has none (`mode`).
+    if crate::place::on_server() {
+        return Ok(());
+    }
     let folder = codecache::folder(&worker_id(ctx).await?, &function_name(project));
     for region in regions {
         for key in listed(ctx, region, &folder).await? {

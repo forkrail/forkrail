@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use aws_sdk_lambda::error::DisplayErrorContext;
 use aws_sdk_lambda::primitives::Blob;
-use aws_sdk_lambda::types::{Architecture, Environment, FunctionCode, LastUpdateStatus, LayerVersionContentInput, Runtime, State};
+use aws_sdk_lambda::types::{Environment, FunctionCode, LastUpdateStatus, LayerVersionContentInput, Runtime, State};
 use forkrail_common::{codecache, envfile};
 
 pub use forkrail_common::install::{FUNCTION_PREFIX, PROJECT_TAG, TAG_KEY, TAG_VALUE, function_name};
@@ -81,7 +81,7 @@ impl Lambda {
                 // Required, and unused: the exec wrapper starts in place of the runtime's bootstrap.
                 .handler("unused")
                 .role(&cfg.role_arn)
-                .architectures(Architecture::Arm64)
+                .architectures(crate::place::architecture())
                 .memory_size(memory as i32)
                 .timeout(timeout)
                 .environment(environment(&cfg.env))
@@ -114,7 +114,7 @@ impl Lambda {
             .function_name(name)
             .s3_bucket(bucket)
             .s3_key(key)
-            .architectures(Architecture::Arm64)
+            .architectures(crate::place::architecture())
             .send()
             .await
             .map_err(|e| anyhow::anyhow!("updating {name}'s code: {}", DisplayErrorContext(&e)))?;
@@ -364,7 +364,7 @@ impl Lambda {
             .layer_name(layer)
             .description(description)
             .content(content)
-            .compatible_architectures(Architecture::Arm64)
+            .compatible_architectures(crate::place::architecture())
             .send()
             .await
             .map_err(|e| anyhow::anyhow!("publishing {layer}: {}", DisplayErrorContext(&e)))?;

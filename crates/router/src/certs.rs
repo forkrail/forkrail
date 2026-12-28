@@ -23,9 +23,10 @@
 //! log-export.sh turns into the `CertificateDaysLeft` metric the expiry alarm watches.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_s3::error::DisplayErrorContext;
@@ -77,6 +78,8 @@ const STATUS_REWRITE_WAITING: Duration = Duration::from_secs(10 * 60);
 /// Failed issuances of one domain in the last hour after which it waits: Let's Encrypt allows 5
 /// failed validations per name an hour.
 const MAX_FAILURES: usize = 3;
+/// How long a stand-in is good for: the most that Apple's systems take is 825 days.
+const STAND_IN_FOR: Duration = Duration::from_secs(800 * 86_400);
 /// How often the issuer logs the soonest expiry, for the alarm.
 const EXPIRY_LOG_EVERY: Duration = Duration::from_secs(3600);
 
@@ -201,6 +204,9 @@ impl Store {
 #[derive(Debug)]
 pub struct Resolver {
     base: String,
+    /// A server's own address's (`ports.rs`), for a client that names no host, as browsers don't
+    /// for an address.
+    address: RwLock<Option<Arc<CertifiedKey>>>,
     wildcard: RwLock<Option<Arc<CertifiedKey>>>,
     domains: RwLock<HashMap<String, Arc<CertifiedKey>>>,
     /// Handshakes for names it has no certificate for (scanners, mostly), and the latest such name.
@@ -212,6 +218,7 @@ impl Resolver {
     fn new(base: &str) -> Self {
         Self {
             base: base.to_owned(),
+            address: RwLock::new(None),
             wildcard: RwLock::new(None),
             domains: RwLock::new(HashMap::new()),
             unknown: AtomicU64::new(0),
@@ -256,8 +263,11 @@ impl ResolvesServerCert for Resolver {
         match hello.server_name() {
             Some(name) => self.pick(name),
             None => {
-                self.unknown.fetch_add(1, Ordering::Relaxed);
-                None
+                let key = self.address.read().unwrap().clone();
+                if key.is_none() {
+                    self.unknown.fetch_add(1, Ordering::Relaxed);
+                }
+                key
             }
         }
     }
@@ -344,6 +354,9 @@ pub struct Certs {
     resolver: Arc<Resolver>,
     /// The base domain's wildcard. Its directory also holds the ACME account.
     wildcard: Slot,
+    /// What a server of one's own has certificates for beside the domains: its address, and
+    /// `*.<base>` once it has a domain. Kept as a domain is, with a status that says what's missing.
+    own: Vec<String>,
     ready: watch::Sender<bool>,
     /// Set once the custom domains in the table at start-up have their stored certificates loaded.
     domains_loaded: watch::Sender<bool>,
@@ -359,8 +372,8 @@ pub struct Certs {
 impl Certs {
     /// `store` is the root; a certificate lives under `<name>/`, or `<name>/staging/` when `acme`
     /// uses Let's Encrypt's staging server: `<base>/` for the wildcard, `<domain>/` for a custom
-    /// domain.
-    pub fn new(base: &str, store: Store, acme: Option<Acme>) -> Arc<Self> {
+    /// domain or one of the server's `own` names.
+    pub fn new(base: &str, store: Store, acme: Option<Acme>, own: Vec<String>) -> Arc<Self> {
         let staging = acme.as_ref().is_some_and(|a| a.staging);
         let wildcard = Slot::new(&format!("*.{base}"), true, dir_for(&store, base, staging));
         Arc::new(Self {
@@ -369,12 +382,39 @@ impl Certs {
             acme,
             resolver: Arc::new(Resolver::new(base)),
             wildcard,
+            own,
             ready: watch::channel(false).0,
             domains_loaded: watch::channel(false).0,
             check_domains: Notify::new(),
             issuing: tokio::sync::Mutex::new(()),
             expiries: Default::default(),
         })
+    }
+
+    /// Until there's one for the server's own address, and for good where there can't be (one on a
+    /// home's or office's network): a certificate made here, which browsers warn about once. It's
+    /// kept, so that they don't again.
+    pub async fn stand_in(&self, address: IpAddr) -> Result<(), BoxError> {
+        let store = self.root.sub(&format!("{address}/stand-in"));
+        let kept = match (store.get("cert.pem").await?, store.get("key.pem").await?) {
+            (Some(cert), Some(key)) => load(&cert, &key).ok().filter(|l| !due(l.not_before, l.not_after, unix_now())).map(|l| (l, String::from_utf8_lossy(&cert).into_owned())),
+            _ => None,
+        };
+        let (loaded, pem) = match kept {
+            Some(kept) => kept,
+            None => {
+                let (cert, key) = own_word(address)?;
+                store.put("key.pem", key.clone().into()).await?;
+                store.put("cert.pem", cert.clone().into()).await?;
+                (load(cert.as_bytes(), key.as_bytes())?, cert)
+            }
+        };
+        let mut address = self.resolver.address.write().unwrap();
+        if address.is_none() {
+            *address = Some(loaded.key);
+            *OWN_WORD.lock().unwrap() = Some(pem);
+        }
+        Ok(())
     }
 
     pub fn resolver(&self) -> Arc<Resolver> {
@@ -437,11 +477,15 @@ impl Certs {
             poke: Arc<Notify>,
             checked_at: Option<String>,
         }
+        let with_own = |mut domains: BTreeMap<String, Option<String>>| {
+            domains.extend(self.own.iter().map(|name| (name.clone(), None)));
+            domains
+        };
         let mut tasks: HashMap<String, Task> = HashMap::new();
         // First the stored certificates of the domains the table has now, all at once, before
         // HTTPS starts; each domain's task then keeps its slot.
         let mut loading = tokio::task::JoinSet::new();
-        let initial = domains.borrow_and_update().clone();
+        let initial = with_own(domains.borrow_and_update().clone());
         for (domain, checked_at) in initial {
             let certs = self.clone();
             loading.spawn(async move {
@@ -465,7 +509,7 @@ impl Certs {
             tokio::spawn(self.clone().log_expiries());
         }
         loop {
-            let wanted = domains.borrow_and_update().clone();
+            let wanted = with_own(domains.borrow_and_update().clone());
             let gone: Vec<String> = tasks.keys().filter(|d| !wanted.contains_key(*d)).cloned().collect();
             for domain in gone {
                 if let Some(task) = tasks.remove(&domain) {
@@ -745,6 +789,9 @@ impl Certs {
         );
         if slot.base {
             *self.resolver.wildcard.write().unwrap() = Some(loaded.key);
+        } else if slot.name.parse::<std::net::IpAddr>().is_ok() {
+            *self.resolver.address.write().unwrap() = Some(loaded.key);
+            *OWN_WORD.lock().unwrap() = None;
         } else {
             self.resolver.domains.write().unwrap().insert(slot.name.clone(), loaded.key);
         }
@@ -760,6 +807,25 @@ impl Certs {
 fn dir_for(root: &Store, name: &str, staging: bool) -> Store {
     let dir = root.sub(name);
     if staging { dir.sub("staging") } else { dir }
+}
+
+/// The certificate in use for the server's address while only its own word stands behind it.
+static OWN_WORD: Mutex<Option<String>> = Mutex::new(None);
+
+/// That certificate, as PEM, for the server's own apps to take (`forkrail_common::own_cert`).
+pub fn own_word_in_use() -> Option<String> {
+    OWN_WORD.lock().unwrap().clone()
+}
+
+/// A certificate for `address` that only this server's own word stands behind, and its key.
+fn own_word(address: IpAddr) -> Result<(String, String), BoxError> {
+    let key = rcgen::KeyPair::generate()?;
+    let mut params = rcgen::CertificateParams::new(vec![address.to_string()])?;
+    params.distinguished_name.push(rcgen::DnType::CommonName, "forkrail on this server");
+    let now = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(unix_now());
+    params.not_before = now - Duration::from_secs(86_400);
+    params.not_after = now + STAND_IN_FOR;
+    Ok((params.self_signed(&key)?.pem(), key.serialize_pem()))
 }
 
 fn unix_now() -> u64 {
@@ -911,7 +977,7 @@ mod tests {
     #[tokio::test]
     async fn status_is_written_on_change_or_when_asked() {
         let dir = std::env::temp_dir().join(format!("forkrail-status-{}", forkrail_common::random_hex(4)));
-        let certs = Certs::new("forkrail.test", Store::Dir(dir.clone()), None);
+        let certs = Certs::new("forkrail.test", Store::Dir(dir.clone()), None, Vec::new());
         let slot = certs.domain_slot("api.example.test");
         let file = dir.join("api.example.test").join(STATUS_FILE);
         let read = || serde_json::from_slice::<CertStatus>(&std::fs::read(&file).unwrap()).unwrap();
@@ -941,7 +1007,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("forkrail-certs-{}", forkrail_common::random_hex(4)));
         let to = put_cert(&dir, "forkrail.test", &["*.forkrail.test"]).await;
         put_cert(&dir, "api.example.test", &["api.example.test"]).await;
-        let certs = Certs::new("forkrail.test", Store::Dir(dir.clone()), None);
+        let certs = Certs::new("forkrail.test", Store::Dir(dir.clone()), None, Vec::new());
         certs.check(&certs.wildcard, false).await.unwrap();
         certs.ready().await;
         assert_eq!(certs.wildcard.validity.lock().unwrap().map(|(_, t)| t), Some(to));

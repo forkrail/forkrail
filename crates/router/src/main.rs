@@ -10,6 +10,9 @@
 //!   once there's a certificate. Hosts the table doesn't have get 404 `DEPLOYMENT_NOT_FOUND`
 //! - `FORKRAIL_REDIRECT_LISTEN`: plain HTTP that answers 308 to the same URL over HTTPS, e.g.
 //!   `0.0.0.0:80`; off by default
+//! - `FORKRAIL_OWN_LISTEN`: on a server of one's own, where its boxes' connections to its own public
+//!   addresses arrive (`boxes::OWN_PORT`), so an app that calls itself is answered to the last while
+//!   the router stops. Without it they come in among the visitors'
 //! - `FORKRAIL_BASE_DOMAIN`: deployments' hosts are one label under it, e.g. `forkrail.com`. Only
 //!   such hosts make the router read the table again when it doesn't know them, and it's the name
 //!   on the certificate. Required with `FORKRAIL_TLS_LISTEN`
@@ -102,6 +105,12 @@
 //! - `FORKRAIL_RUNTIME_BIN`: path to the runtime binary, to run workers as local processes instead:
 //!   the default pool runs the app the router's environment names (`FORKRAIL_APP_DIR`,
 //!   `FORKRAIL_APP_ENTRY`, or echo), and each deployment the app its table entry's `env` names
+//! - `FORKRAIL_BOXES`: the helper's socket (`/run/forkrail/helper.sock`), to run deployments in
+//!   locked boxes on this server instead (`boxes.rs`), with `FORKRAIL_BOX_SLEEP_SECS` (60: an unused
+//!   box's memory goes to swap after this long), `FORKRAIL_BOX_STOP_SECS` (86400: it ends) and
+//!   `FORKRAIL_BOX_SHORT_PCT` (15: with less of the server's memory available than this, unused
+//!   boxes go to swap at once). Workers dial the tunnel at the boxes' side of the server, so
+//!   `FORKRAIL_TUNNEL_LISTEN` and `FORKRAIL_TUNNEL_ADDR` are `198.18.0.1:7443`
 //! - `FORKRAIL_DEFAULT_POOL`: `0` turns the default pool off, so unknown hosts get 404
 //!   `DEPLOYMENT_NOT_FOUND`. Without `FORKRAIL_FUNCTION` or `FORKRAIL_RUNTIME_BIN` there's none
 //! - `FORKRAIL_MAX_WORKERS`: workers open at once across all pools, or `none` (the default): as
@@ -112,7 +121,7 @@
 //! - `FORKRAIL_MAX_DURATION_SECS`: the default pool's maxDuration, default 300: a request
 //!   unanswered by then gets 504 `FUNCTION_INVOCATION_TIMEOUT`, and its stream is reset.
 //!   Deployments set their own (`max_duration_s`)
-//! - `FORKRAIL_MAX_INFLIGHT`: concurrent requests per worker, default 10
+//! - `FORKRAIL_MAX_INFLIGHT`: concurrent requests per worker, default 10, or 800 in boxes
 //! - `FORKRAIL_IDLE_MS`: retire a worker after this long idle; `auto` (the default) keeps it only as
 //!   long as that's cheaper than a new invocation, from the deployment's memory size (24 ms at
 //!   640 MB, see `economic_idle_ms`). Once the function has had nothing in flight for this long,
@@ -229,7 +238,9 @@
 //!   it (`ja4` in the access log, `ja4_digest` conditions, `ja4` rate-limit keys)
 //! - System mitigations (see `shield.rs`), before everything for every project:
 //!   `FORKRAIL_SHIELD_CONNECTIONS` (default 256 open per address), `FORKRAIL_SHIELD_REQUESTS`
-//!   (default 5,000 per address in 10 s, then a block of `FORKRAIL_SHIELD_BLOCK_S`, default 600);
+//!   (default 5,000 per address in 10 s, then a block of `FORKRAIL_SHIELD_BLOCK_S`, default 600),
+//!   `FORKRAIL_SHIELD_OPEN` (connections open from all addresses together: on a server of one's own
+//!   as many as take a quarter of its memory, else no limit);
 //!   the routing table's `mitigations` set the install's own limits in their place, pause them,
 //!   or leave addresses alone
 //! - Bulk redirects (a deployment's `bulkRedirectsPath`, and a project's own from `projects` in the
@@ -239,12 +250,15 @@
 //!   (`http://host:8123` or `https://host:8443`) instead of writing them to the router's log for
 //!   Vector, which costs about ten times the CPU (see `sink.rs`). With it:
 //!   `FORKRAIL_CLICKHOUSE_DATABASE` (default `forkrail`), `FORKRAIL_CLICKHOUSE_USER` (default
-//!   `ingest`), `FORKRAIL_CLICKHOUSE_PASSWORD_FILE` (default `/etc/forkrail/ch_password`),
+//!   `ingest`), `FORKRAIL_CLICKHOUSE_PASSWORD_FILE` (default `/etc/forkrail/ch_password`) or
+//!   the password itself in `FORKRAIL_CLICKHOUSE_PASSWORD`,
 //!   `FORKRAIL_CLICKHOUSE_CA` (a PEM file: the server's certificate must be one of these),
 //!   `FORKRAIL_CLICKHOUSE_GZIP` (default `1` for https, `0` for http), `FORKRAIL_ROUTER_ID` (this
 //!   router's name on every row, the instance id), and for when ClickHouse can't be reached
 //!   `FORKRAIL_LOG_SPILL_DIR` (default `spill` under `FORKRAIL_LOG_DIR`) and
 //!   `FORKRAIL_LOG_SPILL_MB` (default 2048)
+//! - `FORKRAIL_LOG_ROWS=1`: the router's own log goes the same way, as the rows Vector makes of it
+//!   (see `rows.rs`), and requests aren't printed: on a server without Vector
 //! - App logs: each request keeps what Vercel allows it (256 lines, 1 MB of text, all of its
 //!   outgoing call reports), with no limit per second; lines outside any request share a bucket
 //!   per deployment. What isn't kept is counted on the request's access log line
@@ -312,13 +326,16 @@
 
 mod acme;
 mod bots;
+mod boxes;
 mod budgets;
 mod buffers;
+mod builds;
 mod cache;
 mod certs;
 mod challenge;
 mod compress;
 mod default_rules;
+mod dns;
 mod drains;
 mod early;
 mod edge_cache;
@@ -332,6 +349,7 @@ mod ending;
 mod events;
 mod firewall;
 mod front;
+mod gate;
 mod geo;
 mod images;
 mod insights;
@@ -339,8 +357,12 @@ mod ja4;
 mod keepwarm;
 mod logs;
 mod loops;
+mod moved;
+mod overflow;
 mod own_host;
+mod own_page;
 mod pool;
+mod ports;
 mod protection;
 mod project_shield;
 mod proxy;
@@ -348,6 +370,7 @@ mod ratelimit;
 mod registry;
 mod relay;
 mod routers;
+mod rows;
 mod queue;
 mod queue_line;
 mod schedules;
@@ -359,6 +382,7 @@ mod spend;
 mod statics;
 mod tls;
 mod tunnel;
+mod uploads;
 mod visitor;
 mod wire;
 mod workflow;
@@ -373,6 +397,7 @@ use std::time::Duration;
 use aws_config::{BehaviorVersion, ConfigLoader, Region};
 use aws_config::retry::RetryConfig;
 use aws_config::timeout::TimeoutConfig;
+use forkrail_common::kept;
 use forkrail_common::routes::{DEFAULT_MEMORY_MB, economic_idle_ms, normalize_host};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -396,15 +421,31 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// On shutdown, how long in-flight requests get to finish.
+/// The same on a server of one's own, where many apps may start at once on one or two processors,
+/// and nothing is won by giving up on an app that's nearly there. The app itself gets
+/// `boxes::START_SECS`, after it had its turn (`boxes::LINE`): who asked first gets its answer, or
+/// hears that it couldn't start.
+const ACQUIRE_TIMEOUT_IN_BOXES: Duration = Duration::from_secs(boxes::START_SECS + 5);
+const CONNECT_TIMEOUT_IN_BOXES: Duration = Duration::from_secs(boxes::LINE.as_secs() + boxes::START_SECS + 5);
+/// On shutdown, how long in-flight requests get to finish: the second where every new visitor waits
+/// for that (`kept.rs`).
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const DRAIN_TIMEOUT_KEPT: Duration = Duration::from_secs(10);
+/// And how long it waits for the programs that always run (`Registry::end_daemons`), which end by
+/// themselves without it.
+const DAEMONS_END: Duration = Duration::from_millis(500);
 /// An HTTP/1 client must send a request's headers within this, idle keep-alive time included.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(20);
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// As long for its TLS handshake: a phone's line may stand still for some seconds.
+const TLS_HANDSHAKE_TIMEOUT: Duration = HEADER_READ_TIMEOUT;
+/// An HTTP/2 connection with nothing under way for this long is let go: browsers end theirs sooner.
+const UNUSED: Duration = Duration::from_secs(300);
 /// At start-up, how long HTTPS waits for custom domains' stored certificates.
 const DOMAINS_LOAD_WAIT: Duration = Duration::from_secs(5);
 /// How long start-up waits for the firewall's configurations before serving.
 const FIREWALL_LOAD_WAIT: Duration = Duration::from_secs(10);
+/// After start-up, when the last of the kept sockets is taken that will be (`kept.rs`).
+const FORGET_KEPT_AFTER: Duration = Duration::from_secs(30);
 /// Connections the kernel queues for a listener before the router accepts them.
 const LISTEN_BACKLOG: i32 = 4096;
 /// The log writer's buffer: written out whenever the lines waiting for it run out.
@@ -424,6 +465,16 @@ pub(crate) fn draining() -> bool {
 /// connection just as the router closes it. As long as the idle timeout, so an idle connection is
 /// closed no sooner than it would have been anyway. The new router is serving meanwhile.
 const CLOSE_GRACE: Duration = HEADER_READ_TIMEOUT;
+/// The same where visitors wait for the new router (`kept.rs`): for the next request of a connection
+/// that had one just now (`QUIET`), since it may be on its way. One that's been quiet for longer is
+/// closed at once, or everybody would wait for nothing.
+const CLOSE_GRACE_KEPT: Duration = Duration::from_secs(1);
+const QUIET: Duration = Duration::from_secs(2);
+/// And how long a connection has there, from when it opened, to make its first request, the TLS
+/// handshake before it included: over a slow line that's what a visitor who just came is about to do.
+const FIRST_GRACE_KEPT: Duration = Duration::from_secs(3);
+/// How often it looks whether that has come.
+const FIRST_LOOK: Duration = Duration::from_millis(50);
 
 /// TLS handshakes that failed or timed out since the last summary.
 static TLS_FAILED: AtomicU64 = AtomicU64::new(0);
@@ -589,6 +640,20 @@ async fn files_s3_client() -> aws_sdk_s3::Client {
     aws_sdk_s3::Client::new(&config)
 }
 
+/// On a server: what Lambda sets for a function with the dashboard's role, whose key pair to the
+/// store is in this router's own settings, and that it's on a server. Nothing without one.
+fn dashboard_key() -> std::collections::BTreeMap<String, String> {
+    let set = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let (Some(id), Some(secret)) = (set("FORKRAIL_DASHBOARD_KEY_ID"), set("FORKRAIL_DASHBOARD_KEY")) else { return Default::default() };
+    let shared = ["AWS_REGION", "AWS_ENDPOINT_URL"].into_iter().filter_map(|name| Some((name.to_owned(), set(name)?)));
+    shared.chain([("AWS_ACCESS_KEY_ID".to_owned(), id), ("AWS_SECRET_ACCESS_KEY".to_owned(), secret), ("FORKRAIL_SERVER".to_owned(), "1".to_owned())]).collect()
+}
+
+/// On a server of one's own: the socket of the helper that makes apps' boxes (`FORKRAIL_BOXES`).
+fn boxes_helper() -> Option<String> {
+    std::env::var("FORKRAIL_BOXES").ok().filter(|p| !p.is_empty())
+}
+
 /// The routing table's source, how workers start, and the default pool, from the environment.
 async fn registry_from_env(template: PoolConfig, base_domain: Option<String>) -> Result<Arc<Registry>, BoxError> {
     let function = std::env::var("FORKRAIL_FUNCTION").ok();
@@ -598,6 +663,19 @@ async fn registry_from_env(template: PoolConfig, base_domain: Option<String>) ->
         return Err("set FORKRAIL_ROUTES, FORKRAIL_FUNCTION or FORKRAIL_RUNTIME_BIN".into());
     }
     let backend = match (&function, runtime_bin) {
+        _ if let Some(helper) = boxes_helper() => Backend::Boxes(
+            boxes::Boxes::start(
+                boxes::Settings {
+                    helper: helper.into(),
+                    sleep_after: Duration::from_secs(env_num("FORKRAIL_BOX_SLEEP_SECS", 60)?),
+                    stop_after: Duration::from_secs(env_num("FORKRAIL_BOX_STOP_SECS", 24 * 3600)?),
+                    short_pct: env_num("FORKRAIL_BOX_SHORT_PCT", 15)?,
+                    dashboard: dashboard_key(),
+                },
+                aws_sdk_lambda::Client::new(&in_state_region(aws_config::defaults(BehaviorVersion::latest())).timeout_config(TimeoutConfig::builder().operation_timeout(Duration::from_secs(10)).build()).load().await),
+            )
+            .await?,
+        ),
         (None, Some(bin)) => Backend::Local(bin),
         _ => Backend::Lambda(Lambdas::new(lambda_config().await, std::env::var("FORKRAIL_HOME_REGION").ok())),
     };
@@ -605,7 +683,7 @@ async fn registry_from_env(template: PoolConfig, base_domain: Option<String>) ->
     // the first read of the table below is.
     spend::init(match &backend {
         Backend::Lambda(lambdas) => &lambdas.here,
-        Backend::Local(_) => "",
+        Backend::Local(_) | Backend::Boxes(_) => "",
     });
     let default_pool = match (&backend, function) {
         _ if env_or("FORKRAIL_DEFAULT_POOL", "1") == "0" => None,
@@ -613,7 +691,7 @@ async fn registry_from_env(template: PoolConfig, base_domain: Option<String>) ->
             Some(Spawner::Lambda { client: lambdas.client(&lambdas.here), function, qualifier: None })
         }
         (Backend::Local(bin), _) => Some(Spawner::Local { bin: bin.clone(), env: Vec::new(), isolated: false }),
-        (Backend::Lambda(_), None) => None,
+        (Backend::Lambda(_), None) | (Backend::Boxes(_), _) => None,
     }
     .map(|spawner| Pool::new(template.clone(), spawner));
     if let Some(pool) = &default_pool {
@@ -632,7 +710,10 @@ async fn registry_from_env(template: PoolConfig, base_domain: Option<String>) ->
     if polled {
         registry.refresh().await;
         let every = Duration::from_millis(env_num("FORKRAIL_ROUTES_POLL_MS", 1000)?.max(100));
-        tokio::spawn(registry.clone().poll(every));
+        match boxes_helper() {
+            Some(_) => tokio::spawn(registry.clone().follow(every)),
+            None => tokio::spawn(registry.clone().poll(every)),
+        };
     }
     Ok(registry)
 }
@@ -678,8 +759,8 @@ async fn statics_from_env() -> Result<Option<Arc<statics::Statics>>, BoxError> {
 }
 
 /// Image Optimization, when there are static files to make images of: the optimizer function in
-/// this region, or a local one at `FORKRAIL_IMAGE_URL`, keeping what it makes in the install's one
-/// store (`image_store`).
+/// this region, on a server the same in a box, or a local one at `FORKRAIL_IMAGE_URL`, keeping what
+/// it makes in the install's one store (`image_store`).
 async fn images_from_env(statics: Option<Arc<statics::Statics>>) -> Result<Option<Arc<images::Images>>, BoxError> {
     let Some(statics) = statics else { return Ok(None) };
     let kept = image_store(&statics).await;
@@ -690,6 +771,7 @@ async fn images_from_env(statics: Option<Arc<statics::Statics>>) -> Result<Optio
             let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build_http();
             images::Optimizer::Http { url: url.parse().map_err(|e| format!("FORKRAIL_IMAGE_URL: {e}"))?, client }
         }
+        None if boxes_helper().is_some() => images::Optimizer::Boxed(Default::default()),
         None => {
             let function = env_or("FORKRAIL_IMAGE_FUNCTION", "forkrail-image");
             let config = aws_config::defaults(BehaviorVersion::latest())
@@ -782,10 +864,10 @@ fn state_bucket() -> Option<String> {
 /// The link to the other routers (`cache/peers.rs`): the routers known now (`routers.rs`), this
 /// router's region (`AWS_REGION`), home's (`FORKRAIL_STATE_REGION`), and the routers' shared key.
 /// Every router of an install whose table is in S3 has one, alone or not, so a router added later
-/// links to it; a local run only with `FORKRAIL_PEERS`.
+/// links to it; a local run, and a server of one's own, only with `FORKRAIL_PEERS`.
 async fn link_from(routers: &routers::Routers) -> Result<Option<Arc<cache::Link>>, BoxError> {
     let named = !env_or("FORKRAIL_PEERS", "").trim().is_empty();
-    if !named && state_bucket().is_none() {
+    if !named && (state_bucket().is_none() || boxes_helper().is_some()) {
         return Ok(None);
     }
     let me = routers.me.clone();
@@ -836,7 +918,7 @@ async fn peer_key() -> Option<Vec<u8>> {
 }
 
 /// The certificate for the TLS listener, from the environment.
-async fn certs_from_env(base: &str) -> Result<Arc<Certs>, BoxError> {
+async fn certs_from_env(base: &str, own: Vec<String>) -> Result<Arc<Certs>, BoxError> {
     let spec = std::env::var("FORKRAIL_TLS_CERTS").map_err(|_| "FORKRAIL_TLS_LISTEN needs FORKRAIL_TLS_CERTS")?;
     let store = if spec.starts_with("s3://") {
         let client = s3_client().await;
@@ -859,12 +941,16 @@ async fn certs_from_env(base: &str) -> Result<Arc<Certs>, BoxError> {
             ssm: ssm_client().await,
             http01: Some(challenge_store(&store).await?),
             addresses,
+            dns: match std::env::var("FORKRAIL_DNS_LISTEN").ok().filter(|v| !v.is_empty()) {
+                Some(listen) => Some(listen.parse().map_err(|e| format!("FORKRAIL_DNS_LISTEN: {listen}: {e}"))?),
+                None => None,
+            },
             cache: Default::default(),
         })
     } else {
         None
     };
-    Ok(Certs::new(base, store, acme))
+    Ok(Certs::new(base, store, acme, own))
 }
 
 /// Where HTTP-01 key authorizations are kept: `FORKRAIL_ACME_CHALLENGES`, or `acme/http-01` beside
@@ -928,7 +1014,12 @@ fn tls_acceptor(certs: &Certs) -> Result<TlsAcceptor, BoxError> {
 enum Listener {
     Plain(Entry),
     Tls,
+    /// HTTPS on one host's own port (`ports.rs`).
+    Port(u16),
     Redirect,
+    /// What the server's own boxes ask of its public addresses, by the port they asked for: 0 until a
+    /// connection says it (`ports::asked_for`).
+    Apart(u16),
 }
 
 /// Accept connections on `listener` until `stop`, then let them finish.
@@ -946,10 +1037,25 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
     let edge_server = Arc::new(edge_server);
     // Every open connection holds a receiver, and finishes what it carries once told.
     let (finish, _) = tokio::sync::watch::channel(false);
+    // Visitors that the server before this one passes on, once it has said who they are.
+    let (passed_on, mut of_before) = mpsc::channel(64);
+    // Gone once it takes no more visitors, but those who were passed on already: they're about to say
+    // who they are, and until then nobody but `moved::hand_over` has their connection.
+    let mut passed_on = Some(passed_on);
+    let mut until = tokio::time::Instant::now();
     loop {
-        let accepted = tokio::select! {
-            accepted = listener.accept() => accepted,
-            _ = stop.wait_for(|stop| *stop) => break,
+        let (accepted, own) = tokio::select! {
+            accepted = listener.accept(), if passed_on.is_some() => (accepted, true),
+            visitor = of_before.recv() => match visitor {
+                Some(visitor) => (Ok(visitor), false),
+                None => break,
+            },
+            _ = stop.wait_for(|stop| *stop), if passed_on.is_some() => {
+                passed_on = None;
+                until = tokio::time::Instant::now() + FIRST_GRACE_KEPT;
+                continue;
+            }
+            () = tokio::time::sleep_until(until), if passed_on.is_none() => break,
         };
         let (tcp, peer) = match accepted {
             Ok(accepted) => accepted,
@@ -959,6 +1065,22 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
+        };
+        if own
+            && let Some(passed_on) = &passed_on
+            && matches!(kind, Listener::Tls | Listener::Redirect)
+            && moved::passes_on(peer.ip())
+        {
+            tokio::spawn(moved::hand_over(tcp, peer, passed_on.clone()));
+            continue;
+        }
+        let opened = std::time::Instant::now();
+        let kind = match kind {
+            Listener::Apart(_) => match ports::asked_for(&tcp) {
+                Some(port) => Listener::Apart(port),
+                None => continue,
+            },
+            kind => kind,
         };
         // The system mitigations first: a blocked address, or one with too many connections open,
         // is closed before anything is spent on it (no handshake, no log line). An edge of the
@@ -992,7 +1114,7 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
         let (proxy, tls) = (proxy.clone(), tls.clone());
         tokio::spawn(async move {
             match (kind, tls) {
-                (Listener::Tls, Some(tls)) => {
+                (Listener::Tls | Listener::Port(_) | Listener::Apart(443..), Some(tls)) => {
                     // In the connection's task, so a slow handshake never holds up accepting. The
                     // ClientHello is read first for the client's JA4 fingerprint, then handed to
                     // rustls as it came.
@@ -1006,19 +1128,31 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
                         let stream = tls.accept(ja4::Rewind::new(hello, tcp)).await?;
                         Ok::<_, std::io::Error>((stream, ja4.map(Arc::<str>::from), early))
                     };
-                    match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await {
-                        Ok(Ok((stream, ja4, early))) => connection(stream, peer, Listener::Tls, &server, proxy, finish, ja4, early, meter, edge, wire, &standing).await,
-                        Ok(Err(e)) => {
+                    let mut ending = finish.clone();
+                    let time_is_up = async move {
+                        let stopping = async {
+                            let _ = ending.wait_for(|finish| *finish).await.map(drop);
+                            tokio::time::sleep(kept::or(FIRST_GRACE_KEPT.saturating_sub(opened.elapsed()), TLS_HANDSHAKE_TIMEOUT)).await;
+                        };
+                        let _ = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, stopping).await;
+                    };
+                    let shaken = tokio::select! {
+                        shaken = handshake => Some(shaken),
+                        () = time_is_up => None,
+                    };
+                    match shaken {
+                        Some(Ok((stream, ja4, early))) => connection(stream, peer, kind, &server, proxy, finish, ja4, early, meter, edge, wire, &standing, opened).await,
+                        Some(Err(e)) => {
                             TLS_FAILED.fetch_add(1, Ordering::Relaxed);
                             debug!(%peer, error = %e, "TLS handshake failed");
                         }
-                        Err(_) => {
+                        None => {
                             TLS_TIMED_OUT.fetch_add(1, Ordering::Relaxed);
                             debug!(%peer, "TLS handshake timed out");
                         }
                     }
                 }
-                (kind, _) => connection(tcp, peer, kind, &server, proxy, finish, None, None, meter, false, wire, &standing).await,
+                (kind, _) => connection(tcp, peer, kind, &server, proxy, finish, None, None, meter, false, wire, &standing, opened).await,
             }
             // Its last counts, a failed handshake's included (they're the install's), unless a
             // WebSocket has the connection now: then they're taken when that ends.
@@ -1026,7 +1160,8 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
         });
     }
     drop(listener);
-    let until = tokio::time::Instant::now() + CLOSE_GRACE;
+    // Where visitors wait, each connection knows by itself how long it's worth waiting for (`carry`).
+    let until = tokio::time::Instant::now() + kept::or(Duration::ZERO, CLOSE_GRACE);
     while finish.receiver_count() > 0 && tokio::time::Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1057,25 +1192,80 @@ pub struct StandingOf(pub std::sync::Weak<Standing>);
 
 /// While the router drains, an HTTP/1 response asks the client to close the connection after it.
 /// On HTTP/2 its end goes with its last piece (`ending.rs`).
-fn closing(mut response: hyper::Response<proxy::ResponseBody>, version: hyper::Version, ends: &Arc<ending::Ends>) -> hyper::Response<proxy::ResponseBody> {
+fn closing(mut response: hyper::Response<proxy::ResponseBody>, version: hyper::Version, asked: ending::Asked) -> hyper::Response<proxy::ResponseBody> {
     // Not on a WebSocket's 101: the connection is the socket's from then on (`proxy::socket`).
     if version <= hyper::Version::HTTP_11 && DRAINING.load(Ordering::Relaxed) && response.status() != hyper::StatusCode::SWITCHING_PROTOCOLS {
         response.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("close"));
     }
-    ending::with_last(response, version, ends)
+    ending::with_last(response, version, asked)
 }
 
 /// Run a connection to its end. It takes no more requests, and finishes those it has, once the
-/// router drains (`finish`) or it has sent too many empty frames (`ending.rs`).
-async fn carry<C: GracefulConnection<Error = BoxError>>(conn: C, mut finish: tokio::sync::watch::Receiver<bool>, ends: Arc<ending::Ends>) -> Result<(), BoxError> {
+/// router drains (`finish`), it has sent too many empty frames (`ending.rs`), or it asks for nothing:
+/// not for its first request within `HEADER_READ_TIMEOUT`, nor for another within `UNUSED`. (Between
+/// two requests of HTTP/1 it's the server's own timer that ends it.) An `edge`'s is CloudFront's to
+/// end. `carried` counts its requests, and `opened` is when it was made.
+async fn carry<C: GracefulConnection<Error = BoxError>>(conn: C, mut finish: tokio::sync::watch::Receiver<bool>, ends: Arc<ending::Ends>, carried: &std::sync::atomic::AtomicU32, edge: bool, opened: std::time::Instant) -> Result<(), BoxError> {
     let mut conn = std::pin::pin!(conn);
-    tokio::select! {
+    let unused = ends.unused(|| match carried.load(Ordering::Relaxed) {
+        0 => HEADER_READ_TIMEOUT,
+        _ if ends.is_http2() => UNUSED,
+        _ => Duration::from_secs(24 * 3600),
+    });
+    let unused = tokio::select! {
         ended = conn.as_mut() => return ended,
-        _ = finish.wait_for(|finish| *finish) => {}
-        _ = ends.worn() => {}
+        _ = finish.wait_for(|finish| *finish) => false,
+        _ = ends.worn() => false,
+        () = unused, if !edge => true,
+    };
+    if unused {
+        conn.as_mut().graceful_shutdown();
+        loop {
+            if let Ok(ended) = tokio::time::timeout(HEADER_READ_TIMEOUT, conn.as_mut()).await {
+                return ended;
+            }
+            // An HTTP/2 client says that it has heard, or it's cut off. What it asked for just before
+            // is still answered.
+            if carried.load(Ordering::Relaxed) == 0 || ends.is_http2() && ends.quiet().is_some() {
+                return Ok(());
+            }
+        }
+    }
+    if !kept::on() {
+        conn.as_mut().graceful_shutdown();
+        return conn.await;
+    }
+    // Visitors wait for the next router: nobody here gets longer than they may still need.
+    let asked = carried.load(Ordering::Relaxed);
+    let until = tokio::time::Instant::now() + patience(asked, ends.is_http2(), ends.quiet(), opened.elapsed());
+    while carried.load(Ordering::Relaxed) == asked && tokio::time::Instant::now() < until {
+        if let Ok(ended) = tokio::time::timeout(FIRST_LOOK, conn.as_mut()).await {
+            return ended;
+        }
+    }
+    if carried.load(Ordering::Relaxed) == 0 {
+        return Ok(());
     }
     conn.as_mut().graceful_shutdown();
-    conn.await
+    loop {
+        if let Ok(ended) = tokio::time::timeout(CLOSE_GRACE_KEPT, conn.as_mut()).await {
+            return ended;
+        }
+        // An HTTP/2 client says that it has heard, unless it sleeps or is gone.
+        if ends.is_http2() && ends.quiet().is_some_and(|quiet| quiet >= CLOSE_GRACE_KEPT) {
+            return Ok(());
+        }
+    }
+}
+
+/// While visitors wait for the next router: how long a connection may still take to make its next
+/// request, or its first. HTTP/2 needs none, whose client is told which of its requests were taken.
+fn patience(asked: u32, http2: bool, quiet: Option<Duration>, open: Duration) -> Duration {
+    match quiet {
+        _ if asked == 0 => FIRST_GRACE_KEPT.saturating_sub(open),
+        Some(quiet) if !http2 && quiet < QUIET => CLOSE_GRACE_KEPT,
+        _ => Duration::ZERO,
+    }
 }
 
 async fn connection<IO>(
@@ -1091,33 +1281,38 @@ async fn connection<IO>(
     edge: bool,
     wire: proxy::socket::Wire,
     standing: &Arc<Standing>,
+    opened: std::time::Instant,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let io = TokioIo::new(io);
-    let opened = std::time::Instant::now();
     // How many requests the connection has carried: each request's place on it (`front::ConnSeq`).
     let carried = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let ends = Arc::new(ending::Ends::default());
     let of_each = ends.clone();
     let result = match kind {
-        Listener::Redirect => {
+        Listener::Redirect | Listener::Apart(..443) => {
             let meter = meter.clone();
+            let seq = carried.clone();
             let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                seq.fetch_add(1, Ordering::Relaxed);
+                let asked = of_each.asked(req.version(), req.headers());
                 if let Some(meter) = &meter {
                     req.extensions_mut().insert(meter.clone());
                 }
                 let version = req.version();
                 let response = proxy::port80(req, proxy.clone(), peer);
-                let ends = of_each.clone();
-                async move { Ok::<_, Infallible>(closing(response.await, version, &ends)) }
+                async move { Ok::<_, Infallible>(closing(response.await, version, asked)) }
             });
-            carry(server.serve_connection(io, service).into_owned(), finish, ends.clone()).await
+            carry(server.serve_connection(io, service).into_owned(), finish, ends.clone(), &carried, edge, opened).await
         }
         Listener::Plain(entry) => {
             let meter = meter.clone();
             let standing = StandingOf(Arc::downgrade(standing));
+            let seq = carried.clone();
             let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                seq.fetch_add(1, Ordering::Relaxed);
+                let asked = of_each.asked(req.version(), req.headers());
                 if let Some(meter) = &meter {
                     req.extensions_mut().insert(meter.clone());
                 }
@@ -1125,12 +1320,11 @@ async fn connection<IO>(
                 req.extensions_mut().insert(standing.clone());
                 let version = req.version();
                 let response = proxy::handle(req, proxy.clone(), peer, entry);
-                let ends = of_each.clone();
-                async move { response.await.map(|r| closing(r, version, &ends)) }
+                async move { response.await.map(|r| closing(r, version, asked)) }
             });
-            carry(server.serve_connection_with_upgrades(io, service).into_owned(), finish, ends.clone()).await
+            carry(server.serve_connection_with_upgrades(io, service).into_owned(), finish, ends.clone(), &carried, edge, opened).await
         }
-        Listener::Tls => {
+        Listener::Tls | Listener::Port(_) | Listener::Apart(_) => {
             // A worker started at the handshake is kept for the connection's first request until
             // it has its answer (or the connection ends).
             let early = std::sync::Mutex::new(early);
@@ -1141,6 +1335,7 @@ async fn connection<IO>(
                 if let Some(ja4) = &ja4 {
                     req.extensions_mut().insert(proxy::Ja4(ja4.clone()));
                 }
+                let asked = of_each.asked(req.version(), req.headers());
                 req.extensions_mut().insert(front::ConnSeq(seq.fetch_add(1, Ordering::Relaxed).saturating_add(1)));
                 if let Some(meter) = &meter {
                     req.extensions_mut().insert(meter.clone());
@@ -1149,15 +1344,19 @@ async fn connection<IO>(
                 req.extensions_mut().insert(standing.clone());
                 let version = req.version();
                 let expected = early.lock().unwrap().take();
-                let response = proxy::handle(req, proxy.clone(), peer, Entry::Https);
-                let ends = of_each.clone();
+                let proxy = proxy.clone();
+                let call = matches!(kind, Listener::Apart(_)).then(ports::Call::new);
                 async move {
-                    let response = response.await;
+                    let _call = call;
+                    let response = match kind {
+                        Listener::Port(port) | Listener::Apart(port @ 444..) => proxy::handle_port(req, proxy, peer, port).await,
+                        _ => proxy::handle(req, proxy, peer, Entry::Https).await,
+                    };
                     drop(expected);
-                    response.map(|r| closing(r, version, &ends))
+                    response.map(|r| closing(r, version, asked))
                 }
             });
-            carry(server.serve_connection_with_upgrades(io, service).into_owned(), finish, ends.clone()).await
+            carry(server.serve_connection_with_upgrades(io, service).into_owned(), finish, ends.clone(), &carried, edge, opened).await
         }
     };
     if edge {
@@ -1191,14 +1390,21 @@ fn edge_end(result: &Result<(), BoxError>) -> String {
 /// process before the old one stops. Once the old one closes its listeners, every new connection
 /// goes to the new one, and with `net.ipv4.tcp_migrate_req` so do those already queued on the old.
 /// Linux lets only processes of the same user share a port this way.
+///
+/// Where the router before this one left its socket (`kept.rs`), it's that one.
 fn shared_listener(addr: &str) -> Result<TcpListener, BoxError> {
     let addr: SocketAddr = addr.parse().map_err(|e| format!("{addr}: {e}"))?;
+    if let Some(socket) = kept::take(addr) {
+        socket.set_nonblocking(true)?;
+        return Ok(TcpListener::from_std(socket)?);
+    }
     let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     socket.set_reuse_address(true)?;
     socket.set_reuse_port(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into()).map_err(|e| format!("binding {addr}: {e}"))?;
     socket.listen(LISTEN_BACKLOG)?;
+    kept::keep(addr, &socket);
     Ok(TcpListener::from_std(socket.into())?)
 }
 
@@ -1220,26 +1426,6 @@ async fn tunnel_listener(listen: &str, advertise: &str) -> Result<(TcpListener, 
     Err(format!("no tunnel address free in {listen:?} ({})", last.unwrap_or_default()).into())
 }
 
-/// Tell systemd the router is serving (`Type=notify`), if it's watching. A restart waits for this
-/// before it stops the old router.
-fn notify_ready() {
-    let Ok(path) = std::env::var("NOTIFY_SOCKET") else { return };
-    let sent = (|| {
-        let socket = std::os::unix::net::UnixDatagram::unbound()?;
-        #[cfg(target_os = "linux")]
-        if let Some(name) = path.strip_prefix('@') {
-            use std::os::linux::net::SocketAddrExt;
-            let addr = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
-            return socket.send_to_addr(b"READY=1", &addr);
-        }
-        socket.send_to(b"READY=1", &path)
-    })();
-    match sent {
-        Ok(_) => info!("told systemd the router is ready"),
-        Err(e) => warn!(error = %e, "telling systemd the router is ready failed"),
-    }
-}
-
 /// Without `FORKRAIL_LOG_DIR`, everything goes to stdout. With it, to hourly files there
 /// (`router.YYYY-MM-DD-HH.log`), written by a background thread through a buffer, so a request
 /// never waits on a write; warnings also go to stderr, which systemd keeps in the journal. The
@@ -1253,6 +1439,13 @@ fn init_logging() -> Result<Option<tracing_appender::non_blocking::WorkerGuard>,
     use tracing_subscriber::filter::LevelFilter;
     use tracing_subscriber::prelude::*;
     let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    if env_or("FORKRAIL_LOG_ROWS", "0") == "1" {
+        tracing_subscriber::registry()
+            .with(rows::Rows(sink::get).with_filter(filter()))
+            .with(tracing_subscriber::fmt::layer().with_ansi(false).with_filter(rows::Printed::new(filter())))
+            .init();
+        return Ok(None);
+    }
     let Ok(dir) = std::env::var("FORKRAIL_LOG_DIR") else {
         tracing_subscriber::fmt().with_env_filter(filter()).init();
         return Ok(None);
@@ -1336,6 +1529,9 @@ fn start_pages(proxy: &Arc<Proxy>, cache: Arc<cache::ResponseCache>, routers: to
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
     let _log_guard = init_logging()?;
+    if moved::instead().await? {
+        return Ok(());
+    }
     // The AWS SDK brings aws-lc-rs too; make ring the default for clients that don't pick one.
     let _ = rustls::crypto::ring::default_provider().install_default();
     if let Some(queue) = std::env::var("FORKRAIL_EVENTS_QUEUE").ok().filter(|q| !q.is_empty()) {
@@ -1360,6 +1556,8 @@ async fn main() -> Result<(), BoxError> {
         tunnel_listener(&tunnel_listen, &env_or("FORKRAIL_TUNNEL_ADDR", "127.0.0.1:7443")).await?;
     let tls_listen = std::env::var("FORKRAIL_TLS_LISTEN").ok();
     let redirect_listen = std::env::var("FORKRAIL_REDIRECT_LISTEN").ok();
+    let own_listen = std::env::var("FORKRAIL_OWN_LISTEN").ok().filter(|listen| !listen.is_empty());
+    let address = ports::address_from_env()?;
     let base_domain = std::env::var("FORKRAIL_BASE_DOMAIN").ok().map(|b| normalize_host(&b)).filter(|b| !b.is_empty());
     // Registered before anything else, since SIGHUP's default action is to exit.
     let mut hangup = signal(SignalKind::hangup())?;
@@ -1371,7 +1569,7 @@ async fn main() -> Result<(), BoxError> {
     let registry = registry_from_env(
         PoolConfig {
             name: String::new(),
-            max_inflight: env_num("FORKRAIL_MAX_INFLIGHT", 10)? as u32,
+            max_inflight: env_num("FORKRAIL_MAX_INFLIGHT", if boxes_helper().is_some() { 800 } else { 10 })? as u32,
             idle: Duration::from_millis(match idle_auto {
                 true => economic_idle_ms(DEFAULT_MEMORY_MB),
                 false => env_num("FORKRAIL_IDLE_MS", 0)?,
@@ -1379,13 +1577,17 @@ async fn main() -> Result<(), BoxError> {
             idle_auto,
             max_age: Duration::from_secs(env_num("FORKRAIL_MAX_AGE_SECS", 780)?),
             headroom_pct: env_num("FORKRAIL_HEADROOM_PCT", 10)? as u32,
+            on_server: boxes_helper().is_some(),
             tunnel_addr: tunnel_addr.clone(),
             cert_sha256: tls.cert_sha256,
-            acquire_timeout: ACQUIRE_TIMEOUT,
-            connect_timeout: CONNECT_TIMEOUT,
+            acquire_timeout: if boxes_helper().is_some() { ACQUIRE_TIMEOUT_IN_BOXES } else { ACQUIRE_TIMEOUT },
+            connect_timeout: if boxes_helper().is_some() { CONNECT_TIMEOUT_IN_BOXES } else { CONNECT_TIMEOUT },
             cpu_target_pct: env_num("FORKRAIL_CPU_TARGET_PCT", 0)? as u32,
             profile_pct: env_num("FORKRAIL_PROFILE_PCT", 0)?.min(100) as u32,
-            max_workers: env_cap("FORKRAIL_POOL_MAX_WORKERS")?,
+            max_workers: match env_cap("FORKRAIL_POOL_MAX_WORKERS")? {
+                usize::MAX if boxes_helper().is_some() => std::thread::available_parallelism().map_or(1, usize::from),
+                n => n,
+            },
             budget: WorkerBudget::new(env_cap("FORKRAIL_MAX_WORKERS")?),
             max_duration: Duration::from_secs(env_num("FORKRAIL_MAX_DURATION_SECS", 300)?.max(1)),
             project: String::new(),
@@ -1396,6 +1598,7 @@ async fn main() -> Result<(), BoxError> {
             runtime: String::new(),
             entry: String::new(),
             egress: Vec::new(),
+            keep: None,
         },
         base_domain.clone(),
     )
@@ -1431,7 +1634,8 @@ async fn main() -> Result<(), BoxError> {
         let here = registry.here();
         let router = format!("{here}/{}", forkrail_common::random_hex(6));
         drains::start(registry.clone(), aws, router.clone(), here.clone())?;
-        let home = std::env::var("FORKRAIL_STATE_REGION").ok().filter(|r| !r.is_empty()).is_none_or(|home| home == here);
+        // (A server of one's own is in no region: there's no other home.)
+        let home = here.is_empty() || std::env::var("FORKRAIL_STATE_REGION").ok().filter(|r| !r.is_empty()).is_none_or(|home| home == here);
         tokio::spawn(drains::builds(s3_client().await, bucket, router, home));
     }
 
@@ -1478,7 +1682,6 @@ async fn main() -> Result<(), BoxError> {
         });
     }
     tokio::spawn(tunnel::serve(tunnel_listener, tls.acceptor, registry.clone(), Arc::new(egress), cache.clone()));
-
     let keep_warm = keepwarm::Settings {
         keep: match env_or("FORKRAIL_KEEP_WARM", "0").parse()? {
             forkrail_common::routes::KeepWarm::Count(n) => forkrail_common::routes::KeepWarm::Count(n.min(forkrail_common::routes::KEEP_WARM_MAX)),
@@ -1493,6 +1696,7 @@ async fn main() -> Result<(), BoxError> {
     tokio::spawn(keepwarm::run(registry.clone(), keep_warm));
 
     let default_pool = registry.default_pool().is_some();
+    let programs = registry.clone();
     let mut proxy = Proxy::new(
         registry,
         env_num("FORKRAIL_BUFFER_BYTES", 8 << 20)? as usize,
@@ -1509,6 +1713,7 @@ async fn main() -> Result<(), BoxError> {
     proxy.salts = Arc::new(salts_from_env().await);
     tokio::spawn(proxy.salts.clone().tend());
     proxy.challenges = challenges_from_env().await?;
+    proxy.address = address;
     proxy.images = images_from_env(proxy.statics.clone()).await?;
     // Edge Config's stores, read from the same bucket as the files (`edge_config.rs`), from the
     // table as it is now and as it changes.
@@ -1522,7 +1727,8 @@ async fn main() -> Result<(), BoxError> {
     // one.
     if let Some(bucket) = std::env::var("FORKRAIL_FILES_BUCKET").ok().filter(|b| !b.is_empty()).or_else(state_bucket) {
         let here = proxy.registry.here();
-        let home = std::env::var("FORKRAIL_STATE_REGION").ok().filter(|r| !r.is_empty()).unwrap_or_else(|| here.clone());
+        // (A server of one's own is in no region: nothing there goes from one to another.)
+        let home = std::env::var("FORKRAIL_STATE_REGION").ok().filter(|r| !r.is_empty() && !here.is_empty()).unwrap_or_else(|| here.clone());
         let ssm = if std::env::var("FORKRAIL_FILES_TOKEN_KEY").is_ok() { None } else { Some(ssm_client().await) };
         let s3 = files_s3_client().await;
         files::init(files_bucket::Bucket { s3, bucket, home, here }, ssm, &proxy.registry.current_routes());
@@ -1534,6 +1740,7 @@ async fn main() -> Result<(), BoxError> {
         connections: env_num("FORKRAIL_SHIELD_CONNECTIONS", defaults.connections.into())? as u32,
         requests: env_num("FORKRAIL_SHIELD_REQUESTS", defaults.requests.into())? as u32,
         block_for: Duration::from_secs(env_num("FORKRAIL_SHIELD_BLOCK_S", defaults.block_for.as_secs())?),
+        open: env_num("FORKRAIL_SHIELD_OPEN", if boxes_helper().is_some() { boxes::memory_mb().map_or(defaults.open, shield::most_for) } else { defaults.open }.into())?.min(u32::MAX.into()) as u32,
     });
     tokio::spawn(proxy.shield.clone().follow(proxy.registry.shield_policy()));
     tokio::spawn(proxy.shield.clone().maintain());
@@ -1596,6 +1803,10 @@ async fn main() -> Result<(), BoxError> {
         None => info!("FORKRAIL_WORKFLOW_TABLE unset: workflows' calls are refused"),
     }
     let proxy = Arc::new(proxy);
+    if let Some(images) = &proxy.images {
+        let function = env_or("FORKRAIL_IMAGE_FUNCTION", "forkrail-image");
+        images.run_with(|| images::Own { app: proxy::own_app(proxy.clone(), &function, images::BOXED_AT_ONCE), page: own_page::reader(proxy.clone()) });
+    }
     if let Some(cache) = proxy.cache.clone() {
         start_pages(&proxy, cache, directory.subscribe());
     }
@@ -1635,23 +1846,58 @@ async fn main() -> Result<(), BoxError> {
     let mut all_certs = None;
     let (https_up_tx, https_up) = tokio::sync::oneshot::channel::<()>();
     let mut https_up = tls_listen.is_some().then_some(https_up);
+    // The listener for the server's own boxes, which stops when nobody else waits for an answer any
+    // more: an app that calls itself to answer a visitor would wait for the next router, and this one
+    // for the app.
+    let mut apart = None;
     if let Some(tls_listen) = tls_listen.clone() {
         if let Some(port) = tls_listen.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()).filter(|port| *port != 443) {
             let _ = proxy::HTTPS_PORT.set(port);
         }
         let base = base_domain.clone().ok_or("FORKRAIL_TLS_LISTEN needs FORKRAIL_BASE_DOMAIN")?;
-        let certs = certs_from_env(&base).await?;
+        // A server of one's own has a certificate for its address, and one for its domain's names
+        // once there's a domain; neither holds up what works without it.
+        let own: Vec<String> = match address {
+            Some(address) => [address.to_string()].into_iter().chain((!forkrail_common::routes::private_base(&base)).then(|| format!("*.{base}"))).collect(),
+            None => Vec::new(),
+        };
+        let certs = certs_from_env(&base, own).await?;
+        if let Some(address) = address
+            && let Err(e) = certs.stand_in(address).await
+        {
+            warn!(%address, error = %e, "no certificate of its own until there's a real one");
+        }
         all_certs = Some(certs.clone());
         let acceptor = tls_acceptor(&certs)?;
-        tokio::spawn(certs.clone().maintain(renew_rx));
+        if address.is_none() {
+            tokio::spawn(certs.clone().maintain(renew_rx));
+        }
         tokio::spawn(certs.clone().maintain_domains(proxy.registry.domains()));
+        let (loaded_tx, loaded_rx) = tokio::sync::oneshot::channel::<()>();
+        if address.is_some() {
+            let own = own_listen.as_deref().and_then(|listen| {
+                shared_listener(listen).inspect_err(|e| warn!(error = %e, "the apps' calls to themselves have no listener of their own")).ok()
+            });
+            servers.push(tokio::spawn(ports::keep(proxy.clone(), acceptor.clone(), boxes_helper().map(Into::into), own.is_some(), stop.clone())));
+            if let Some(listener) = own {
+                let (proxy, acceptor) = (proxy.clone(), acceptor.clone());
+                let (end, ended) = watch::channel(false);
+                let serving = tokio::spawn(async move {
+                    let _ = loaded_rx.await;
+                    serve(listener, Listener::Apart(0), proxy, Some(acceptor), ended).await;
+                });
+                apart = Some((end, serving));
+            }
+        }
         tokio::spawn(tls_summary(certs.resolver()));
         let (proxy, mut stop) = (proxy.clone(), stop.clone());
         servers.push(tokio::spawn(async move {
             // The wildcard, and the custom domains' stored certificates, so a restart never
             // serves a domain without its own; a store that doesn't answer delays only so long.
             let loaded = async {
-                certs.ready().await;
+                if address.is_none() {
+                    certs.ready().await;
+                }
                 if tokio::time::timeout(DOMAINS_LOAD_WAIT, certs.domains_loaded()).await.is_err() {
                     warn!(wait_s = DOMAINS_LOAD_WAIT.as_secs(), "custom domain certificates not loaded yet; starting HTTPS anyway");
                 }
@@ -1660,6 +1906,7 @@ async fn main() -> Result<(), BoxError> {
                 _ = loaded => {}
                 _ = stop.wait_for(|stop| *stop) => return,
             }
+            let _ = loaded_tx.send(());
             match shared_listener(&tls_listen) {
                 Ok(listener) => {
                     info!(%tls_listen, %base, "HTTPS up");
@@ -1677,8 +1924,19 @@ async fn main() -> Result<(), BoxError> {
     let listener = shared_listener(&listen)?;
     info!(%listen, %tunnel_listen, %tunnel_addr, tls_listen, redirect_listen, base_domain, default_pool, "router up");
     servers.push(tokio::spawn(serve(listener, Listener::Plain(Entry::Tester), proxy, None, stop)));
+    if boxes_helper().is_some() {
+        forkrail_common::service::give_memory_back();
+    }
+    // Kept sockets nothing listens on now: its port is gone. (443 waits for its certificates.)
+    if kept::on() {
+        tokio::spawn(async {
+            tokio::time::sleep(FORGET_KEPT_AFTER).await;
+            kept::forget_rest(|_| true);
+        });
+    }
     if https_up.is_none() {
-        notify_ready();
+        // A restart waits for this before it stops the old router.
+        forkrail_common::service::ready();
     }
 
     loop {
@@ -1686,7 +1944,7 @@ async fn main() -> Result<(), BoxError> {
             up = async { https_up.as_mut().expect("guarded").await }, if https_up.is_some() => {
                 https_up = None;
                 if up.is_ok() {
-                    notify_ready();
+                    forkrail_common::service::ready();
                 }
             }
             _ = hangup.recv() => {
@@ -1708,6 +1966,7 @@ async fn main() -> Result<(), BoxError> {
     let _ = stop_tx.send(true);
     // Open WebSockets close over the next seconds, in random order (`proxy::socket`).
     proxy::socket::close_all();
+    let daemons = programs.end_daemons();
     let drained = async {
         for server in servers {
             let _ = server.await;
@@ -1720,10 +1979,25 @@ async fn main() -> Result<(), BoxError> {
         while proxy::socket::count() > 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        // A program that ends at once has its last lines logged. Another's runtime sees to it.
+        let _ = tokio::time::timeout(DAEMONS_END, async {
+            while daemons.iter().any(|pool| pool.open() > 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if let Some((end, serving)) = apart {
+            while ports::calls() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            end.send_replace(true);
+            let _ = serving.await;
+        }
     };
-    match tokio::time::timeout(DRAIN_TIMEOUT, drained).await {
+    let timeout = kept::or(DRAIN_TIMEOUT_KEPT, DRAIN_TIMEOUT);
+    match tokio::time::timeout(timeout, drained).await {
         Ok(()) => info!("drained"),
-        Err(_) => warn!(timeout_s = DRAIN_TIMEOUT.as_secs(), "drain timed out; dropping what's left"),
+        Err(_) => warn!(timeout_s = timeout.as_secs(), "drain timed out; dropping what's left"),
     }
     // The last of the spend ledger's counts go with the sink's last batch.
     spend::ledger().finish();
@@ -1738,8 +2012,13 @@ fn sink_config() -> Result<Option<sink::Config>, BoxError> {
     let Some(url) = std::env::var("FORKRAIL_CLICKHOUSE_URL").ok().filter(|url| !url.is_empty()) else {
         return Ok(None);
     };
-    let password_file = env_or("FORKRAIL_CLICKHOUSE_PASSWORD_FILE", "/etc/forkrail/ch_password");
-    let password = std::fs::read_to_string(&password_file).map_err(|e| format!("FORKRAIL_CLICKHOUSE_PASSWORD_FILE {password_file}: {e}"))?;
+    let password = match std::env::var("FORKRAIL_CLICKHOUSE_PASSWORD") {
+        Ok(password) => password,
+        Err(_) => {
+            let file = env_or("FORKRAIL_CLICKHOUSE_PASSWORD_FILE", "/etc/forkrail/ch_password");
+            std::fs::read_to_string(&file).map_err(|e| format!("FORKRAIL_CLICKHOUSE_PASSWORD_FILE {file}: {e}"))?
+        }
+    };
     let ca_pem = match std::env::var("FORKRAIL_CLICKHOUSE_CA") {
         Ok(path) => Some(std::fs::read(&path).map_err(|e| format!("FORKRAIL_CLICKHOUSE_CA {path}: {e}"))?),
         Err(_) => None,

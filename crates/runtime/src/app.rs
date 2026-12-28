@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use forkrail_common::{
-    APP_ERROR_HEADER, CRASHED_HEADER, FUNCTION_HEADER, LOCAL_PAYLOAD_ENV, RETRY_APP_CONNECTION, RETRY_APP_EXITED, RETRY_HEADER,
+    APP_ERROR_HEADER, CRASHED_HEADER, FUNCTION_HEADER, LOCAL_PAYLOAD_ENV, RETRY_APP_CONNECTION, RETRY_APP_EXITED, RETRY_HEADER, START_SECS_ENV,
     strip_hop_by_hop,
 };
 use forkrail_common::install::ROLE_KEY_VARS;
@@ -78,8 +78,11 @@ const REQUEST_ID: &str = "x-forkrail-request-id";
 const REPLY_HEADER: &str = "x-forkrail-reply-to";
 /// The fd the shim writes its messages to.
 const CONTROL_FD: i32 = 3;
-/// The app must be listening within this long. Lambda allows 10 s for init.
-const START_TIMEOUT: Duration = Duration::from_secs(9);
+/// The app must be listening within this long. Lambda allows 10 s for init; a server of one's own
+/// says how long it allows (`START_SECS_ENV`).
+fn start_timeout() -> Duration {
+    Duration::from_secs(std::env::var(START_SECS_ENV).ok().and_then(|s| s.parse().ok()).unwrap_or(9))
+}
 /// Pooled connections to the app close after this long idle: under Node's and uvicorn's default
 /// keep-alive timeouts (5 s), in case the app sets one again after the shim raised it.
 const POOL_IDLE: Duration = Duration::from_secs(4);
@@ -219,11 +222,26 @@ impl Config {
 pub struct Supervisor {
     config: Config,
     current: Mutex<Option<Arc<UserApp>>>,
+    /// On a server: why the app didn't listen in all the time it has, until somebody is told. Lambda
+    /// ends the first start after 10 s, whatever the app was about to do, so there it's tried again.
+    late: std::sync::Mutex<Option<String>>,
 }
 
 impl Supervisor {
     pub fn new(config: Config) -> Self {
-        Self { config, current: Mutex::new(None) }
+        Self { config, current: Mutex::new(None), late: std::sync::Mutex::new(None) }
+    }
+
+    /// The same before anyone asks for it. Why it failed goes to the log, and on a server to who asks
+    /// next, if the app had all its time and didn't listen: a second wait as long tells them no more.
+    pub async fn ready_ahead(&self) {
+        let began = Instant::now();
+        if let Err(e) = self.ready().await {
+            warn!(error = %e, "app failed to start");
+            if std::env::var_os(START_SECS_ENV).is_some() && began.elapsed() >= start_timeout() {
+                *self.late.lock().unwrap() = Some(e.to_string());
+            }
+        }
     }
 
     /// The running app, started first if it isn't running.
@@ -233,6 +251,9 @@ impl Supervisor {
             return Ok(app.clone());
         }
         *current = None;
+        if let Some(why) = self.late.lock().unwrap().take() {
+            return Err(why.into());
+        }
         let started = match UserApp::start(&self.config).await {
             // Both asked, so that neither's answer is left for a later start.
             Err(e) if crate::codecache::again() | crate::modulepack::again() => {
@@ -441,6 +462,11 @@ impl UserApp {
         let (reader, writer) = std::io::pipe()?;
         let writer = OwnedFd::from(writer);
         let mut command = app_command(&config.interpreter, &config.dir, &port);
+        // On a server that vouches for itself: its apps take its word (`own_cert.rs`).
+        if let Ok(cert) = std::env::var(forkrail_common::own_cert::ENV) {
+            let trust = forkrail_common::own_cert::trust(&cert, &dir)?;
+            command.envs(trust.into_iter().filter(|(name, _)| !crate::userenv::is_set(name)));
+        }
         match config.language {
             Language::Node => {
                 let limit_mb = mem::limit_kb() / 1024;
@@ -528,8 +554,10 @@ impl UserApp {
         let listening = tokio::select! {
             listening = listening(&mut messages, &culprit), if shimmed => listening,
             listening = port_open(&mut child, &port), if !shimmed => listening.map(|authority| (authority, false, None)),
-            _ = tokio::time::sleep(START_TIMEOUT) => {
-                Err(format!("app wasn't listening for HTTP after {}s", START_TIMEOUT.as_secs()).into())
+            _ = tokio::time::sleep(start_timeout()) => {
+                // The shims take whatever port the app listens on; without one it has to be this.
+                let which = if shimmed { String::new() } else { format!(" on port {port}, which the environment variable PORT names") };
+                Err(format!("app wasn't listening for HTTP{which} after {}s", start_timeout().as_secs()).into())
             }
         };
         let (authority, replies, prime) = match listening {
@@ -549,7 +577,8 @@ impl UserApp {
                 })
                 .await;
                 let tail = Vec::from(tail.lock().unwrap().clone()).join("\n");
-                return Err(format!("{e} ({status}). The app's last output:\n{tail}").into());
+                let said = if tail.is_empty() { "The app printed nothing.".to_owned() } else { format!("The app's last output:\n{tail}") };
+                return Err(format!("{e} ({status}). {said}").into());
             }
         };
         let start_ms = started.elapsed().as_millis() as u64;
@@ -629,7 +658,7 @@ impl UserApp {
         }
         let pids: Vec<u32> = children.iter().filter_map(|c| c.id()).collect();
         // Every one listening, or the first that can't.
-        let waited = tokio::time::timeout(START_TIMEOUT, async {
+        let waited = tokio::time::timeout(start_timeout(), async {
             let mut authorities = Vec::new();
             for (child, port) in children.iter_mut().zip(&ports) {
                 authorities.push(port_open(child, port).await?);
@@ -642,7 +671,7 @@ impl UserApp {
             failed => {
                 let e = match failed {
                     Ok(Err(e)) => e.to_string(),
-                    _ => format!("the functions weren't all listening for HTTP after {}s", START_TIMEOUT.as_secs()),
+                    _ => format!("the functions weren't all listening for HTTP after {}s", start_timeout().as_secs()),
                 };
                 kill_all(&pids);
                 tokio::time::sleep(EXIT_GRACE).await;
@@ -882,7 +911,7 @@ fn app_client() -> Client<HttpConnector, AppBody> {
 
 /// The command that runs `program` as the app: in the app directory, with the app's env vars and
 /// `PORT`, its output piped to the runtime.
-fn app_command(program: &std::path::Path, dir: &std::path::Path, port: &str) -> Command {
+pub(crate) fn app_command(program: &std::path::Path, dir: &std::path::Path, port: &str) -> Command {
     let mut command = Command::new(program);
     // Before the sealed file's variables, which may give the project's own keys back.
     keep_role_keys_out(&mut command, crate::rolekeys::shared_role(), crate::userenv::own_keys_without_token());
@@ -905,6 +934,7 @@ fn app_command(program: &std::path::Path, dir: &std::path::Path, port: &str) -> 
         .envs(crate::edgeconfig::app_env())
         // Local mode passes the worker's token this way; the app has no business with it.
         .env_remove(LOCAL_PAYLOAD_ENV)
+        .env_remove(forkrail_common::own_cert::ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -963,6 +993,13 @@ fn crashed() -> Response<AppBody> {
     response
 }
 
+/// An answer that's only its status.
+pub(crate) fn empty(status: StatusCode) -> Response<AppBody> {
+    let mut response = Response::new(Empty::new().map_err(|never| match never {}).boxed());
+    *response.status_mut() = status;
+    response
+}
+
 fn retry_elsewhere(reason: &'static str, error: Option<&str>) -> Response<AppBody> {
     let mut response = Response::new(Empty::new().map_err(|never| match never {}).boxed());
     *response.status_mut() = StatusCode::BAD_GATEWAY;
@@ -993,7 +1030,7 @@ fn header_safe(text: &str) -> String {
 
 /// Copy the app's output to our stderr, and into the log buffer the router reads (`logs.rs`),
 /// keeping the last lines for startup errors. Our stdout carries the report in local mode.
-async fn forward_output(mut output: impl AsyncRead + Unpin, stream: &'static str, tail: Arc<std::sync::Mutex<VecDeque<String>>>, serving: Option<Arc<Serving>>) {
+pub(crate) async fn forward_output(mut output: impl AsyncRead + Unpin, stream: &'static str, tail: Arc<std::sync::Mutex<VecDeque<String>>>, serving: Option<Arc<Serving>>) {
     let mut splitter = LineSplitter::default();
     let mut chunk = vec![0u8; 8192];
     let keep = |line: String| {

@@ -29,6 +29,7 @@ use forkrail_common::schedules::{self as sched, Cron, Schedule};
 use crate::backends::{self, Backend};
 use crate::build_settings::{self, BuildSettings};
 use crate::framework::{self, Framework};
+use crate::place::processor;
 use crate::runtimes::{self, Version};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -131,6 +132,8 @@ pub struct Spec {
     /// `functions`' queue triggers (`experimentalTriggers`): routes the deployment's queue messages
     /// are posted to (`forkrail_common::queue`).
     pub queues: Vec<forkrail_common::queue::Consumer>,
+    /// `daemons`: programs that run beside the app for as long as it's production (`daemons.rs`).
+    pub daemons: Vec<forkrail_common::daemons::Daemon>,
     /// The backend preset that found the entry, if one did.
     pub backend: Option<Backend>,
     /// The version of its language the function runs (Python, Node), and its Lambda runtime. None
@@ -218,6 +221,8 @@ const STATIC_KEYS: [&str; 4] = ["framework", "buildCommand", "installCommand", "
 const FUNCTION_KEYS: [&str; 3] = ["memory", "maxDuration", "experimentalTriggers"];
 /// Keys of projects with a function: schedules.
 const SCHEDULE_KEYS: [&str; 2] = ["crons", "schedules"];
+/// A project of any kind may have programs that run beside it (`daemons.rs`).
+const ANY_KIND: [&str; 1] = [crate::daemons::KEY];
 /// Keys of Vercel's that a later part of forkrail brings, and what to tell the user meanwhile.
 const LATER: [(&str, &str); 4] = [
     ("skipMiddlewareRequestBody", "a middleware gets the request's body on forkrail; this setting isn't supported yet"),
@@ -247,7 +252,7 @@ fn check_keys(top: &Map<String, Value>, kind: Kind, what: &str) -> Result<()> {
         Kind::Functions => &FUNCTIONS_KEYS,
     };
     for key in top.keys() {
-        if COMMON_KEYS.contains(&key.as_str()) || rules::ROUTING_KEYS.contains(&key.as_str()) || own.contains(&key.as_str()) {
+        if COMMON_KEYS.contains(&key.as_str()) || ANY_KIND.contains(&key.as_str()) || rules::ROUTING_KEYS.contains(&key.as_str()) || own.contains(&key.as_str()) {
             continue;
         }
         // The project's settings, not the file's: one this kind of project doesn't use is left
@@ -499,11 +504,33 @@ pub fn read_as(dir: &Path, preset: Option<&str>) -> Result<Spec> {
 /// `read_as`, with the project's Build and Output Settings (build_settings.rs) standing in for
 /// `vercel.json`'s `buildCommand`, `installCommand` and `outputDirectory` where it has none.
 pub fn read_with(dir: &Path, preset: Option<&str>, settings: &BuildSettings) -> Result<Spec> {
+    read_at(dir, preset, settings, crate::place::on_server())
+}
+
+/// `read`, for a deploy through a login: only the builder there knows whether it's on a server.
+pub fn read_for_elsewhere(dir: &Path) -> Result<Spec> {
+    read_at(dir, None, &BuildSettings::default(), true)
+}
+
+fn read_at(dir: &Path, preset: Option<&str>, settings: &BuildSettings, server: bool) -> Result<Spec> {
     let mut spec = read_spec(dir, preset, settings)?;
     if let Some(top) = spec.config.as_ref().and_then(Value::as_object) {
         spec.bulk_redirects = bulk_path(top)?;
         spec.schedules = schedules(top)?;
         spec.queues = queues(top)?;
+    }
+    let (daemons, warnings) = crate::daemons::read(spec.config.as_ref(), forkrail_common::routes::DEFAULT_MEMORY_MB, server)?;
+    spec.daemons = daemons;
+    spec.warnings.extend(warnings);
+    if spec.daemons.is_empty() {
+        return Ok(spec);
+    }
+    // A project of nothing else has no app whose language it could be.
+    if crate::daemons::python_alone(dir, &spec) {
+        spec.language = Language::Python;
+        spec.version = Some(runtimes::python_version(dir, ""));
+    } else if spec.version.is_none() && spec.language == Language::Node {
+        spec.version = Some(runtimes::node_version(dir)?);
     }
     Ok(spec)
 }
@@ -903,8 +930,8 @@ fn functions_spec(dir: &Path, backend: Backend, mut site: Framework, config: Opt
                 for (key, v) in value {
                     match key.as_str() {
                         "memory" | "maxDuration" | "includeFiles" | "excludeFiles" | "runtime" | "experimentalTriggers" => {}
-                        "architecture" if v == "arm64" => {}
-                        "architecture" => bail!("functions.{pattern}.architecture: forkrail runs functions on arm64"),
+                        "architecture" if v == processor().name => {}
+                        "architecture" => bail!("functions.{pattern}.architecture: forkrail runs functions on {} here", processor().name),
                         _ => bail!("functions.{pattern}.{key} isn't supported yet"),
                     }
                 }
@@ -978,7 +1005,7 @@ fn functions_spec(dir: &Path, backend: Backend, mut site: Framework, config: Opt
             floor.memory_mb = Some(m);
         }
         if memories.iter().any(|x| *x != m) || memories.len() != settings.len() {
-            warnings.push(format!("the functions share one Lambda function here, which gets the largest memory any asks for ({m} MB) or the project's, if larger"));
+            warnings.push(format!("the functions run together here, in one that gets the largest memory any asks for ({m} MB) or the project's, if larger"));
         }
     }
     if let Some(d) = durations.iter().max().copied() {
@@ -1015,6 +1042,7 @@ fn functions_spec(dir: &Path, backend: Backend, mut site: Framework, config: Opt
         bulk_redirects: None,
         schedules: Vec::new(),
         queues: Vec::new(),
+        daemons: Vec::new(),
         backend: Some(backend),
         version: None,
         functions: settings,
@@ -1073,6 +1101,7 @@ fn backend_spec(dir: &Path, backend: Backend, config: Option<Value>) -> Result<S
         bulk_redirects: None,
         schedules: Vec::new(),
         queues: Vec::new(),
+        daemons: Vec::new(),
         backend: Some(backend),
         version: None,
         functions: Vec::new(),
@@ -1204,6 +1233,7 @@ fn framework_spec(framework: Framework, config: Option<Value>) -> Result<Spec> {
         bulk_redirects: None,
         schedules: Vec::new(),
         queues: Vec::new(),
+        daemons: Vec::new(),
         backend: None,
         version: None,
         functions: Vec::new(),
@@ -1262,6 +1292,7 @@ fn static_spec(framework: Framework, config: Option<Value>) -> Result<Spec> {
         bulk_redirects: None,
         schedules: Vec::new(),
         queues: Vec::new(),
+        daemons: Vec::new(),
         backend: None,
         version: None,
         functions: Vec::new(),
@@ -1288,6 +1319,7 @@ pub fn detect(exists: impl Fn(&str) -> bool) -> Result<Spec> {
                 bulk_redirects: None,
                 schedules: Vec::new(),
                 queues: Vec::new(),
+                daemons: Vec::new(),
                 backend: None,
                 version: None,
                 functions: Vec::new(),
@@ -1337,7 +1369,7 @@ fn parse_config(config: Value, exists: impl Fn(&str) -> bool) -> Result<Spec> {
             entry.rsplit_once('.').map_or(entry.as_str(), |(stem, _)| stem)
         ));
     }
-    Ok(Spec { entry, language, memory_mb, max_duration_s, concurrent, warnings, config: Some(config), framework: None, ignore_command, routing, public: None, bulk_redirects: None, schedules: Vec::new(), queues: Vec::new(), backend: None, version: None, functions: Vec::new(), floor: None })
+    Ok(Spec { entry, language, memory_mb, max_duration_s, concurrent, warnings, config: Some(config), framework: None, ignore_command, routing, public: None, bulk_redirects: None, schedules: Vec::new(), queues: Vec::new(), daemons: Vec::new(), backend: None, version: None, functions: Vec::new(), floor: None })
 }
 
 /// The memory, maxDuration and `fluid` a `vercel.json` that was accepted when a deployment was built

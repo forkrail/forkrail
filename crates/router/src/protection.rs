@@ -495,8 +495,8 @@ fn cookies(headers: &HeaderMap, name: &str) -> Vec<String> {
 /// Take the router's own cookies out of the request before the app sees it.
 pub fn strip_cookies(headers: &mut HeaderMap) {
     let values: Vec<HeaderValue> = headers.get_all(COOKIE).iter().cloned().collect();
-    let ours = |n: &str| n == TOKEN_COOKIE || n == LEGACY_TOKEN_COOKIE || n == BYPASS_COOKIE || n == NONCE_COOKIE || n == "_forkrail_bypass" || n == "_forkrail_nonce";
-    if !values.iter().any(|v| v.to_str().is_ok_and(|s| s.contains("forkrail_jwt") || s.contains("forkrail_bypass") || s.contains("forkrail_nonce"))) {
+    let ours = |n: &str| n == TOKEN_COOKIE || n == LEGACY_TOKEN_COOKIE || n == BYPASS_COOKIE || n == NONCE_COOKIE || n == "_forkrail_bypass" || n == "_forkrail_nonce" || n == crate::overflow::COOKIE;
+    if !values.iter().any(|v| v.to_str().is_ok_and(|s| s.contains("forkrail_jwt") || s.contains("forkrail_bypass") || s.contains("forkrail_nonce") || s.contains(crate::overflow::COOKIE))) {
         return;
     }
     headers.remove(COOKIE);

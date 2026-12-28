@@ -449,7 +449,11 @@ def main():
     p.add_argument("--cli", default="forkrail --aws")
     p.add_argument("--aws", default="aws")
     p.add_argument("--only", default="")
+    p.add_argument("--server", action="store_true", help="the install is a server of one's own: leaves out what asks AWS itself")
     args = p.parse_args()
+    if args.server and args.aws == "aws":
+        # Else what looks into the install would ask whichever AWS account this computer is signed in to.
+        p.error("--server needs --aws too: a command that runs the AWS CLI with the server's own store as its AWS_ENDPOINT_URL")
     if args.what != "remove" and not args.dir:
         p.error("which folder?")
     if args.what == "write":
@@ -466,7 +470,10 @@ def main():
         return 0
     if not args.domain:
         p.error("--domain is the install's apps domain")
-    return check(live, [n for n in args.only.split(",") if n])
+    only = [n for n in args.only.split(",") if n]
+    if args.server:
+        only = [n for n in only or CHECKS if n != "rights"]
+    return check(live, only)
 
 
 if __name__ == "__main__":

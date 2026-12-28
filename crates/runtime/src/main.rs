@@ -5,11 +5,13 @@
 //! invocation (`{"code_cache": true}`, sent by control once a deployment is live, with the token
 //! only control and this version know) answers with the code cache of what the app has compiled by
 //! then (`codecache.rs`).
+//! In a box for a program that always runs (`daemon.rs`), the one invocation is that program's life.
 //! Requests go to the user's app, Node or Python (see `app.rs` for its configuration), or
 //! to the built-in echo app when none is configured.
 
 mod codecache;
 mod cpu;
+mod daemon;
 mod echo;
 mod egress;
 mod livecache;
@@ -35,7 +37,7 @@ use std::time::{Duration, SystemTime};
 
 use forkrail_common::{APP_START_FAILED, CodeCacheReport, EndReason, InvokePayload, LOCAL_PAYLOAD_ENV, WARM_HOLD_MAX_MS, WarmReport, WarmRequest, random_hex};
 use lambda_runtime::{Diagnostic, Error, LambdaEvent, service_fn};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 use tracing_subscriber::EnvFilter;
 
 use crate::app::Supervisor;
@@ -94,21 +96,23 @@ fn main() -> Result<(), Error> {
 }
 
 async fn run(cache: Option<livecache::Asked>) -> Result<(), Error> {
+    let daemon = daemon::asked();
     // First of all, for it to arrive as Node is ready to load the app: it runs beside all that follows.
-    livecache::start(cache);
+    livecache::start(cache.filter(|_| daemon.is_none()));
     // Before the app starts, which is told where the listeners are.
     egress::start();
     purge::start();
     queue::start();
     nextcache::start();
-    edgeconfig::start();
-    let supervisor = app::Config::from_env().map(|config| Arc::new(Supervisor::new(config)));
+    // Kept up to date by the requests a daemon doesn't get: it reads them from the network.
+    if daemon.is_none() {
+        edgeconfig::start();
+    }
+    let supervisor = app::Config::from_env().filter(|_| daemon.is_none()).map(|config| Arc::new(Supervisor::new(config)));
     if let Some(supervisor) = &supervisor {
         // Start the app during init, so the first invocation finds it ready. If it fails,
         // the invocation tries again and returns the error to the router.
-        if let Err(e) = supervisor.ready().await {
-            warn!(error = %e, "app failed to start");
-        }
+        supervisor.ready_ahead().await;
     }
 
     if let Ok(raw) = std::env::var(LOCAL_PAYLOAD_ENV) {
@@ -136,7 +140,7 @@ async fn run(cache: Option<livecache::Asked>) -> Result<(), Error> {
     }
 
     lambda_runtime::run(service_fn(|event: LambdaEvent<serde_json::Value>| {
-        let supervisor = supervisor.clone();
+        let (supervisor, daemon) = (supervisor.clone(), daemon.clone());
         async move {
             if let Some(request) = warm_request(&event.payload) {
                 return Ok(serde_json::to_value(warm(&supervisor, &request).await).map_err(Error::from)?);
@@ -146,13 +150,14 @@ async fn run(cache: Option<livecache::Asked>) -> Result<(), Error> {
             }
             let deadline = event.context.deadline();
             let payload: InvokePayload = serde_json::from_value(event.payload).map_err(Error::from)?;
-            let app = current_app(&supervisor).await.map_err(|e| app_start_failed(&e))?;
+            let app = match daemon {
+                Some(run) => App::Daemon(daemon::Daemon::new(run)),
+                None => current_app(&supervisor).await.map_err(|e| app_start_failed(&e))?,
+            };
             let report = worker::run(payload, deadline, app).await?;
             if let (EndReason::AppExited, Some(supervisor)) = (report.end_reason, &supervisor) {
                 // Restart now rather than in the next invocation, which then starts warm.
-                if let Err(e) = supervisor.ready().await {
-                    warn!(error = %e, "app failed to restart");
-                }
+                supervisor.ready_ahead().await;
             }
             Ok::<_, Diagnostic>(serde_json::to_value(report).map_err(Error::from)?)
         }

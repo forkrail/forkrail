@@ -12,7 +12,7 @@ use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::{LazyLock, Mutex};
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use forkrail_common::LogLine;
@@ -36,6 +36,11 @@ static BUFFER: LazyLock<LogBuffer> = LazyLock::new(|| LogBuffer::new(CAPACITY));
 /// Keep one line of the app's output for the router, with the request it was written for.
 pub fn push(stream: &'static str, line: String, request: Option<String>) {
     BUFFER.push(stream, line, request);
+}
+
+/// Resolves once the router has read every line that was kept.
+pub async fn taken() {
+    BUFFER.taken().await;
 }
 
 /// The shims start each line an app writes while serving a request with the router's request id
@@ -138,6 +143,19 @@ impl LogBuffer {
             upto = entry.seq + 1;
         }
         Some(Batch { bytes: out.into(), upto, dropped: inner.dropped })
+    }
+
+    /// Resolves once the router has every line there is.
+    async fn taken(&self) {
+        loop {
+            {
+                let inner = self.inner.lock().unwrap();
+                if inner.lines.is_empty() && inner.dropped == 0 {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Remove what `batch` carried.

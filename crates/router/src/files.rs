@@ -101,11 +101,17 @@ pub fn set_table(routes: &Routes) {
 struct Table {
     stores: HashMap<String, StoreRef>,
     host: Option<String>,
+    /// On a server of one's own, its address and Files' port, where the host is reached too.
+    at: Option<String>,
 }
 
 impl Table {
     fn of(routes: &Routes) -> Self {
-        Self { stores: routes.files.iter().map(|(id, s)| (id.clone(), s.clone())).collect(), host: routes.storage_host.as_deref().map(normalize_host).filter(|h| !h.is_empty()) }
+        Self {
+            stores: routes.files.iter().map(|(id, s)| (id.clone(), s.clone())).collect(),
+            host: routes.storage_host.as_deref().map(normalize_host).filter(|h| !h.is_empty()),
+            at: routes.address.as_ref().map(|address| format!("{address}:{}", forkrail_common::ports::STORAGE)),
+        }
     }
 }
 
@@ -408,12 +414,13 @@ pub fn file_url(host: &str, store: &str, pathname: &str) -> String {
 }
 
 /// The store and pathname a URL or a pathname names, for `head`, `del`, `copy`: a URL must be on
-/// the storage host.
-pub fn target(url_or_pathname: &str, host: &str) -> Option<(Option<String>, String)> {
+/// the storage host, by its name or where else it's reached (`at`).
+pub fn target(url_or_pathname: &str, host: &str, at: Option<&str>) -> Option<(Option<String>, String)> {
     let lower = url_or_pathname.get(..8).unwrap_or(url_or_pathname).to_ascii_lowercase();
     if lower.starts_with("https://") || lower.starts_with("http://") {
         let uri: hyper::Uri = url_or_pathname.parse().ok()?;
-        if normalize_host(uri.host()?) != host {
+        let by_port = || Some(format!("{}:{}", uri.host()?, uri.port_u16()?));
+        if normalize_host(uri.host()?) != host && by_port().is_none_or(|named| named != host && Some(named.as_str()) != at) {
             return None;
         }
         let path = uri.path().trim_start_matches('/');
@@ -713,7 +720,13 @@ impl Files {
         self.table.load().host.as_deref().is_some_and(|h| h == host)
     }
 
+    /// Where else the storage host is reached.
+    pub fn also_at(&self) -> Option<String> {
+        self.table.load().at.clone()
+    }
+
     /// The answer to a request on the storage host, and whose it is (`files:<id>`, or none).
+    /// `host` is what the visitor asked for, which the URLs in the answer are at.
     pub async fn handle(&self, req: Request<Incoming>, host: &str, images: Option<&crate::images::Images>, external: Option<&crate::proxy::External>) -> (Response<ResponseBody>, String) {
         let path = req.uri().path().to_owned();
         let is_api = path == wire::API_PATH || path.starts_with(&format!("{}/", wire::API_PATH));
@@ -930,11 +943,17 @@ mod tests {
         assert_eq!(pathname_of("/%ff"), None);
         let url = file_url("storage.example.com", "store1", "a b/c.png");
         assert_eq!(url, "https://storage.example.com/store1/a%20b/c.png");
-        assert_eq!(target(&url, "storage.example.com"), Some((Some("store1".into()), "a b/c.png".into())));
-        assert_eq!(target(&url, "elsewhere.example.com"), None);
-        assert_eq!(target("https://storage.example.com/store1/", "storage.example.com"), None);
-        assert_eq!(target("https://storage.example.com/_api/x", "storage.example.com"), None);
-        assert_eq!(target("notes/a.txt", "storage.example.com"), Some((None, "notes/a.txt".into())));
+        assert_eq!(target(&url, "storage.example.com", None), Some((Some("store1".into()), "a b/c.png".into())));
+        assert_eq!(target(&url, "elsewhere.example.com", None), None);
+        assert_eq!(target("https://storage.example.com/store1/", "storage.example.com", None), None);
+        assert_eq!(target("https://storage.example.com/_api/x", "storage.example.com", None), None);
+        assert_eq!(target("notes/a.txt", "storage.example.com", None), Some((None, "notes/a.txt".into())));
+        // On a server without a domain: at its address and port, which its name can stand for later.
+        let (at, by_port) = ("203.0.113.7:4748", "https://203.0.113.7:4748/store1/a.txt");
+        assert_eq!(target(by_port, at, Some(at)), Some((Some("store1".into()), "a.txt".into())));
+        assert_eq!(target(by_port, "storage.example.com", Some(at)), Some((Some("store1".into()), "a.txt".into())));
+        assert_eq!(target("https://203.0.113.7:5001/store1/a.txt", at, Some(at)), None);
+        assert_eq!(target("https://203.0.113.7/store1/a.txt", at, Some(at)), None);
     }
 
     #[test]

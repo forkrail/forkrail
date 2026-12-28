@@ -712,8 +712,8 @@ pub fn import(project: &Path, output: Output, vercel_json: &serde_json::Map<Stri
         bytes += extra_bytes;
         files.extend(extra);
     }
-    if bytes > MAX_PACKAGE_BYTES {
-        bail!("{framework}'s functions come to {} MB, past Lambda's 250 MB limit for a package", bytes / (1024 * 1024));
+    if bytes > if crate::place::on_server() { crate::package::max_unzipped() } else { MAX_PACKAGE_BYTES } {
+        bail!("{framework}'s functions come to {} MB, over {}", bytes / (1024 * 1024), crate::package::limit_words());
     }
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
 

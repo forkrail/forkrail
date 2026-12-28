@@ -162,7 +162,7 @@ export function fromNext(data, ctx = {}) {
     return {
       kind,
       parts: body == null ? [] : [['body', bytes(body)]],
-      x: { headers: data.data?.headers ?? {}, status: data.data?.status, url: data.data?.url, revalidate: data.revalidate, tags: data.tags },
+      x: { headers: data.data?.headers ?? {}, status: data.data?.status, url: data.data?.url, revalidate: data.revalidate, tags: data.tags, asked: ctx.tags },
       tags: [...new Set([...(ctx.tags ?? []), ...(data.tags ?? [])])],
       rev: seconds(data.revalidate) ?? seconds(ctx.revalidate),
     };
@@ -615,6 +615,13 @@ export function create({ at, client: given, memoryBytes = 16 << 20, next = nextO
     holds.get(key)?.();
   }
 
+  /// The tags a fetch is asked for with that weren't on it when it was made. (In 13.4 Next's own for
+  /// a route are among them, which every route has others of.)
+  function newTags(meta, tags) {
+    const known = meta.x?.asked;
+    return known ? (tags ?? []).filter((tag) => !tag.startsWith('_N_T_') && !known.includes(tag) && !meta.x.tags?.includes(tag)) : [];
+  }
+
   /// A stale entry this reader is to make again, by a tag rather than by its time: Next only
   /// knows of the tag through its own manifest (16 and later). Whether Next was told.
   function tellNextStale(tags, lastModified) {
@@ -627,6 +634,9 @@ export function create({ at, client: given, memoryBytes = 16 << 20, next = nextO
   }
 
   // ---- `cacheHandler`: one class, made anew for every request ----
+
+  /// Fetches being made anew for a tag they didn't have: what they're kept with then.
+  const widened = new Map();
 
   class IncrementalCache {
     constructor(_ctx) {}
@@ -643,6 +653,13 @@ export function create({ at, client: given, memoryBytes = 16 << 20, next = nextO
         const { meta, parts, verdict, t } = found;
         // Asked for as one kind, kept as another: not this reader's.
         if (fetch !== (meta.kind === 'FETCH')) return null;
+        // With a tag it doesn't have, a fetch is another one, as on Vercel: made anew, and kept with
+        // the tags of both, or two routes that name it differently would make it for ever.
+        if (fetch && newTags(meta, ctx.tags).length) {
+          if (widened.size >= 1000) widened.clear();
+          widened.set(key, [...new Set([...meta.x.asked, ...(meta.x.tags ?? []), ...ctx.tags])]);
+          return null;
+        }
         const value = toNext(meta, parts, ctx.kind !== undefined);
         const cacheControl = fetch || meta.kind === 'NULL' ? undefined : { revalidate: meta.rev ?? false, expire: meta.exp };
         if (verdict !== 'lead') {
@@ -670,7 +687,9 @@ export function create({ at, client: given, memoryBytes = 16 << 20, next = nextO
     async set(key, data, ctx = {}) {
       const fetch = data?.kind === 'FETCH';
       try {
-        const entry = fromNext(data, ctx);
+        const more = fetch ? widened.get(key) : undefined;
+        if (more) widened.delete(key);
+        const entry = fromNext(data, more ? { ...ctx, tags: [...new Set([...(ctx.tags ?? []), ...more])] } : ctx);
         await write(entry.kind === 'FETCH' ? 'p' : 'd', sha256(key), key, entry);
       } catch (error) {
         console.error('forkrail: writing Next.js cache failed:', error);

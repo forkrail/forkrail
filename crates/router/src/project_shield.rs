@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn a_project_with_its_own_limits_counts_apart_and_blocks_only_itself() {
-        let s = Arc::new(Shield::new(Settings { requests: 10, connections: 4, block_for: Duration::from_secs(600) }));
+        let s = Arc::new(Shield::new(Settings { requests: 10, connections: 4, block_for: Duration::from_secs(600), ..Default::default() }));
         s.set_policy(policy(serde_json::json!({"projects": {"api": {"shield": {"requests": 100, "connections": 8, "block_s": 60}}}})));
         let ip: IpAddr = "192.0.2.50".parse().unwrap();
         // 100 to the API pass, past the install's 10, and leave the address's count on other projects alone.
@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn connections_go_as_high_as_a_project_allows_and_each_request_is_held_to_its_own() {
-        let s = Arc::new(Shield::new(Settings { requests: 1000, connections: 2, block_for: Duration::from_secs(600) }));
+        let s = Arc::new(Shield::new(Settings { requests: 1000, connections: 2, block_for: Duration::from_secs(600), ..Default::default() }));
         s.set_policy(policy(serde_json::json!({"projects": {"api": {"shield": {"connections": 4}}}})));
         let ip: IpAddr = "192.0.2.51".parse().unwrap();
         let held: Vec<_> = (0..4).map(|_| s.admit_test(ip, T).unwrap()).collect();
@@ -217,7 +217,7 @@ mod tests {
         drop(held);
         assert_eq!(s.request_test(ip, "site.example.com", Some("site"), T), None);
         // No project with limits: the shield as it was.
-        let plain = Arc::new(Shield::new(Settings { requests: 1000, connections: 2, block_for: Duration::from_secs(600) }));
+        let plain = Arc::new(Shield::new(Settings { requests: 1000, connections: 2, block_for: Duration::from_secs(600), ..Default::default() }));
         let _a = plain.admit_test(ip, T).unwrap();
         let _b = plain.admit_test(ip, T).unwrap();
         assert!(plain.admit_test(ip, T).is_err());

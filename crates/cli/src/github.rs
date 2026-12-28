@@ -5,6 +5,8 @@
 //! through GitHub's manifest flow: a page on this machine sends the browser to GitHub with the
 //! whole app described, the person clicks Create, and GitHub sends the browser back here with a
 //! code that is exchanged once for the app's id and keys. Nothing is typed, and no key is shown.
+//! On a server of one's own nobody sits at the machine, so the dashboard's pages do that part and
+//! forkrail-control the rest ([`AppOp`]).
 //!
 //! Where the keys go (SSM, home region; names in `forkrail_common::install`):
 //! - the client secret and the webhook secret: SecureStrings under `/forkrail/web/`, which the
@@ -31,9 +33,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use forkrail_common::install::{
-    GITHUB_APP_PARAM, GITHUB_CLIENT_SECRET_PARAM, GITHUB_PRIVATE_KEY_PARAM, GITHUB_WEBHOOK_SECRET_PARAM, OWNERS_PARAM,
+    DASHBOARD_PROJECT, GITHUB_APP_PARAM, GITHUB_CLIENT_SECRET_PARAM, GITHUB_PRIVATE_KEY_PARAM, GITHUB_WEBHOOK_SECRET_PARAM, OWNERS_PARAM, ROUTES_KEY,
 };
 use forkrail_common::random_hex;
+use forkrail_common::routes::{Routes, private_base};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -54,6 +57,8 @@ pub const CALLBACK_PATH: &str = "/auth/github/callback";
 pub const WEBHOOK_PATH: &str = "/api/github/webhook";
 /// Where GitHub sends someone who has just installed the app on their repositories.
 pub const INSTALLED_PATH: &str = "/settings/git";
+/// Where GitHub sends the app's code when the dashboard asked for it ([`AppOp`]).
+const CREATED_PATH: &str = "/auth/github/created";
 /// GitHub's limit on an app's name.
 const MAX_NAME: usize = 34;
 /// How long the command waits for the click on GitHub's page (GitHub's code lasts an hour).
@@ -168,9 +173,83 @@ impl Made {
     }
 }
 
+/// Making the install's app from the dashboard, on a server of one's own. The code GitHub gives
+/// comes to the dashboard, which hands it on: the app's private key goes from GitHub to
+/// forkrail-control, and the dashboard, which mustn't have it, never sees it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum AppOp {
+    /// The page that sends the browser to GitHub ([`page`]). `state` comes back with the code: the
+    /// dashboard's own, for it to know its question by.
+    Start {
+        state: String,
+        /// The organization to make the app under, instead of the person's own account.
+        #[serde(default)]
+        org: Option<String>,
+        #[serde(default)]
+        replace: bool,
+    },
+    /// Trade the code for the app, and store it.
+    Finish {
+        code: String,
+        #[serde(default)]
+        replace: bool,
+    },
+}
+
+/// Answers [`AppOp`].
+pub async fn from_dashboard(ctx: &Ctx, op: AppOp) -> Result<Value> {
+    if !crate::place::on_server() {
+        bail!("this install's GitHub App is made with `forkrail git setup`");
+    }
+    let settings = ctx.store.settings().await?;
+    let routes: Routes = ctx.store.get_value(ROUTES_KEY).await?.unwrap_or_default();
+    let host = format!("{DASHBOARD_PROJECT}.{}", settings.base_domain);
+    let dashboard = settings.dashboard.clone().unwrap_or_else(|| settings.url(&host)).trim_end_matches('/').to_owned();
+    // Its port on the server's address too: it stays there whatever happens to its name.
+    let port = routes.address.as_ref().zip(routes.ports.get(&host)).map(|(address, port)| format!("https://{address}:{port}"));
+    let callbacks = callbacks(&dashboard, port.as_slice())?;
+    let secrets = Secrets::new(ctx);
+    let (AppOp::Start { replace, .. } | AppOp::Finish { replace, .. }) = &op;
+    if let Some(app) = read_app(&secrets).await?
+        && !replace
+    {
+        bail!("GitHub is connected already, with the app {} ({})", app.name, app.html_url);
+    }
+    match op {
+        AppOp::Start { state, org, .. } => {
+            if state.len() < 16 || !state.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+                bail!("`state` must be at least 16 letters and digits");
+            }
+            let action = match org.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
+                Some(org) => format!("{}/organizations/{}/settings/apps/new?state={state}", github(), login(org)?),
+                None => format!("{}/settings/apps/new?state={state}", github()),
+            };
+            let mut manifest = manifest(&app_name(None, &settings.base_domain)?, &dashboard, &format!("{dashboard}{CREATED_PATH}"), &callbacks);
+            // Without a domain, nothing of the server's address: an app's name and its home page are
+            // for everyone to see.
+            if private_base(&settings.base_domain) {
+                manifest["name"] = format!("forkrail {}", random_hex(3)).into();
+                manifest["url"] = "https://forkrail.com".into();
+            }
+            Ok(json!({"page": page(&action, &manifest)}))
+        }
+        AppOp::Finish { code, .. } => {
+            let conversion = convert(&Http::new()?, &code).await?;
+            let said = json!({"name": conversion.name, "slug": conversion.slug, "html_url": conversion.html_url, "owner": conversion.owner});
+            keep(ctx, Made { conversion, dashboard, callbacks, first_owner: None }).await?;
+            Ok(said)
+        }
+    }
+}
+
 /// `forkrail git setup`.
 pub async fn setup(ctx: &Ctx, setup: Setup) -> Result<()> {
     let settings = ctx.store.settings().await?;
+    if crate::place::on_server() {
+        let dashboard = settings.dashboard.clone().unwrap_or_else(|| settings.url(&format!("{DASHBOARD_PROJECT}.{}", settings.base_domain)));
+        bail!("on a server, GitHub is connected from the dashboard: {}{INSTALLED_PATH} (`forkrail sign-in` signs you in)", dashboard.trim_end_matches('/'));
+    }
     let dashboard = settings
         .dashboard
         .clone()
@@ -271,7 +350,7 @@ pub async fn keep(ctx: &Ctx, made: Made) -> Result<()> {
         created_ms: now_ms(),
     };
     secrets.put_install(GITHUB_APP_PARAM, &serde_json::to_string(&app)?, false, "forkrail's GitHub App").await?;
-    log(&format!("created {} ({}); its keys are in SSM", app.name, app.html_url));
+    log(&format!("created {} ({}); its keys are {}", app.name, app.html_url, crate::place::say("in SSM", "kept, sealed, on this server")));
 
     // Who signs in first: the named owner, else whoever made the app, unless the install has owners.
     let first_owner = match first_owner {
@@ -309,7 +388,7 @@ pub async fn status(ctx: &Ctx) -> Result<()> {
     for (what, name) in
         [("private key", GITHUB_PRIVATE_KEY_PARAM), ("client secret", GITHUB_CLIENT_SECRET_PARAM), ("webhook secret", GITHUB_WEBHOOK_SECRET_PARAM)]
     {
-        println!("  {what}: {}", if secrets.exists(name).await? { format!("in SSM at {name}") } else { format!("MISSING from SSM ({name})") });
+        println!("  {what}: {}", if secrets.exists(name).await? { crate::place::say("in SSM at ", "kept, sealed, as ").to_owned() + name } else { format!("MISSING ({name})") });
     }
     // Asked of GitHub as the app, which needs its private key: someone who can't read it still
     // sees the rest.
@@ -408,12 +487,18 @@ async fn write_owners(secrets: &Secrets, owners: &[Owner]) -> Result<()> {
     secrets.put_install(OWNERS_PARAM, &serde_json::to_string(owners)?, false, "forkrail: the install's owners (GitHub accounts)").await
 }
 
-/// The account behind a GitHub username, from GitHub's public API.
-async fn lookup(http: &Http, login: &str) -> Result<Profile> {
-    let login = login.trim().trim_start_matches('@');
+/// A GitHub username, or an organization's name, as someone typed it.
+fn login(typed: &str) -> Result<&str> {
+    let login = typed.trim().trim_start_matches('@');
     if login.is_empty() || login.len() > 39 || !login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         bail!("{login}: not a GitHub username");
     }
+    Ok(login)
+}
+
+/// The account behind a GitHub username, from GitHub's public API.
+async fn lookup(http: &Http, login: &str) -> Result<Profile> {
+    let login = self::login(login)?;
     let url = format!("{}/users/{login}", api());
     let body = match http.call(Method::GET, &url, &[("accept", "application/vnd.github+json")], None).await {
         Ok(body) => body,
@@ -475,7 +560,10 @@ fn manifest(name: &str, dashboard: &str, redirect: &str, callbacks: &[String]) -
     json!({
         "name": name,
         "url": dashboard,
-        "description": "Deploys to your own AWS account with forkrail: sign-in for the dashboard, and deploys from git.",
+        "description": match crate::place::on_server() {
+            true => "Deploys to your own server with forkrail: sign-in for the dashboard, and deploys from git.",
+            false => "Deploys to your own AWS account with forkrail: sign-in for the dashboard, and deploys from git.",
+        },
         "redirect_url": redirect,
         "callback_urls": callbacks,
         "hook_attributes": { "url": format!("{dashboard}{WEBHOOK_PATH}"), "active": true },

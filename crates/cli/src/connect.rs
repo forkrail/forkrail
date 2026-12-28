@@ -62,6 +62,7 @@ use crate::vercel;
 
 /// A repository's folders, and the app in them, for the import form (connect/folders.rs).
 pub mod folders;
+pub mod missed;
 
 /// The whole commit, before selecting a project or applying its ignore files. Directories
 /// count here too. The build's filtered source has its own limits (source.rs).
@@ -245,7 +246,7 @@ impl Api {
             None => secrets
                 .get_secret(GITHUB_PRIVATE_KEY_PARAM)
                 .await?
-                .with_context(|| format!("the GitHub App's private key isn't in SSM ({GITHUB_PRIVATE_KEY_PARAM})"))?,
+                .with_context(|| format!("the GitHub App's private key isn't kept here ({GITHUB_PRIVATE_KEY_PARAM})"))?,
         };
         Ok(Self { http: Http::new()?, base: github::api(), app, key: key_of(&pem)?, tokens: Mutex::default(), listed: Mutex::default() })
     }

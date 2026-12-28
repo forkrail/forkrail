@@ -15,11 +15,11 @@
 
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use aws_config::{BehaviorVersion, Region};
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use forkrail_common::install::Install;
 use forkrail_common::routes::Routes;
 use forkrail_cli::build::{self, Build};
@@ -30,13 +30,13 @@ use forkrail_cli::project::Change;
 use forkrail_cli::publish::{self, Destination, Files};
 use forkrail_cli::secrets::Secrets;
 use forkrail_cli::state::{self, DeploymentRecord, EnvNames, EnvTarget, LegacyEnv, Project, ROUTES_KEY, SETTINGS_KEY, Settings, Status, Target, Via};
-use forkrail_cli::{api, buildlog, config, connect, domains, env as env_vars, git, github, install, login, observe, package, project, regions, remote, report, storage};
+use forkrail_cli::{api, buildlog, config, connect, domains, env as env_vars, git, github, install, login, observe, on_github, package, project, regions, remote, report, storage};
 
 #[derive(Parser)]
 #[command(
     name = "forkrail",
     version,
-    about = "Deploy Vercel-style apps to your own AWS account",
+    about = "Deploy Vercel-style apps to your own AWS account or your own server",
     override_usage = "forkrail [OPTIONS] [DIR]\n       forkrail [OPTIONS] <COMMAND>",
     after_help = "With no command, forkrail deploys, as vercel does: `forkrail` deploys a preview of this folder, `forkrail DIR` one of DIR, and `forkrail --prod` or `forkrail DIR --prod` production. A folder named like a command is deployed as `forkrail ./NAME`. `forkrail deploy --help` lists deploy's options."
 )]
@@ -87,36 +87,46 @@ enum Command {
         #[command(subcommand)]
         command: AgentCommand,
     },
-    /// Install forkrail in an AWS account, from nothing: checks the account first, changes nothing
-    /// until they pass, and continues where it stopped when run again. An account holds one
-    /// install; one already there is finished or left alone, never installed twice.
+    /// Install forkrail on a server of your own (VPS) or in your AWS account. It asks which, checks
+    /// first, and changes nothing until the checks pass.
+    ///
+    /// On a server: an Ubuntu 24.04 or Debian 12 machine (or newer) with 1 GB of memory, over your SSH.
+    /// Run again, it brings the server up to this CLI's release.
+    ///
+    /// In an AWS account: from nothing, and it continues where it stopped when run again. An account
+    /// holds one install; one already there is finished or left alone, never installed twice.
+    #[command(after_help = "Say where it goes, and it doesn't ask:\n  forkrail install server            a server of yours; it asks for the address\n  forkrail install root@203.0.113.7  that server\n  forkrail install here              this very machine, if it runs Linux\n  forkrail install aws               your AWS account")]
     Install {
+        /// Where: server, aws, here, or your server as ssh takes it (root@203.0.113.7).
+        #[arg(value_name = "WHERE")]
+        place: Option<String>,
         /// The domain apps get names under: <project>.DOMAIN, and the dashboard dashboard.DOMAIN.
-        /// Its DNS must be on Cloudflare.
+        /// For AWS its DNS must be on Cloudflare. A server needs none.
         #[arg(long)]
         domain: Option<String>,
-        /// Where alerts are mailed (budgets, certificates); none if not given.
+        /// Where alerts are mailed (budgets, certificates), on AWS; none if not given.
         #[arg(long)]
         email: Option<String>,
         /// Only run the checks; change nothing.
         #[arg(long)]
         check: bool,
-        /// Don't ask: take the flags, FORKRAIL_CLOUDFLARE_TOKEN and the defaults.
+        /// Don't ask, on AWS: take the flags, FORKRAIL_CLOUDFLARE_TOKEN and the defaults.
         #[arg(long)]
         yes: bool,
         /// Ask in the terminal, never open a browser.
         #[arg(long)]
         terminal: bool,
-        /// Install from this folder's release instead of downloading this version's. The Mac app
+        /// Install from this folder's release (a server: this file's) instead of downloading this version's. The Mac app
         /// passes its environment on, so `open --env FORKRAIL_RELEASE=DIR Forkrail.app` does the same.
         #[arg(long, env = "FORKRAIL_RELEASE", value_name = "DIR")]
         release: Option<PathBuf>,
     },
     /// Delete everything `forkrail install` made in the account: the router, the analytics box,
     /// the apps and their data, the dashboard, the bucket, the secrets and the DNS records it made.
-    /// An install set up by hand is refused.
+    /// An install set up by hand is refused. On a server of one's own, as root: take forkrail off
+    /// it, with its apps, their data, settings and logs.
     Uninstall {
-        /// Don't ask for the domain to confirm.
+        /// Don't ask for the domain (on a server, its name) to confirm.
         #[arg(long)]
         yes: bool,
     },
@@ -124,7 +134,8 @@ enum Command {
     /// shows what changes and what it costs, then updates the router (the running one serves until
     /// the new one answers), the functions, the log server and the dashboard (last), each put back
     /// if it doesn't answer. Owners can do the same from the dashboard (Settings > Updates) once
-    /// it's on a release that has it. Run again, it carries on where it stopped.
+    /// it's on a release that has it. Run again, it carries on where it stopped. On a server of
+    /// one's own, as root: bring it up to the newest release, or --back to the one before.
     Upgrade {
         /// Go back to the release that ran before the last upgrade.
         #[arg(long)]
@@ -135,9 +146,16 @@ enum Command {
         /// Don't ask before changing anything.
         #[arg(long)]
         yes: bool,
-        /// Upgrade to this folder's release (deploy/aws/bundle.sh) instead of this CLI's.
+        /// Upgrade to this folder's release (deploy/aws/bundle.sh) instead of this CLI's. On a
+        /// server: to this file (deploy/server/pack.sh) instead of the newest.
         #[arg(long, value_name = "DIR")]
         release: Option<PathBuf>,
+        /// On a server: go to this version, not the newest.
+        #[arg(long, value_name = "VERSION")]
+        to: Option<String>,
+        /// Who asked, when it was in the dashboard.
+        #[arg(long, hide = true)]
+        by: Option<String>,
     },
     /// forkrail's release key, for whoever publishes releases: `new DIR` makes one, `sign --key
     /// KEY FILE` signs a release's .sha256 (deploy/release/publish.sh).
@@ -274,12 +292,13 @@ enum Command {
         /// name back undoes it.
         #[arg(long, value_name = "NAME")]
         rename: Option<String>,
-        /// Memory in MB for its next deployments (128-10240), or `default`. A deployment's
+        /// Memory in MB for its next deployments (128-10240), or `default`. On a server it's the
+        /// most that a copy of the app may take, up to all the server has. A deployment's
         /// vercel.json wins over it, and deploy's --memory over both.
         #[arg(long, value_name = "MB|default", value_parser = parse_setting::<u32>)]
         memory: Option<Setting<u32>>,
-        /// How long a request may run, in seconds (1-900), or `default`. vercel.json's maxDuration
-        /// wins over it.
+        /// How long a request may run, in seconds (1-900, on a server up to 86400), or `default`.
+        /// vercel.json's maxDuration wins over it.
         #[arg(long, value_name = "SECONDS|default", value_parser = parse_setting::<u64>)]
         max_duration: Option<Setting<u64>>,
         /// Concurrent compute (true) or one request per worker (false), or `default`. vercel.json's
@@ -292,6 +311,30 @@ enum Command {
         /// deployments that run concurrent compute, without a redeploy.
         #[arg(long, value_name = "N|default", value_parser = parse_setting::<u32>)]
         max_inflight: Option<Setting<u32>>,
+        /// On a server: the most copies of the app that run at once (1-64), or `default`: up to
+        /// one for each processor. The first takes every visitor, and another starts when it has
+        /// kept its processor busy. 1 for an app that keeps what visitors share in its memory.
+        /// Applies within seconds, without a redeploy.
+        #[arg(long, value_name = "N|default", value_parser = parse_setting::<u32>)]
+        copies: Option<Setting<u32>>,
+        /// On a server: a disk of so many GB, at `/data` in the app, whose files stay across deploys and
+        /// restarts (SQLite, uploads), or `off`: apps get none, and the files stay for when it's
+        /// on again. It can get larger, not smaller. Applies within seconds: the app starts again.
+        #[arg(long, value_name = "GB|off", value_parser = parse_disk)]
+        disk: Option<Setting<u32>>,
+        /// On a server: who goes first when its processor has too much to do. `high` before other
+        /// apps, `low` after them. Previews always come last. Applies within seconds.
+        #[arg(long, value_name = "high|normal|low", value_parser = forkrail_cli::busy::parse_priority)]
+        priority: Option<forkrail_common::busy::Priority>,
+        /// On a server: how many seconds (0-60) a visitor waits in line when the app has no time for
+        /// more, before the page says that it's busy; `default` is 10.
+        #[arg(long, value_name = "SECONDS|default", value_parser = parse_setting::<u32>)]
+        wait: Option<Setting<u32>>,
+        /// On a server: another address where the same app runs (a second server, Vercel, Netlify, any
+        /// host), which gets the visitors that it has no time for here, or `off`. That copy is yours to
+        /// deploy, with its own way to the app's database.
+        #[arg(long, value_name = "https://ADDRESS|off", value_parser = parse_overflow)]
+        overflow: Option<Setting<String>>,
         /// The regions its functions run in, comma-separated, by AWS's or Vercel's names
         /// (`us-east-1,eu-central-1` or `iad1,fra1`), or `default` for none: where production runs
         /// now, the home region for a new project. The router nearest each visitor runs the nearest
@@ -358,6 +401,11 @@ enum Command {
         /// nothing. Applies within seconds, without a redeploy.
         #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
         analytics: Option<bool>,
+        /// Where its repository's pushes are built, on a server of your own: `server`, or `github`,
+        /// on GitHub's machines by the workflow this prints. Good for a small server; a push that
+        /// GitHub doesn't start within three minutes is built on the server.
+        #[arg(long, value_name = "server|github", value_parser = parse_build_on)]
+        build_on: Option<bool>,
     },
     /// Make deployment ID production. A preview keeps its preview env vars, so one whose preview
     /// env differs from production's is refused; `forkrail redeploy ID --prod` publishes its build
@@ -415,6 +463,16 @@ enum Command {
         /// `https://app.example.com`, or `none`.
         url: Option<String>,
     },
+    /// On a server of one's own, as root: print a link that signs you in to its dashboard, once and
+    /// within 15 minutes. It needs no account anywhere.
+    SignIn {
+        /// Only while nobody has signed in yet: the dashboard's address otherwise.
+        #[arg(long, hide = true)]
+        first: bool,
+    },
+    /// Put a release's dashboard online, on the server: its setup runs this (deploy/server/setup.sh).
+    #[command(hide = true)]
+    OwnDashboard { file: PathBuf },
     /// Remove a deployment that isn't production; with --project, delete a whole project: its
     /// deployments, domains, schedules, env vars, functions in every region and stored files. It
     /// stops being served at once, and it can't be undone.
@@ -631,6 +689,9 @@ enum Command {
         /// With --app: lines of this level (error, warning, info).
         #[arg(long)]
         level: Option<String>,
+        /// On a server: what this always-on program (`daemons` in vercel.json) printed.
+        #[arg(long)]
+        program: Option<String>,
     },
     /// A project's traffic: requests by status, latency, workers and cold starts, billed time,
     /// regions, by hour (or day), and the busiest paths. Public HTTPS requests only.
@@ -659,6 +720,11 @@ enum Command {
         #[arg(long, default_value = "15m")]
         since: String,
     },
+    /// On a server of one's own, as root: its backups, and bringing one back.
+    Server {
+        #[command(subcommand)]
+        command: ServerCommand,
+    },
     /// Copy each deployment's environment, runtime, entry and creation time from its record into
     /// the routing table, for entries made before the table had them. Run once; deploys write them.
     #[command(hide = true)]
@@ -667,6 +733,75 @@ enum Command {
     /// maxDuration and mode, so its next deploys keep them. Run once; safe to run again.
     #[command(hide = true)]
     FillProjectSettings,
+}
+
+#[derive(Subcommand, Debug)]
+enum ServerCommand {
+    /// Back this server up now. With --to, say where backups go: one is made there every night from
+    /// then on, encrypted, and once a week the newest is opened to see that it can be brought back.
+    Backup {
+        /// The bucket, or BUCKET/FOLDER, on any S3-compatible storage (--endpoint).
+        #[arg(long, value_name = "BUCKET")]
+        to: Option<String>,
+        #[command(flatten)]
+        at: forkrail_cli::server_care::At,
+        /// Which backups there are, and how the last one went.
+        #[arg(long, conflicts_with = "to")]
+        list: bool,
+        /// Make no more. Those in the bucket stay.
+        #[arg(long, conflicts_with_all = ["to", "list"])]
+        off: bool,
+    },
+    /// Make this server what another one, or this one, was when a backup was made: its apps and their
+    /// versions, settings, secrets, files and sign-ins. What's on it now is replaced.
+    Restore {
+        /// The bucket, or BUCKET/FOLDER.
+        #[arg(long, value_name = "BUCKET")]
+        from: String,
+        #[command(flatten)]
+        at: forkrail_cli::server_care::At,
+        /// A backup's name, from --list; the newest if not given.
+        #[arg(long)]
+        name: Option<String>,
+        /// Only show which backups there are.
+        #[arg(long)]
+        list: bool,
+        /// The domain apps get names under on this server, or `none`; the backup's if not given.
+        #[arg(long)]
+        domain: Option<String>,
+        /// Don't ask before replacing what's on this server.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Move everything on this server to another one, over your SSH: what's here is copied while it runs,
+    /// visitors wait while the last changes are, and the new server has to answer for every project
+    /// before anything is switched. It passes on whoever still comes to this server until DNS is
+    /// changed. If something goes wrong on the way, this server goes on as it was.
+    Move {
+        /// The new server as `ssh` takes it, such as root@203.0.113.8. Forkrail is installed there if it
+        /// isn't yet.
+        #[arg(value_name = "SERVER", required_unless_present = "undo")]
+        to: Option<String>,
+        /// A release's file for the new server, in place of the published one.
+        #[arg(long, value_name = "FILE")]
+        release: Option<PathBuf>,
+        /// Start this server's apps here again, as they were when they moved.
+        #[arg(long, conflicts_with_all = ["to", "release"])]
+        undo: bool,
+    },
+    /// Have GitHub tell this server of pushes: after its address has changed, or once a backup was
+    /// brought back here to stay.
+    Github,
+    /// How many builds this server makes at once, and which run or wait now. By itself it's by the
+    /// server's processors and memory, and by what the apps leave: the others wait in line.
+    Builds {
+        /// At most this many, or `auto` for what suits the server.
+        #[arg(long, value_name = "NUMBER|auto", value_parser = parse_at_once)]
+        at_once: Option<Setting<u16>>,
+    },
+    /// Look whether everything on this server is well, and say what to do where it isn't: its services,
+    /// memory, disk, network, certificates, backups, and what keeps the system safe. Changes nothing.
+    Doctor,
 }
 
 #[derive(Subcommand, Debug)]
@@ -691,6 +826,14 @@ fn parse_on_off(value: &str) -> Result<bool, String> {
         "on" | "true" => Ok(true),
         "off" | "false" => Ok(false),
         _ => Err(format!("{value:?}: on or off")),
+    }
+}
+
+fn parse_build_on(value: &str) -> Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "github" => Ok(true),
+        "server" => Ok(false),
+        _ => Err(format!("{value:?}: server or github")),
     }
 }
 
@@ -784,7 +927,7 @@ enum RegionsCommand {
 #[derive(Subcommand)]
 enum GitCommand {
     /// Create the install's GitHub App. Your browser opens GitHub with the app filled in; you
-    /// click Create, and its keys are stored in SSM. You become the install's first owner.
+    /// click Create, and its keys are stored, encrypted, with the install. You become the install's first owner.
     Setup {
         /// Create the app under this organization instead of your own account.
         #[arg(long)]
@@ -1335,6 +1478,23 @@ enum EnvCommand {
 #[derive(Clone, Copy, Debug)]
 struct MaxWorkers(Option<u32>);
 
+fn parse_disk(value: &str) -> Result<Setting<u32>, String> {
+    forkrail_cli::disks::parse(value).map(Setting)
+}
+
+fn parse_overflow(value: &str) -> Result<Setting<String>, String> {
+    forkrail_cli::busy::parse_overflow(value).map(Setting)
+}
+
+fn parse_at_once(value: &str) -> Result<Setting<u16>, String> {
+    let most = forkrail_common::boxes::BUILD_SLOTS.len() as u16;
+    match value.parse::<u16>() {
+        _ if value == "auto" => Ok(Setting(None)),
+        Ok(n) if (1..=most).contains(&n) => Ok(Setting(Some(n))),
+        _ => Err(format!("a whole number from 1 to {most}, or `auto`")),
+    }
+}
+
 fn parse_max_workers(value: &str) -> Result<MaxWorkers, String> {
     if value == "default" {
         return Ok(MaxWorkers(None));
@@ -1371,10 +1531,29 @@ fn targets(named: &[TargetArg], default: &[EnvTarget]) -> Vec<EnvTarget> {
     chosen.into_iter().collect()
 }
 
+fn main() {
+    if let Some(end) = forkrail_cli::askpass::asked() {
+        std::process::exit(end);
+    }
+    // SAFETY: nothing else runs yet: tokio's threads start below.
+    unsafe { forkrail_cli::place::adopt_server() };
+    let tell = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        // `forkrail ls | head`: whoever read this has seen enough. (On Windows it's error 232.)
+        let why = panic.payload_as_str().unwrap_or_default();
+        if why.starts_with("failed printing to stdout") && (why.contains("Broken pipe") || why.contains("os error 232")) {
+            std::process::exit(141);
+        }
+        tell(panic)
+    }));
+    start()
+}
+
 #[tokio::main]
-async fn main() {
+async fn start() {
     let args = deploy_by_default(std::env::args_os().collect(), |path| path.exists());
-    let cli = Cli::parse_from(args);
+    let command = if forkrail_cli::place::on_server() { on_a_server(Cli::command()) } else { Cli::command() };
+    let cli = Cli::from_arg_matches(&command.get_matches_from(args)).unwrap_or_else(|e| e.exit());
     let json = cli.json;
     if let Err(e) = run(cli).await {
         if json {
@@ -1384,6 +1563,17 @@ async fn main() {
         }
         std::process::exit(1);
     }
+}
+
+/// `cli` as its help shows it on a server of one's own: without what only an install on AWS has.
+fn on_a_server(cli: clap::Command) -> clap::Command {
+    const AWS_COMMANDS: [&str; 5] = ["install", "link", "regions", "state", "spend"];
+    const AWS_FLAGS: [&str; 3] = ["profile", "region", "aws"];
+    const LAMBDA_SETTINGS: [&str; 6] = ["concurrent", "max_inflight", "regions", "role", "egress", "keep_warm"];
+    let cli = AWS_COMMANDS.iter().fold(cli, |cli, name| cli.mut_subcommand(name, |c| c.hide(true)));
+    let cli = AWS_FLAGS.iter().fold(cli, |cli, flag| cli.mut_arg(flag, |a| a.hide(true)));
+    cli.about("Deploy Vercel-style apps to this server")
+        .mut_subcommand("project", |project| LAMBDA_SETTINGS.iter().fold(project, |c, setting| c.mut_arg(setting, |a| a.hide(true))))
 }
 
 /// Deploy is the command when none is named, as with `vercel`: `forkrail` deploys a preview of
@@ -1440,8 +1630,27 @@ async fn run(cli: Cli) -> Result<()> {
     }
     match &cli.command {
         Command::Login { url, no_browser } => return login::login(url.clone(), *no_browser).await,
-        Command::Install { domain, email, check, yes, terminal, release } => {
+        Command::Install { place, domain, email, check, yes, terminal, release } => {
+            let place = match place.as_deref() {
+                None if forkrail_cli::place::on_server() => bail!("forkrail runs on this server already: `forkrail upgrade` brings it up to date"),
+                Some("aws") if forkrail_cli::place::on_server() => bail!("this server has forkrail, and its settings: run `forkrail install aws` on your computer"),
+                None => None,
+                Some("aws") => Some(install::page::Place::Aws),
+                Some("server" | "vps") => Some(install::page::Place::Server),
+                Some(server) => {
+                    if email.is_some() || *yes || *terminal {
+                        bail!("--email, --yes and --terminal are for an install on AWS");
+                    }
+                    let options = forkrail_cli::server_install::Options { server: server.to_owned(), domain: domain.clone(), check_only: *check, release: release.clone(), for_move: false };
+                    return match server {
+                        "here" if install::HERE => forkrail_cli::server_install::install_here(options).await,
+                        "here" => bail!("forkrail runs on Linux, so it can't go on this computer. `forkrail install server` sets up a server of yours"),
+                        _ => forkrail_cli::server_install::install(options).await,
+                    };
+                }
+            };
             let options = install::Options {
+                place,
                 profile: cli.profile.clone(),
                 region: cli.region.clone(),
                 domain: domain.clone(),
@@ -1453,14 +1662,19 @@ async fn run(cli: Cli) -> Result<()> {
             };
             return install::install(options).await;
         }
+        Command::Uninstall { yes } if forkrail_cli::place::on_server() => return forkrail_cli::server_install::uninstall(*yes).await,
         Command::Uninstall { yes } => {
             let options = install::uninstall::Options { profile: cli.profile.clone(), region: cli.region.clone(), yes: *yes };
             return install::uninstall::uninstall(options).await;
         }
-        Command::Upgrade { back, check, yes, release } => {
+        // On a server it asks its store too, below.
+        Command::Upgrade { .. } if forkrail_cli::place::on_server() => {}
+        Command::Upgrade { to: Some(_), .. } => bail!("--to is for a server of your own: an install on AWS goes to this CLI's release"),
+        Command::Upgrade { back, check, yes, release, .. } => {
             let options = install::upgrade::Options { profile: cli.profile.clone(), back: *back, check: *check, yes: *yes, release: release.clone() };
             return install::upgrade::upgrade(options).await;
         }
+        Command::Server { .. } if !forkrail_cli::place::on_server() => bail!("this is for a server of your own: run it there, as root"),
         Command::ReleaseKey { command: ReleaseKeyCommand::New { dir } } => return install::sign::new_key(dir),
         Command::ReleaseKey { command: ReleaseKeyCommand::Sign { key, file } } => return install::sign::sign_file(key, file),
         Command::Logout => return login::logout().await,
@@ -1472,7 +1686,8 @@ async fn run(cli: Cli) -> Result<()> {
     // here then needs AWS credentials. An administrator's own credentials are used when asked for.
     let direct = cli.aws || cli.profile.is_some() || std::env::var("FORKRAIL_AWS").is_ok_and(|v| !v.is_empty() && v != "0");
     let signed_in = if direct { None } else { login::resolve(|name| std::env::var(name).ok(), login::load()?)? };
-    if cli.json {
+    let doctor = matches!(cli.command, Command::Server { command: ServerCommand::Doctor });
+    if cli.json && !doctor {
         if direct {
             bail!("--json is answered through a login (`forkrail login`), not with AWS credentials");
         }
@@ -1495,8 +1710,41 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(provider) = forkrail_cli::aws_signin::pinned(resolved.profile.as_deref()) {
         loader = loader.credentials_provider(provider);
     }
+    if forkrail_cli::place::on_server() {
+        // The store is one program there, back a second or two after an upgrade or a restart.
+        loader = loader.retry_config(aws_config::retry::RetryConfig::standard().with_max_attempts(8).with_initial_backoff(Duration::from_millis(500)).with_max_backoff(Duration::from_secs(3)));
+    }
     let config = loader.load().await;
+    if let Command::Upgrade { back, check, release, to, by, .. } = cli.command {
+        // Nor may what there is work here.
+        let ctx = Ctx::connect(config, &resolved.region, None).await.ok();
+        let options = forkrail_cli::server_upgrade::Options { check_only: check, back, release, to, by };
+        return forkrail_cli::server_upgrade::upgrade(ctx.as_ref(), &options).await;
+    }
+    if doctor {
+        // As here: a store that doesn't answer is something to say.
+        let ctx = Ctx::connect(config, &resolved.region, None).await.ok();
+        return forkrail_cli::doctor::doctor(ctx.as_ref(), cli.json).await;
+    }
+    #[cfg(unix)]
+    if let Command::Server { command: ServerCommand::Move { undo: true, .. } } = cli.command {
+        // Its store is started first.
+        forkrail_cli::server_move::undo().await?;
+        return forkrail_cli::server_move::undone(Ctx::connect(config, &resolved.region, None).await.ok().as_ref()).await;
+    }
+    if let Command::Server { command: ServerCommand::Restore { from, at, name, list, domain, yes } } = cli.command {
+        // What's there may not work any more: that's what a backup is for.
+        let ctx = Ctx::connect(config, &resolved.region, None).await.ok();
+        return forkrail_cli::server_care::restore(ctx.as_ref(), &forkrail_cli::server_care::Restore { from, at, name, list, domain, yes }).await;
+    }
     let ctx = Ctx::connect(config, &resolved.region, resolved.bucket.as_deref()).await.map_err(|e| {
+        if forkrail_cli::place::on_server() {
+            #[cfg(unix)]
+            if let Some(to) = forkrail_cli::server_move::moved_to() {
+                return anyhow::anyhow!("this server's apps have moved to {to}: run it there. `forkrail server move --undo` starts them here again");
+            }
+            return anyhow::anyhow!("Forkrail's own store doesn't answer on this server, and `forkrail server doctor` says why: {e}");
+        }
         let who = resolved.profile.as_deref().map_or_else(|| "the default AWS credentials".to_owned(), |p| format!("AWS profile {p}"));
         let hint = match (&signed_in, login::load().ok().flatten()) {
             (Some(_), _) => "\nthis command isn't served through a login yet: it needs the install's own AWS credentials",
@@ -1517,7 +1765,10 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Whoami => {
             let Install { account, home_region, bucket, .. } = &ctx.install;
             let with = resolved.profile.as_deref().map_or_else(|| "the default AWS credentials".to_owned(), |p| format!("AWS profile {p}"));
-            println!("AWS account {account} with {with}: the install in {home_region}, s3://{bucket}");
+            match forkrail_cli::place::on_server() {
+                true => println!("root on this server, whose install it reaches"),
+                false => println!("AWS account {account} with {with}: the install in {home_region}, s3://{bucket}"),
+            }
             match login::load()? {
                 Some(saved) if direct => println!("also signed in to {} as {} (not used: AWS credentials were asked for)", saved.api, saved.login),
                 Some(saved) => println!("also signed in to {} as {}", saved.api, saved.login),
@@ -1565,7 +1816,7 @@ async fn run(cli: Cli) -> Result<()> {
             let opts = publish::Options { memory, concurrent, skip_domain, same_source, redeploy_of: None, no_cache: false };
             publish::publish(&ctx, &dest, Files::Folder(&out), &built, &opts, started).await.map(|_| ())
         }
-        Command::Project { project, rename, memory, max_duration, concurrent, max_inflight, regions, role, egress, framework, build_command, install_command, output_directory, auto_assign_domains, skew_protection, skew_max_age, skew_threshold, skew_allowed_domains, keep_warm, analytics } => {
+        Command::Project { project, rename, memory, max_duration, concurrent, max_inflight, copies, disk, priority, wait, overflow, regions, role, egress, framework, build_command, install_command, output_directory, auto_assign_domains, skew_protection, skew_max_age, skew_threshold, skew_allowed_domains, keep_warm, analytics, build_on } => {
             let egress = egress.map(|names| {
                 names.into_iter().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty() && n != "none").collect::<Vec<_>>()
             });
@@ -1574,6 +1825,9 @@ async fn run(cli: Cli) -> Result<()> {
                 max_duration_s: max_duration.map(|s| s.0),
                 concurrent: concurrent.map(|s| s.0),
                 max_inflight: max_inflight.map(|s| s.0),
+                copies: copies.map(|s| s.0),
+                disk_gb: disk.map(|s| s.0),
+                busy: forkrail_cli::busy::Change { priority: priority.map(Some), wait_s: wait.map(|s| s.0), overflow: overflow.map(|s| s.0) },
                 role: role.map(|r| Some(r).filter(|r| r != "default")),
                 egress,
                 framework: framework.map(|f| Some(f.trim().to_owned()).filter(|f| f != "auto" && !f.is_empty())),
@@ -1585,6 +1839,7 @@ async fn run(cli: Cli) -> Result<()> {
                 keep_warm: keep_warm.map(|s| s.0),
                 analytics,
                 regions: regions.map(regions_setting),
+                builds_on_github: build_on,
             };
             let project = project::resolve(&ctx, &project).await?;
             if let Some(name) = rename {
@@ -1598,7 +1853,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Promote { id, allow_preview_env } => {
             let preview_env = if allow_preview_env { PreviewEnv::Keep } else { PreviewEnv::Refuse };
-            deploy::promote(&ctx, &id, preview_env, None, Via::Cli).await.map(|_| ())
+            match deploy::promote(&ctx, &id, preview_env, None, Via::Cli).await? {
+                deploy::Promoted::Rebuilding(started) => remote::watch(&ctx, &started, &Progress::new(false), None).await,
+                _ => Ok(()),
+            }
         }
         Command::Redeploy { id, prod, skip_domain, no_cache, logs } => {
             let actor = git::deployer(&std::env::current_dir()?);
@@ -1624,6 +1882,8 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Inspect { id, logs: false, .. } => inspect(&ctx, &id).await,
         Command::Inspect { id, logs: true, .. } => inspect_logs(&ctx, &id).await,
         Command::Dashboard { url } => dashboard(&ctx, url).await,
+        Command::SignIn { first } => forkrail_cli::sign_in::link(&ctx, first).await,
+        Command::OwnDashboard { file } => forkrail_cli::server_dashboard::put(ctx, &file).await,
         Command::Rm { id: Some(id), .. } => deploy::remove(&ctx, &id).await,
         Command::Rm { project: Some(project), yes, .. } => {
             confirm_delete(&project, yes)?;
@@ -1735,13 +1995,26 @@ async fn run(cli: Cli) -> Result<()> {
                 bail!("they differ: `forkrail state check --repair` makes the one not read like the one read")
             }
         }
-        Command::Logs { project, since, until, status, path, host, limit, follow, request, app, search, level } => {
-            let args = observe::LogsArgs { project, since, until, status, path, host, limit, follow, request, app, search, level };
-            observe::logs(&observe::Source::Direct(forkrail_cli::analytics::Analytics::connect(&ctx).await?), args).await
+        Command::Logs { project, since, until, status, path, host, limit, follow, request, app, search, level, program } => {
+            let args = observe::LogsArgs { project, since, until, status, path, host, limit, follow, request, app, search, level, program };
+            let ports = ctx.store.settings().await?.ports;
+            observe::logs(&observe::Source::Direct(forkrail_cli::analytics::Analytics::connect(&ctx).await?, ports), args).await
         }
         Command::Stats { project, since } => observe::stats(&ctx, &project, &since).await,
         Command::Usage { project, since, daily } => observe::usage(&ctx, project.as_deref(), &since, daily).await,
         Command::Routers { since } => observe::routers(&ctx, &since).await,
+        Command::Server { command } => match command {
+            ServerCommand::Backup { to: Some(to), at, .. } => forkrail_cli::server_care::backups_to(&ctx, &to, &at).await,
+            ServerCommand::Backup { list: true, .. } => forkrail_cli::server_care::backups(&ctx).await,
+            ServerCommand::Backup { off: true, .. } => forkrail_cli::server_care::backups_off(&ctx).await,
+            ServerCommand::Backup { .. } => forkrail_cli::server_care::backup(&ctx).await,
+            #[cfg(unix)]
+            ServerCommand::Move { to: Some(to), release, .. } => forkrail_cli::server_move::move_to(&ctx, forkrail_cli::server_move::Move { to, release }).await,
+            #[cfg(unix)]
+            ServerCommand::Github => forkrail_cli::server_move::github(&ctx).await,
+            ServerCommand::Builds { at_once } => forkrail_cli::server_care::builds(&ctx, at_once.map(|s| s.0)).await,
+            _ => unreachable!("answered before"),
+        },
         Command::Redirects { command } => forkrail_cli::routing_cli::redirects(forkrail_cli::routing_cli::Via::Aws(&ctx), command).await,
         Command::Routes { command } => forkrail_cli::routing_cli::routes(forkrail_cli::routing_cli::Via::Aws(&ctx), command).await,
         Command::FillRouteDetails => deploy::fill_route_details(&ctx).await,
@@ -1839,8 +2112,8 @@ async fn via_api(client: &api::Client, command: Command) -> Result<()> {
         Command::Ls { project } => api::ls(client, project.as_deref()).await,
         Command::Inspect { id, logs: false, .. } => api::inspect(client, &id).await,
         Command::Inspect { id, logs: true, .. } => api::inspect_logs(client, &id).await,
-        Command::Logs { project, since, until, status, path, host, limit, follow, request, app, search, level } => {
-            let args = observe::LogsArgs { project, since, until, status, path, host, limit, follow, request, app, search, level };
+        Command::Logs { project, since, until, status, path, host, limit, follow, request, app, search, level, program } => {
+            let args = observe::LogsArgs { project, since, until, status, path, host, limit, follow, request, app, search, level, program };
             observe::logs(&observe::Source::Api(client), args).await
         }
         Command::Redirects { command } => forkrail_cli::routing_cli::redirects(forkrail_cli::routing_cli::Via::Api(client), command).await,
@@ -1862,12 +2135,15 @@ async fn via_api(client: &api::Client, command: Command) -> Result<()> {
         Command::Firewall { command } => forkrail_cli::firewall_cli::run(forkrail_cli::routing_cli::Via::Api(client), command).await,
         Command::Cache { command } => forkrail_cli::purge::run_cli(forkrail_cli::routing_cli::Via::Api(client), command).await,
         Command::Env { command } => env(DomainsVia::Api(client), command).await,
-        Command::Project { project, rename, memory, max_duration, concurrent, max_inflight, regions, role, egress, framework, build_command, install_command, output_directory, auto_assign_domains, skew_protection, skew_max_age, skew_threshold, skew_allowed_domains, keep_warm, analytics } => {
+        Command::Project { project, rename, memory, max_duration, concurrent, max_inflight, copies, disk, priority, wait, overflow, regions, role, egress, framework, build_command, install_command, output_directory, auto_assign_domains, skew_protection, skew_max_age, skew_threshold, skew_allowed_domains, keep_warm, analytics, build_on } => {
             let change = Change {
                 memory_mb: memory.map(|s| s.0),
                 max_duration_s: max_duration.map(|s| s.0),
                 concurrent: concurrent.map(|s| s.0),
                 max_inflight: max_inflight.map(|s| s.0),
+                copies: copies.map(|s| s.0),
+                disk_gb: disk.map(|s| s.0),
+                busy: forkrail_cli::busy::Change { priority: priority.map(Some), wait_s: wait.map(|s| s.0), overflow: overflow.map(|s| s.0) },
                 role: role.map(|r| Some(r).filter(|r| r != "default")),
                 egress: egress.map(|_| Vec::new()),
                 framework: framework.map(|f| Some(f.trim().to_owned()).filter(|f| f != "auto" && !f.is_empty())),
@@ -1879,6 +2155,7 @@ async fn via_api(client: &api::Client, command: Command) -> Result<()> {
                 keep_warm: keep_warm.map(|s| s.0),
                 analytics,
                 regions: regions.map(regions_setting),
+                builds_on_github: build_on,
             };
             if let Some(name) = rename {
                 let r = api::rename_project(client, &project, &name).await?;
@@ -1949,8 +2226,8 @@ async fn as_json(client: &api::Client, command: Command) -> Result<()> {
         Command::Cancel { id } => agent::cancel(client, &id).await?,
         Command::Env { command: EnvCommand::Ls { project, git_branch: None } } => agent::env_list(client, &project).await?,
         Command::Logs { follow: true, .. } => bail!("--follow doesn't end, so it has no one answer: leave it out of --json"),
-        Command::Logs { project, since, until, status, path, host, limit, request, app, search, level, .. } => {
-            let query = LogsQuery { project, since: Some(since), until, status, path, host, limit: Some(limit), output: app, search, level, request };
+        Command::Logs { project, since, until, status, path, host, limit, request, app, search, level, program, .. } => {
+            let query = LogsQuery { project, since: Some(since), until, status, path, host, limit: Some(limit), output: app, search, level, program, request };
             agent::runtime_logs(client, query).await?
         }
         Command::Db { command } => forkrail_cli::databases_cli::json(forkrail_cli::routing_cli::Via::Api(client), command).await?,
@@ -2001,7 +2278,7 @@ async fn build_into(
 ) -> Result<()> {
     let dir = dir.canonicalize().with_context(|| format!("{}", dir.display()))?;
     let opts = build::Options {
-        package: package::Options { bootstrap: bootstrap.unwrap_or_else(default_bootstrap), python, no_cache },
+        package: package::Options { bootstrap: bootstrap.unwrap_or_else(default_bootstrap), python, no_cache, beside: Default::default() },
         prebuilt,
         install: forkrail_cli::framework::Install::IfMissing,
     };
@@ -2099,7 +2376,7 @@ async fn list_deployments(ctx: &Ctx, project: &str) -> Result<()> {
             status.as_str(),
             d.created,
             if d.version.is_empty() { "-" } else { d.version.as_str() },
-            Settings { base_domain: host.split_once('.').map_or("", |(_, b)| b).to_owned(), ..Default::default() }.url(&host)
+            Settings { base_domain: host.split_once('.').map_or("", |(_, b)| b).to_owned(), ports: settings.ports.clone(), ..Default::default() }.url(&host)
         );
     }
     if !p.deleted.is_empty() {
@@ -2127,17 +2404,20 @@ async fn inspect(ctx: &Ctx, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// A deployment's build log, from the copy kept in S3 when it ended.
+/// A deployment's build log, from the copy kept in S3 when it ended, or from the analytics store
+/// where there's none: of a build that a restart cut in two, say.
 async fn inspect_logs(ctx: &Ctx, id: &str) -> Result<()> {
     let record = deploy::record(ctx, id).await?;
-    let Some(key) = record.log.as_ref().and_then(|l| l.kept.clone()) else {
-        match record.status_now() {
+    let lines = match record.log.as_ref().and_then(|l| l.kept.clone()) {
+        Some(key) => report::gunzip_lines(&ctx.store.get_bytes(&key).await?.with_context(|| format!("deployment {id}'s build log is gone from {key}"))?)?,
+        None => match record.status_now() {
             Status::Queued | Status::Building => bail!("deployment {id} is still building; the dashboard shows its log as it runs"),
-            _ => bail!("deployment {id} has no build log: it was made before forkrail kept them"),
-        }
+            _ => match remote::stored_lines(ctx, id).await? {
+                lines if !lines.is_empty() => lines,
+                _ => bail!("deployment {id} has no build log: it was made before forkrail kept them"),
+            },
+        },
     };
-    let bytes = ctx.store.get_bytes(&key).await?.with_context(|| format!("deployment {id}'s build log is gone from {key}"))?;
-    let lines = report::gunzip_lines(&bytes)?;
     let start = lines.first().map_or(0, |l| l.t);
     for line in &lines {
         let at = line.t.saturating_sub(start) as f64 / 1000.0;
@@ -2399,28 +2679,46 @@ fn read_value(key: &str) -> Result<String> {
 /// created, so it can be set up before its first deploy.
 async fn project_settings(ctx: &Ctx, name: &str, change: &Change) -> Result<()> {
     let p = project::update(ctx, name, change, true).await?;
-    let or_default = |v: Option<String>, default: &str| v.unwrap_or_else(|| format!("default ({default})"));
-    println!("memory:       {}", or_default(p.memory_mb.map(|m| format!("{m} MB")), "640 MB"));
-    println!("maxDuration:  {}", or_default(p.max_duration_s.map(|s| format!("{s} s")), "300 s"));
-    println!("concurrent:   {}", or_default(p.concurrent.map(|f| f.to_string()), "true"));
-    println!("per worker:   {}", or_default(p.max_inflight.map(|n| format!("up to {n} requests at once")), "up to 10"));
-    let home = &ctx.install.home_region;
-    println!("regions:      {}", if p.regions.is_empty() { format!("default (where production runs; {} for a new project)", regions::describe(std::slice::from_ref(home))) } else { regions::describe(&p.regions) });
-    println!("role:         {}", ctx.install.role_arn(p.role.as_deref()));
-    println!("egress:       {}", if p.egress.is_empty() { "none".to_owned() } else { p.egress.join(", ") });
+    let on_server = forkrail_cli::place::on_server();
+    if on_server {
+        println!("{}", project::on_server_lines(p.memory_mb, p.max_duration_s, p.max_workers, p.disk_gb));
+        println!("{}", forkrail_cli::busy::get(ctx, name).await?.lines());
+    } else {
+        let or_default = |v: Option<String>, default: &str| v.unwrap_or_else(|| format!("default ({default})"));
+        println!("memory:       {}", or_default(p.memory_mb.map(|m| format!("{m} MB")), "640 MB"));
+        println!("maxDuration:  {}", or_default(p.max_duration_s.map(|s| format!("{s} s")), "300 s"));
+        println!("concurrent:   {}", or_default(p.concurrent.map(|f| f.to_string()), "true"));
+        println!("per worker:   {}", or_default(p.max_inflight.map(|n| format!("up to {n} requests at once")), "up to 10"));
+        let home = &ctx.install.home_region;
+        println!("regions:      {}", if p.regions.is_empty() { format!("default (where production runs; {} for a new project)", regions::describe(std::slice::from_ref(home))) } else { regions::describe(&p.regions) });
+        println!("role:         {}", ctx.install.role_arn(p.role.as_deref()));
+        println!("egress:       {}", if p.egress.is_empty() { "none".to_owned() } else { p.egress.join(", ") });
+    }
     println!("framework:    {}", p.framework.as_deref().unwrap_or("auto (found from the project's files)"));
     for (label, value) in p.build_settings().shown() {
         println!("{label:<14}{value}");
     }
+    if on_server && p.git.is_some() {
+        println!("build on:     {}", on_github::words(p.builds_on_github));
+    }
     println!("auto-assign:  {}", api::auto_assign_words(p.auto_assigns_domains()));
     println!("skew:         {}", forkrail_cli::skew::describe(&forkrail_cli::skew::get(ctx, name).await?));
-    println!("keep warm:    {}", forkrail_cli::warm::keep_words(forkrail_cli::warm::keep_get(ctx, name).await?));
+    if !on_server {
+        println!("keep warm:    {}", forkrail_cli::warm::keep_words(forkrail_cli::warm::keep_get(ctx, name).await?));
+    }
     println!("analytics:    {}", forkrail_cli::web_analytics::words(forkrail_cli::web_analytics::get(ctx, name).await?));
     if change.analytics.is_some() {
         log(forkrail_cli::web_analytics::NOTE);
         if change.only_analytics() {
             return Ok(());
         }
+    }
+    if change.builds_on_github == Some(true) {
+        let settings = ctx.store.settings().await?;
+        println!("\n{}", on_github::told(settings.dashboard.as_deref().unwrap_or_default(), p.git.as_ref()));
+    }
+    if change.only_builds_on_github() {
+        return Ok(());
     }
     if change.only_skew() {
         log("skew protection applies at once; builds and apps are told it's on (VERCEL_SKEW_PROTECTION_ENABLED) from the next deploy");
@@ -2430,7 +2728,7 @@ async fn project_settings(ctx: &Ctx, name: &str, change: &Change) -> Result<()> 
         log(forkrail_cli::warm::KEEP_NOTE);
         return Ok(());
     }
-    if change.only_max_inflight() {
+    if change.only_caps() {
         return Ok(());
     }
     if change.auto_assign_domains.is_some() && change.framework.is_none() && !change.sets_build() && change.memory_mb.is_none() && change.max_duration_s.is_none() && change.concurrent.is_none() && change.role.is_none() && change.egress.is_none() && change.regions.is_none() {
@@ -2438,7 +2736,7 @@ async fn project_settings(ctx: &Ctx, name: &str, change: &Change) -> Result<()> 
         return Ok(());
     }
     if !change.is_empty() {
-        log("takes effect on the next deploy or redeploy; a deployment's vercel.json wins over memory, maxDuration, concurrent compute (its `fluid`), regions and the build settings");
+        log(project::next_deploy_note(on_server));
     }
     Ok(())
 }
@@ -2527,6 +2825,17 @@ mod tests {
         assert_eq!(limit("5000"), Some(5000));
         assert_eq!(limit("5001"), None);
         assert_eq!(limit("0"), None);
+    }
+
+    #[test]
+    fn a_servers_help_leaves_out_what_only_aws_has() {
+        let mut cli = on_a_server(Cli::command());
+        let help = cli.render_long_help().to_string();
+        assert!(help.contains("sign-in") && !help.contains("--profile") && !help.contains("  regions "), "{help}");
+        let project = cli.find_subcommand_mut("project").unwrap().render_long_help().to_string();
+        assert!(project.contains("--copies") && !project.contains("--concurrent") && !project.contains("--role"), "{project}");
+        // Hidden, not gone: asked for, it still says what it is.
+        assert!(on_a_server(Cli::command()).try_get_matches_from(["forkrail", "regions", "ls"]).is_ok());
     }
 
     #[test]
