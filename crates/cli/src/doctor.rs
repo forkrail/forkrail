@@ -8,11 +8,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use forkrail_common::boxes::{self, HOST_ADDRESS, Job, POSTGRES_DATA, RUNTIME_API_PORT};
+use forkrail_common::boxes::{self, DiskUse, Fills, HOST_ADDRESS, Job, POSTGRES_DATA, RUNTIME_API_PORT};
 use forkrail_common::domains::{CertState, CertStatus, STATUS_FILE};
 use forkrail_common::drains::is_public;
 use forkrail_common::install::CERTS_PREFIX;
 use forkrail_common::ports;
+use forkrail_common::routes::Routes;
 use serde::Serialize;
 use serde_json::json;
 use tokio::process::Command;
@@ -20,7 +21,7 @@ use tokio::process::Command;
 use crate::deploy::Ctx;
 use crate::install::upgrade::{self, ReleaseSource, newer};
 use crate::server_care::{BEFORE_RESTORE, DATA};
-use crate::state::now_secs;
+use crate::state::{ROUTES_KEY, now_secs};
 
 /// No one program that's asked something here may keep the rest waiting.
 const LONGEST: Duration = Duration::from_secs(20);
@@ -87,8 +88,8 @@ async fn look(ctx: Option<&Ctx>) -> Vec<Found> {
     }
     // The dashboard starts if it was asleep, and its box is what the network is tried from.
     let (parts, dashboard) = tokio::join!(parts(), dashboard());
-    let (network, firewall, certificates, github, backups, postgres, release, system) =
-        tokio::join!(network(), firewall(ctx), certificates(ctx), github(ctx), backups(ctx), postgres(), release(ctx), system());
+    let (network, firewall, taken, certificates, github, backups, postgres, release, system) =
+        tokio::join!(network(), firewall(ctx), taken_ports(ctx), certificates(ctx), github(ctx), backups(ctx), postgres(), release(ctx), system());
     let mut found = parts;
     found.push(dashboard);
     found.extend(memory(&read("/proc/meminfo"), ended_for_memory().await));
@@ -96,6 +97,7 @@ async fn look(ctx: Option<&Ctx>) -> Vec<Found> {
     found.extend(disk().await);
     found.extend(network);
     found.extend(firewall);
+    found.extend(taken);
     found.extend(certificates);
     found.extend(github);
     found.extend(backups);
@@ -218,13 +220,28 @@ async fn disk() -> Vec<Found> {
         found.push(room(free / 1024, total / 1024));
     }
     found.extend(before_restore().await);
-    for disk in crate::disks::all().await.unwrap_or_default() {
-        if disk.used_mb * 10 > u64::from(disk.gb) * 1024 * 9 {
-            let project = disk.name.split('.').next().unwrap_or_default();
-            found.push(note("Disk", format!("the one of {project} is nearly full: {} of {} MB", disk.used_mb, u64::from(disk.gb) * 1024), format!("Make it larger: forkrail project {project} --disk {}", disk.gb.saturating_mul(2))));
-        }
-    }
+    let (disks, room_gb) = crate::disks::all_and_room().await.unwrap_or_default();
+    found.extend(disks.iter().filter_map(|disk| filling(disk, room_gb)));
     found
+}
+
+/// A project's own disk, once it fills up.
+fn filling(disk: &DiskUse, room_gb: u64) -> Option<Found> {
+    let how = match disk.fills()? {
+        Fills::Nearly => "nearly full",
+        Fills::Full => "full",
+    };
+    let (project, production) = disk.project();
+    let left = format!("{how}: {} of {} MB is left", disk.left_mb(), u64::from(disk.gb) << 10);
+    if !production {
+        return Some(note("Disk", format!("the one that {project}'s previews share is {left}"), "It doesn't get larger: delete what they no longer need there. Production has its own."));
+    }
+    let todo = match disk.larger(room_gb) {
+        Some(gb) => format!("Make it larger, its files stay: forkrail project {project} --disk {gb}"),
+        None => "The server's own disk has no room to make it larger: delete files the app no longer needs, keep fewer old versions, or give the server a larger disk.".to_owned(),
+    };
+    let what = format!("the one of {project} is {left}");
+    Some(if how == "full" { fail("Disk", what, todo) } else { note("Disk", what, todo) })
 }
 
 /// What a restore kept of what was there before it.
@@ -290,6 +307,22 @@ async fn firewall(ctx: Option<&Ctx>) -> Vec<Found> {
         true => ok("Firewall", "ufw lets visitors in"),
         false => fail("Firewall", format!("ufw doesn't let visitors in on {}", closed.join(", ")), format!("ufw allow {}/tcp", closed.join(","))),
     }]
+}
+
+/// Ports of apps that another program listens on: it came after the app had the port, or was first
+/// when the server started.
+async fn taken_ports(ctx: Option<&Ctx>) -> Vec<Found> {
+    let Some(ctx) = ctx else { return Vec::new() };
+    let Ok(Some(routes)) = ctx.store.get_value::<Routes>(ROUTES_KEY).await else { return Vec::new() };
+    let others = ports::taken_by_others();
+    let mut found = Vec::new();
+    for (host, port) in routes.ports.iter().filter(|(_, port)| others.contains(port)) {
+        let listens = said("ss", &["-Hltnp", &format!("sport = :{port}")]).await.unwrap_or_default();
+        let program = listens.split("((\"").nth(1).and_then(|l| l.split('"').next()).unwrap_or("another program");
+        let app = host.split('.').next().unwrap_or(host);
+        found.push(fail("Ports", format!("{program} listens on {port}, which is where {app} is: visitors don't get there"), format!("Let {program} listen on another port, outside 5001-5999 and 20000-29999. The app is back within a minute.")));
+    }
+    found
 }
 
 /// The ports `ufw status` says anyone may reach.
@@ -488,6 +521,10 @@ mod tests {
         assert_eq!(level(&info(100_000, 4_000_000, 3_000_000)), Level::Fail);
         assert_eq!(memory(&info(900_000, 4_000_000, 3_000_000), Ended { own: 2, all: 0 }).len(), 2);
         assert_eq!([room(30_000, 40_000).level, room(4_500, 80_000).level, room(4_000, 40_000).level], [Level::Ok, Level::Note, Level::Fail]);
+        let disk = |name: &str, free_mb| filling(&DiskUse { name: name.into(), gb: 10, used_mb: 0, free_mb: Some(free_mb) }, 100);
+        assert_eq!([2_000, 900, 10].map(|free| disk("shop", free).map(|f| f.level)), [None, Some(Level::Note), Some(Level::Fail)]);
+        assert_eq!(disk("shop", 900).unwrap().todo.as_deref(), Some("Make it larger, its files stay: forkrail project shop --disk 20"));
+        assert!(disk("shop.previews", 10).unwrap().said.starts_with("the one that shop's previews share is full"));
         assert_eq!([processor("0.1 0.2 0.3 1/200 99", 2).level, processor("9 9 4.1 1/200 99", 2).level], [Level::Ok, Level::Note]);
     }
 

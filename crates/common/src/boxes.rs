@@ -271,6 +271,50 @@ pub struct DiskUse {
     pub name: String,
     pub gb: u32,
     pub used_mb: u64,
+    /// What an app can still write to it: its file system takes a little of `gb` for itself. Known
+    /// while it's in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_mb: Option<u64>,
+}
+
+/// What's worth saying of a disk that fills up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fills {
+    /// Less than a tenth is left.
+    Nearly,
+    /// Next to nothing is: what the app writes fails, or is about to.
+    Full,
+}
+
+impl DiskUse {
+    /// The project it's of, and whether its production has it: its previews share the other.
+    pub fn project(&self) -> (&str, bool) {
+        match self.name.strip_suffix(PREVIEWS) {
+            Some(project) => (project, false),
+            None => (&self.name, true),
+        }
+    }
+
+    pub fn left_mb(&self) -> u64 {
+        self.free_mb.unwrap_or_else(|| (u64::from(self.gb) << 10).saturating_sub(self.used_mb))
+    }
+
+    pub fn fills(&self) -> Option<Fills> {
+        let (left, size) = (self.left_mb(), u64::from(self.gb) << 10);
+        match () {
+            () if left * 50 < size => Some(Fills::Full),
+            () if left * 10 < size => Some(Fills::Nearly),
+            () => None,
+        }
+    }
+
+    /// The next size worth having: twice as large, or what the server has room for when that's less.
+    /// None when there's no room at all.
+    pub fn larger(&self, room_gb: u64) -> Option<u32> {
+        let gb = u64::from(self.gb);
+        let to = (gb * 2).min(gb + room_gb).min(u64::from(MAX_DISK_GB));
+        (to > gb).then_some(to as u32)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,6 +358,9 @@ pub enum Job {
     MakeDisk(Disk),
     /// Remove a disk with its files. A box that still has it keeps them until it ends.
     RemoveDisk { name: String },
+    /// Remove a pack's folder in `TOOLS` that no link leads to: Postgres's box has one as its `/`,
+    /// where systemd made folders of root's, which control can't remove. Control's.
+    RemoveTool { folder: String },
     /// All that's on a disk, for a backup: a tar in frames (`MAX_FRAME`), then the answer.
     ReadDisk { name: String },
     /// The other way: frames of such a tar follow the job, and fill a new disk that waits beside the
@@ -369,6 +416,9 @@ pub struct Answer {
     pub boxes: Vec<Running>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disks: Vec<DiskUse>,
+    /// `Job::Disks`'s: how much larger all of them together may still be made, in GB.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub disk_room_gb: u64,
     /// `Job::Doctor`'s, as JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
@@ -418,6 +468,20 @@ mod tests {
             assert_eq!(kinds, usize::from(valid_slot(slot)), "{slot}");
             assert_eq!([Kind::App, Kind::Build].iter().filter(|k| k.may_have(slot)).count(), kinds, "{slot}");
         }
+    }
+
+    #[test]
+    fn a_disk_says_when_it_fills_up() {
+        let disk = |gb, used_mb, free_mb| DiskUse { name: "shop".into(), gb, used_mb, free_mb };
+        assert_eq!(disk(10, 9_000, None).fills(), None);
+        assert_eq!(disk(10, 9_300, None).fills(), Some(Fills::Nearly));
+        // Its file system took the rest.
+        assert_eq!(disk(10, 9_900, Some(20)).fills(), Some(Fills::Full));
+        assert_eq!(disk(1, 940, Some(5)).fills(), Some(Fills::Full));
+        assert_eq!((disk(10, 0, None).larger(100), disk(10, 0, None).larger(4), disk(10, 0, None).larger(0)), (Some(20), Some(14), None));
+        assert_eq!(disk(MAX_DISK_GB, 0, None).larger(9_999), None);
+        assert_eq!(disk(10, 0, None).project(), ("shop", true));
+        assert_eq!(DiskUse { name: disk_name("shop", false), ..DiskUse::default() }.project(), ("shop", false));
     }
 
     #[test]

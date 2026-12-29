@@ -11,7 +11,7 @@ use bytes::Bytes;
 use forkrail_cli::deploy::Ctx;
 use forkrail_cli::install::upgrade::Run;
 use forkrail_cli::state::now_secs;
-use forkrail_common::boxes::{self, Job, valid_by, valid_version};
+use forkrail_common::boxes::{self, DiskUse, Fills, Job, valid_by, valid_version};
 use forkrail_common::codecache;
 use forkrail_common::install::{BUILDER_FUNCTION, CONTROL_FUNCTION, SERVER_FUNCTION, SPEND_QUEUE, UPGRADE_KEY, UPGRADER_FUNCTION};
 use forkrail_common::random_hex;
@@ -50,6 +50,16 @@ pub struct Own {
     pub rooms: Arc<Rooms>,
 }
 
+/// The projects' disks for the dashboard, each with whether it fills up and what to make of it then.
+fn said_of(disks: &[DiskUse], room_gb: u64) -> Value {
+    let one = |disk: &DiskUse| {
+        let fills = disk.fills().map(|fills| if fills == Fills::Full { "full" } else { "nearly" });
+        let larger = disk.larger(room_gb).filter(|_| disk.project().1);
+        json!({"name": disk.name, "gb": disk.gb, "used_mb": disk.used_mb, "left_mb": disk.left_mb(), "fills": fills, "larger": larger})
+    };
+    json!({"disks": disks.iter().map(one).collect::<Vec<_>>(), "room_gb": room_gb})
+}
+
 impl Functions for Own {
     fn invoke(&self, part: Part, function: &str, payload: Bytes) -> Option<Running> {
         let ctx = self.ctx;
@@ -65,7 +75,7 @@ impl Functions for Own {
                 Some(Box::pin(async move {
                     let request: Value = serde_json::from_slice(&payload).unwrap_or_default();
                     let answer = match request["op"].as_str() {
-                        Some("disks") => forkrail_cli::disks::all().await.map(|disks| json!({"disks": disks})),
+                        Some("disks") => forkrail_cli::disks::all_and_room().await.map(|(disks, room_gb)| said_of(&disks, room_gb)),
                         Some("doctor") => doctor().await,
                         Some("room") => rooms.answer().await,
                         // Control's alone: it has seen who may make a database, or delete one.

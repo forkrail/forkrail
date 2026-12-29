@@ -3,6 +3,24 @@
 What changed in each forkrail release, in plain words. Every release is on
 [GitHub](https://github.com/forkrail/forkrail/releases).
 
+## 0.5.1
+
+A small release, mostly for forkrail on a server of your own.
+
+- **An app's disk that fills up says so in time.** When less than a tenth of it is left, the owners get a
+  notification and an email, and once more when it's full. The project's page has a button that makes the
+  disk larger, as far as the server has room. The app starts again within seconds, and its files stay.
+- **SSH on another port is safe from forkrail.** On a server without a domain, a preview could be given a
+  port that you had moved SSH to. That preview never opened, and after a restart forkrail could have taken
+  the port first and kept you out. A port that another program listens on is now left to it, and
+  `forkrail server doctor` says when two want the same one.
+- An older Postgres pack that nothing uses any more is deleted from the server's disk.
+- After `forkrail logout`, a command says that the terminal isn't signed in, and where it was, instead of
+  only showing an AWS error. `forkrail login` on its own signs in to the same dashboard again.
+- `forkrail install server` with `--region` or `--profile`, which are for AWS, says so.
+
+On AWS only the command line changes.
+
 ## 0.5.0
 
 **forkrail on a server of your own.** Next to the AWS version, forkrail now runs on one Linux server from

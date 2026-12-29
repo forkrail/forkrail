@@ -105,7 +105,7 @@ struct Ready {
 
 const STEPS: [(&str, &str, &str, u32); 6] = [
     ("copy", "Copying forkrail to the server", "The release you gave, from this computer.", 60),
-    ("download", "Downloading forkrail", "The server downloads it itself (about 300 MB) and checks that it's the right file.", 40),
+    ("download", "Downloading forkrail", "The server downloads it itself (about 260 MB) and checks that it's the right file.", 40),
     ("files", "Putting it in place", "Forkrail's programs, and the system that your apps run on.", 20),
     ("services", "Starting it", "The router that answers your visitors, the builds and the store.", 15),
     ("dashboard", "Your dashboard", "Puts the dashboard online and gets its certificate.", 25),
@@ -635,7 +635,7 @@ mod tests {
     #[test]
     fn a_setup_that_stops_says_why() {
         let log = |lines: &[&str]| lines.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
-        let why = stopped(&log(&["Downloading forkrail (about 300 MB)...", "forkrail: couldn't download https://example.com/x", "forkrail: setup stopped at its line 12"]), Some(1));
+        let why = stopped(&log(&["Downloading forkrail (about 260 MB)...", "forkrail: couldn't download https://example.com/x", "forkrail: setup stopped at its line 12"]), Some(1));
         assert!(why.fix.starts_with("Couldn't download https://example.com/x. Once"), "{}", why.fix);
         assert!(stopped(&log(&["cp: no space left"]), Some(1)).fix.contains("is below"), "the page opens what it said then");
         assert!(stopped(&[], Some(terminal::LOST)).what.contains("lost"));
@@ -650,7 +650,7 @@ mod tests {
             "[note] Disk: 7 GB free",
             "       Builds and old versions like 10 GB.",
             "::step download",
-            "Downloading forkrail (about 300 MB)...",
+            "Downloading forkrail (about 260 MB)...",
             "::step files",
             "::dns apps.example.com A 203.0.113.7",
             "::link https://203.0.113.7:4747/sign-in#abc",

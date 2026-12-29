@@ -306,7 +306,7 @@ mod tests {
         let mut p = Progress { step: 0, since: now_ms(), last: VecDeque::new(), whole: true, undone: false };
         p.start(&mut run);
         let states = |run: &Run| run.steps.iter().map(|s| s.state.clone()).collect::<Vec<_>>();
-        for line in ["[ok  ] Memory: 1967 MB", "Downloading forkrail (about 300 MB)..."] {
+        for line in ["[ok  ] Memory: 1967 MB", "Downloading forkrail (about 260 MB)..."] {
             assert!(!p.said(&mut run, line));
         }
         assert_eq!(states(&run), ["running", "waiting", "waiting"]);

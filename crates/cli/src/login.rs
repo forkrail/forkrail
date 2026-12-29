@@ -91,6 +91,16 @@ pub fn forget() -> Result<bool> {
     }
 }
 
+/// Where the address of the dashboard this machine was last signed out of is kept.
+fn last_path() -> Option<PathBuf> {
+    Some(config::path()?.with_file_name("last-dashboard"))
+}
+
+/// That address, for who signs in again.
+pub fn last() -> Option<String> {
+    clean_api(std::fs::read_to_string(last_path()?).ok()?.trim()).ok()
+}
+
 /// The login this run uses: the environment's token (at the environment's address, else the saved
 /// one), else the saved login.
 pub fn resolve(env: impl Fn(&str) -> Option<String>, file: Option<Saved>) -> Result<Option<Saved>> {
@@ -173,7 +183,7 @@ pub const CLOUD: &str = "https://dashboard.forkrail.com";
 /// last. None when nothing says which: every install has its own, so the person is asked.
 pub fn dashboard_for(url: Option<String>) -> Result<Option<String>> {
     let named = url.or_else(|| std::env::var(API_ENV).ok().filter(|v| !v.trim().is_empty()));
-    named.or(load()?.map(|s| s.api)).as_deref().map(clean_api).transpose()
+    named.or(load()?.map(|s| s.api)).or_else(last).as_deref().map(clean_api).transpose()
 }
 
 /// Ask the person at this terminal which dashboard to sign in to.
@@ -285,6 +295,10 @@ pub async fn logout() -> Result<()> {
     let authorization = format!("Bearer {}", saved.token);
     let ended = Http::new()?.exchange(Method::POST, &url, &[("authorization", authorization.as_str())], None).await;
     forget()?;
+    if let Some(path) = last_path() {
+        // Only so that `forkrail login` needn't ask which.
+        let _ = std::fs::write(path, &saved.api);
+    }
     match ended {
         // 401: it had ended there already.
         Ok((200 | 401, _)) => log(&format!("signed out of {}", saved.api)),

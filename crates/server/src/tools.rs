@@ -16,9 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use forkrail_cli::fetch::Http;
-use forkrail_common::boxes::Language;
+use forkrail_common::boxes::{Job, Language, SOCKET, ask};
 use forkrail_common::hex;
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -91,7 +91,7 @@ impl Tools {
                 all = false;
             }
         }
-        if let Err(e) = self.tidy() {
+        if let Err(e) = self.tidy().await {
             warn!(error = %format!("{e:#}"), "taking away the tools that nothing uses");
         }
         all
@@ -171,10 +171,14 @@ impl Tools {
 
     /// Remove the folders no link leads to, once the server has started anew since they were
     /// replaced: until then a box may run from one.
-    fn tidy(&self) -> Result<()> {
+    async fn tidy(&self) -> Result<()> {
         let booted = std::fs::read_to_string("/proc/stat")?.lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok()).map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)).context("no boot time")?;
         for folder in unused(&self.folder, booted)? {
-            std::fs::remove_dir_all(&folder).with_context(|| format!("removing {}", folder.display()))?;
+            // Postgres's has folders of root's in it (`Job::RemoveTool`).
+            if let Err(e) = std::fs::remove_dir_all(&folder) {
+                let name = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                ask(SOCKET.as_ref(), &Job::RemoveTool { folder: name }).await.map_err(|why| anyhow!("removing {}: {e}; the helper: {why}", folder.display()))?;
+            }
         }
         Ok(())
     }

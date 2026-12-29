@@ -11,7 +11,7 @@
 mod mail;
 mod words;
 
-pub use words::{BACKUP_FAILED, DISK_LOW};
+pub use words::{APP_DISK_LOW, BACKUP_FAILED, DISK_LOW};
 
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};

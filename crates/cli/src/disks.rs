@@ -59,9 +59,14 @@ pub async fn remove(project: &str) {
 
 /// Every disk of the server's, and how full; none from elsewhere.
 pub async fn all() -> Result<Vec<DiskUse>> {
+    Ok(all_and_room().await?.0)
+}
+
+/// `all`, and how many GB the server has for making them larger.
+pub async fn all_and_room() -> Result<(Vec<DiskUse>, u64)> {
     match helper() {
-        Some(helper) => Ok(boxes::ask(helper, &Job::Disks {}).await.map_err(anyhow::Error::msg)?.disks),
-        None => Ok(Vec::new()),
+        Some(helper) => boxes::ask(helper, &Job::Disks {}).await.map(|answer| (answer.disks, answer.disk_room_gb)).map_err(anyhow::Error::msg),
+        None => Ok((Vec::new(), 0)),
     }
 }
 

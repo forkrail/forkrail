@@ -22,6 +22,7 @@ mod pipe;
 mod postgres;
 mod run;
 mod scratch;
+mod tool;
 mod unit;
 mod upgrade;
 
@@ -32,7 +33,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use forkrail_common::boxes::{Answer, Job, Kind, MAX_LINE, MAX_SLOT, SOCKET, valid_id, valid_slot, valid_var};
+use forkrail_common::boxes::{Answer, Job, Kind, MAX_LINE, MAX_SLOT, SOCKET, TOOLS, valid_id, valid_slot, valid_var};
 
 /// The user the router runs as, whose group may reach the socket, and the one control does.
 const ROUTER_USER: &str = "forkrail";
@@ -160,6 +161,8 @@ impl Helper {
             Job::Postgres {} | Job::ReadPostgres {} | Job::FillPostgres {} | Job::UseFilled { .. } | Job::DropFilled {} if kind == Some(Kind::App) => Err("control's to say".to_owned()),
             Job::MakeDisk(new) => disk::ready(&new).map(drop),
             Job::RemoveDisk { name } => disk::remove(&name),
+            Job::RemoveTool { .. } if kind == Some(Kind::App) => Err("control's to say".to_owned()),
+            Job::RemoveTool { folder } => tool::remove(TOOLS.as_ref(), &folder),
             Job::Postgres {} => postgres::start(),
             Job::UseFilled { stamp } => disk::use_filled(stamp).and_then(|()| postgres::use_filled(stamp)),
             Job::DropFilled {} => disk::drop_filled().and_then(|()| postgres::drop_filled()),
@@ -169,7 +172,7 @@ impl Helper {
                 Ok(report) => return Answer { ok: true, report: Some(report), ..Answer::default() },
                 Err(e) => Err(e),
             },
-            Job::Disks {} => return Answer { ok: true, disks: disk::list(), ..Answer::default() },
+            Job::Disks {} => return Answer { ok: true, disks: disk::list(), disk_room_gb: disk::room_gb(), ..Answer::default() },
             Job::List {} => return Answer { ok: true, boxes: cgroup::list(), ..Answer::default() },
             Job::Start(start) => self.on(start.slot, |slot| {
                 if !start.kind.may_have(slot) {

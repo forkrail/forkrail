@@ -2,8 +2,8 @@
   "monthly_usd": 55,
   "min_cli": "0.4.0",
   "notes": [
-    "forkrail now also runs on a server of your own, with no AWS account and no Docker. Your install on AWS stays as it is. How to set one up: https://forkrail.com/docs/open-source/server",
-    "On AWS this is a small release: connections that never ask for anything end after 20 seconds, and requests over one long HTTP/2 connection no longer fail now and then.",
+    "A small release, mostly for forkrail on a server of your own: a notice and a button when an app's disk fills up, and SSH on a port of your choice is safe from it.",
+    "On AWS only the command line changes: after `forkrail logout` it says where to sign in again.",
     "This release needs CLI 0.4.0 or later on every computer that deploys with AWS credentials. Coming from 0.3.0 or newer, your apps need no new deployment."
   ]
 }

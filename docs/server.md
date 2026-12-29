@@ -60,7 +60,8 @@ It's at `https://ADDRESS:4747`, and stays there when the server gets a domain.
 
 **Without a domain** each app has a port of the server's address: production from 5001, previews from
 20000, always over HTTPS with a certificate from Let's Encrypt for the bare address (one the server made
-itself until that's there). Files and Edge Config are at 4748.
+itself until that's there). Files and Edge Config are at 4748. A port that another program on the server
+listens on is left to it.
 
 A server on a home's or an office's network, which Let's Encrypt can't reach, keeps the certificate it
 made: a browser warns about it once, and the apps and builds on the server take it as it is.
@@ -173,6 +174,12 @@ or in the dashboard: the project's **Settings, Resources**.
   always-on programs too, and it stays across deploys, rollbacks and restarts.
 - The size is the most it can hold. Only what's written takes room on the server, and an app that fills its
   disk fills nobody else's. It can be made larger at any time, never smaller.
+- When less than a tenth of it is left, the owners get a notification and an email, and again when it's
+  full. The project's page then has a button that makes it larger: the app starts again within seconds,
+  and its files stay. Or on the command line: `forkrail project my-app --disk 20`.
+- When the server's own disk has no room for that, keep fewer old versions of your projects (**Settings,
+  Deployments**), or give the server a larger disk at your provider. Most images take the new size at the
+  next restart: `df -h /` shows it.
 - Previews don't touch it: they share a disk of their own, of 2 GB at most.
 - `--disk off` takes it from the app. The files stay on the server for when it's turned on again, until the
   project is deleted.
@@ -343,7 +350,7 @@ box, certificates, backups, Postgres, the clock, and what keeps a server safe (u
 themselves, passwords over SSH), and says what to do about each thing it finds. An owner sees the same
 in the dashboard, under **Usage**, next to how much memory and disk each project takes.
 
-The server tells its owners by itself when the disk fills up or a backup fails: in the dashboard's
+The server tells its owners by itself when its disk or an app's own fills up, or a backup fails: in the dashboard's
 bell, and by email or a webhook if you set those up (**Settings, Webhooks** and **Account,
 Notifications**). Email goes through any SMTP server you have an account at. A webhook goes only to an
 HTTPS address on the public internet, never to one inside the server or its network.
@@ -357,6 +364,9 @@ sudo ufw allow 80,443,4747,4748/tcp
 sudo ufw allow 53                            # with a domain
 sudo ufw allow 5001:5999,20000:29999/tcp     # without one
 ```
+
+If you move SSH to another port, take one outside 5001-5999 and 20000-29999, such as 2222: without a
+domain, those are the apps'. Open it in every firewall first, and try it before you close the old one.
 
 What apps need to reach the internet through `ufw`, or next to Docker, Forkrail lets through itself, and
 what an app may reach is still decided by Forkrail's own rules, which come first.

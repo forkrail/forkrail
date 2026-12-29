@@ -265,7 +265,8 @@ U
 unit forkrail-router.service <<U
 [Unit]
 Description=Forkrail router
-After=forkrail-helper.service forkrail-server.service
+# After SSH, which may have been moved to a port that an app has: it's first to take it.
+After=forkrail-helper.service forkrail-server.service ssh.service sshd.service ssh.socket
 Wants=forkrail-helper.service forkrail-server.service
 # Tried again for as long as it takes.
 StartLimitIntervalSec=0

@@ -5,17 +5,19 @@ use serde_json::Value;
 
 /// The events that people are told of: the kind of notification each makes, which they can turn
 /// off, and whether only owners get it, or first whoever made the deployment.
-pub const NOTIFIED: [(&str, &str, bool); 7] = [
+pub const NOTIFIED: [(&str, &str, bool); 8] = [
     ("deployment.error", "deployment_failed", false),
     ("domain.certificate.renew.failed", "certificate_failed", true),
     ("attack.detected", "attack_detected", true),
     (DISK_LOW, "server_full", true),
+    (APP_DISK_LOW, "app_disk_full", true),
     (BACKUP_FAILED, "backup_failed", true),
     (APP_BUSY, "app_busy", true),
     (OVERFLOW_FAILED, "overflow_failed", true),
 ];
 /// A server's own (`care.rs`).
 pub const DISK_LOW: &str = "server.disk.low";
+pub const APP_DISK_LOW: &str = "server.app.disk.low";
 pub const BACKUP_FAILED: &str = "server.backup.failed";
 /// Its router's (`overflow.rs`).
 const APP_BUSY: &str = "server.app.busy";
@@ -77,6 +79,20 @@ pub fn of(event: &Value, dashboard: &str) -> Option<What> {
             let builds = if p["builds"] == false { " New deployments don't build until there's more room." } else { "" };
             let body = format!("{} of {} is left.{builds} The Usage page shows what takes the room; keeping fewer old versions of a project frees some.", gb("freeMb"), gb("totalMb"));
             what("The server's disk is nearly full".to_owned(), body, page("/usage"))
+        }
+        APP_DISK_LOW => {
+            let project = project(event).unwrap_or("an app").to_owned();
+            let (gb, free) = (p["gb"].as_u64().unwrap_or(0), p["freeMb"].as_u64().unwrap_or(0));
+            let left = if free < 1024 { format!("{free} MB") } else { format!("{:.1} GB", free as f64 / 1024.0) };
+            let (title, now) = match p["full"] == true {
+                true => (format!("The disk of {project} is full"), format!("{project} can't save new files any more: {left} of its {gb} GB is left.")),
+                false => (format!("The disk of {project} is nearly full"), format!("{left} of its {gb} GB is left. Once it's full, {project} can't save new files.")),
+            };
+            let next = match p["larger"].as_u64() {
+                Some(larger) => format!("Make it larger in the project's settings, under Resources, for example to {larger} GB. That takes a few seconds, and its files stay."),
+                None => "The server's own disk has no room to make it larger. Delete files that the app no longer needs, keep fewer old versions of your projects, or give the server a larger disk.".to_owned(),
+            };
+            What { project: Some(project.clone()), ..what(title, format!("{now} {next}"), page(&format!("/projects/{project}/settings?section=functions#disk"))) }
         }
         APP_BUSY => {
             let project = project(event).unwrap_or("an app").to_owned();
@@ -180,6 +196,12 @@ mod tests {
         assert_eq!(what.with_missed(2).0, "Deployment failed: shop (2 more since)");
         let full = of(&json!({"type": DISK_LOW, "payload": {"freeMb": 3000, "totalMb": 40_000, "builds": false}}), "https://d").unwrap();
         assert!(full.body.starts_with("2.9 GB of 39.1 GB is left. New deployments don't build"), "{}", full.body);
+        let disk = |full: bool, larger: Value| of(&json!({"type": APP_DISK_LOW, "payload": {"project": {"name": "shop"}, "gb": 10, "freeMb": 900, "full": full, "larger": larger}}), "https://d").unwrap();
+        let nearly = disk(false, json!(20));
+        assert_eq!((nearly.title.as_str(), nearly.link.as_deref(), nearly.project.as_deref()), ("The disk of shop is nearly full", Some("https://d/projects/shop/settings?section=functions#disk"), Some("shop")));
+        assert!(nearly.body.starts_with("900 MB of its 10 GB is left. Once it's full, shop can't save new files. Make it larger in the project's settings, under Resources, for example to 20 GB."), "{}", nearly.body);
+        let full = disk(true, Value::Null);
+        assert!(full.title == "The disk of shop is full" && full.body.contains("The server's own disk has no room to make it larger."), "{}", full.body);
         let busy = of(&json!({"type": APP_BUSY, "payload": {"project": {"name": "shop"}, "overflow": false}}), "https://d").unwrap();
         assert_eq!((busy.title.as_str(), busy.link.as_deref(), busy.project.as_deref()), ("Too many visitors: shop", Some("https://d/projects/shop/settings"), Some("shop")));
         let away = of(&json!({"type": OVERFLOW_FAILED, "payload": {"project": {"name": "shop"}, "address": "https://shop.example.com", "why": "it answered 503"}}), "").unwrap();

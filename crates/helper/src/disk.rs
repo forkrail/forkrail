@@ -75,7 +75,7 @@ fn open(file: &str, gb: u32) -> Result<String, String> {
     if has.as_ref().is_none_or(|m| m.len() < bytes) {
         // What the disks there may still grow to is taken, and so is what builds and the system need.
         let more = (bytes - has.as_ref().map_or(0, |m| m.len())) >> 20;
-        let free = scratch::free_mb()?.saturating_sub(promised_mb()).saturating_sub(scratch::KEPT_MB);
+        let free = room_mb()?;
         if more > free {
             return Err(format!("the server's disk has room for {} GB more, and this needs {}", free >> 10, more.div_ceil(1024)));
         }
@@ -157,6 +157,16 @@ pub fn promised_mb() -> u64 {
     images.filter_map(|e| e.ok()?.metadata().ok()).map(|m| m.len().saturating_sub(m.blocks() * 512) >> 20).sum()
 }
 
+/// What new disks and larger ones may take.
+fn room_mb() -> Result<u64, String> {
+    Ok(scratch::free_mb()?.saturating_sub(promised_mb()).saturating_sub(scratch::KEPT_MB))
+}
+
+/// `room_mb`, in whole GB.
+pub fn room_gb() -> u64 {
+    room_mb().map_or(0, |mb| mb >> 10)
+}
+
 /// Every disk, and how full it is.
 pub fn list() -> Vec<DiskUse> {
     let Ok(images) = std::fs::read_dir(IMAGES) else { return Vec::new() };
@@ -167,22 +177,23 @@ pub fn list() -> Vec<DiskUse> {
             let image = entry.metadata().ok()?;
             let folder = folder(&name);
             // One that's not in use since the server started: about what its image has.
-            let used = if mounted(&folder) { used_mb(&folder) } else { None };
-            Some(DiskUse { name, gb: (image.len() >> 30) as u32, used_mb: used.unwrap_or((image.blocks() * 512) >> 20) })
+            let (used, free) = if mounted(&folder) { used_and_free_mb(&folder) } else { None }.unzip();
+            Some(DiskUse { name, gb: (image.len() >> 30) as u32, used_mb: used.unwrap_or((image.blocks() * 512) >> 20), free_mb: free })
         })
         .collect();
     disks.sort_by(|a, b| a.name.cmp(&b.name));
     disks
 }
 
-fn used_mb(folder: &str) -> Option<u64> {
+fn used_and_free_mb(folder: &str) -> Option<(u64, u64)> {
     let path = CString::new(folder).ok()?;
     // SAFETY: all zeros is a valid `statvfs`, and it and the path outlive the call.
     let (got, stat) = unsafe {
         let mut stat: libc::statvfs = std::mem::zeroed();
         (libc::statvfs(path.as_ptr(), &raw mut stat), stat)
     };
-    (got == 0).then(|| (stat.f_blocks as u64).saturating_sub(stat.f_bfree as u64).saturating_mul(stat.f_frsize as u64) >> 20)
+    let mb = |blocks: u64| blocks.saturating_mul(stat.f_frsize as u64) >> 20;
+    (got == 0).then(|| (mb((stat.f_blocks as u64).saturating_sub(stat.f_bfree as u64)), mb(stat.f_bavail as u64)))
 }
 
 /// Remove a disk and all that's on it. Its name is free at once; a box that still has it keeps the

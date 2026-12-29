@@ -1631,6 +1631,9 @@ async fn run(cli: Cli) -> Result<()> {
     match &cli.command {
         Command::Login { url, no_browser } => return login::login(url.clone(), *no_browser).await,
         Command::Install { place, domain, email, check, yes, terminal, release } => {
+            if (cli.region.is_some() || cli.profile.is_some()) && place.as_deref().is_some_and(|place| place != "aws") {
+                bail!("--region and --profile are for an install on AWS (`forkrail install aws`)");
+            }
             let place = match place.as_deref() {
                 None if forkrail_cli::place::on_server() => bail!("forkrail runs on this server already: `forkrail upgrade` brings it up to date"),
                 Some("aws") if forkrail_cli::place::on_server() => bail!("this server has forkrail, and its settings: run `forkrail install aws` on your computer"),
@@ -1744,6 +1747,12 @@ async fn run(cli: Cli) -> Result<()> {
                 return anyhow::anyhow!("this server's apps have moved to {to}: run it there. `forkrail server move --undo` starts them here again");
             }
             return anyhow::anyhow!("Forkrail's own store doesn't answer on this server, and `forkrail server doctor` says why: {e}");
+        }
+        if signed_in.is_none() && !direct && resolved.profile.is_none() {
+            let login = login::last().map_or_else(|| "`forkrail login https://<your dashboard>`".to_owned(), |api| format!("`forkrail login` signs it in to {api} again"));
+            // The SDK's own words for it are twenty lines.
+            let aws = if e.to_string().contains("no credentials found") { "this computer has none".to_owned() } else { format!("this computer's didn't work: {e}") };
+            return anyhow::anyhow!("this terminal isn't signed in: {login}\nAn install on AWS works without that, with AWS credentials, and {aws}\nFor those: aws login, aws sso login, or a profile's name with --profile; `forkrail link` saves it");
         }
         let who = resolved.profile.as_deref().map_or_else(|| "the default AWS credentials".to_owned(), |p| format!("AWS profile {p}"));
         let hint = match (&signed_in, login::load().ok().flatten()) {
