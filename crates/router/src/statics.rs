@@ -187,7 +187,7 @@ impl Statics {
     /// neither ranges nor 304s (Vercel answers both for a 404 page; RFC 9110 has them for 200s).
     pub async fn respond<F, Fut, P>(&self, file: &StaticFile, method: &Method, headers: &HeaderMap, status: Option<StatusCode>, serve: Serve, room: F) -> Option<Served>
     where
-        F: FnOnce(usize) -> Fut,
+        F: Fn(usize) -> Fut,
         Fut: std::future::Future<Output = P>,
     {
         let file = file.clone();
@@ -207,11 +207,9 @@ impl Statics {
             Some(_) => Encoding::Identity,
             None => negotiate(&file, headers.get(ACCEPT_ENCODING).and_then(|v| v.to_str().ok())),
         };
-        let size = file.size_of(encoding)? as usize;
-        let key = file.key(encoding);
         let mut response_headers = HeaderMap::new();
         if plain {
-            let kept_at = self.kept_at(&key);
+            let kept_at = self.kept_at(&file.key(encoding));
             let modified = unix(kept_at.unwrap_or(now));
             let since = headers.get(IF_MODIFIED_SINCE).and_then(|v| v.to_str().ok()).and_then(parse_http_date);
             let unchanged = not_modified(headers, &file) || (as_file && !headers.contains_key(IF_NONE_MATCH) && since.is_some_and(|since| modified <= since));
@@ -235,6 +233,13 @@ impl Statics {
                 return Some(Served { response, bytes: 0, encoding: None, not_modified: true });
             }
         }
+        let (encoding, (Kept { bytes, at }, hit)) = match self.copy(&file, encoding, now, &room).await {
+            Some(found) => (encoding, found),
+            // Its compressed copy isn't there, or isn't the one its manifest means: the file as it
+            // is serves any client.
+            None if encoding != Encoding::Identity => (Encoding::Identity, self.copy(&file, Encoding::Identity, now, &room).await?),
+            None => return None,
+        };
         set(&mut response_headers, CONTENT_TYPE, &file.content_type);
         set(&mut response_headers, CACHE_CONTROL, &file.cache_control);
         set(&mut response_headers, ETAG, &file.etag(encoding));
@@ -244,31 +249,6 @@ impl Statics {
         if let Some(coding) = encoding.header() {
             response_headers.insert(CONTENT_ENCODING, HeaderValue::from_static(coding));
         }
-        // What's kept under the key is used only at the size this manifest says: two entries naming
-        // one key with different sizes would otherwise slice past its end.
-        let kept = self.cache.lock().unwrap().get(&key).filter(|k| k.bytes.len() == size);
-        let hit = kept.is_some();
-        let Kept { bytes, at } = match kept {
-            Some(kept) => kept,
-            None => {
-                let _room = room(size).await;
-                match self.fetch(&key, size as u64).await {
-                    Ok(bytes) if bytes.len() == size => {
-                        let kept = Kept { bytes, at: now };
-                        self.cache.lock().unwrap().put(key, kept.clone(), size);
-                        kept
-                    }
-                    Ok(bytes) => {
-                        warn!(key, expected = size, got = bytes.len(), "static file has the wrong size; leaving it to the function");
-                        return None;
-                    }
-                    Err(e) => {
-                        warn!(source = %self.describe(), key, error = %e, "reading a static file failed; leaving it to the function");
-                        return None;
-                    }
-                }
-            }
-        };
         response_headers.insert(CACHE_HEADER, HeaderValue::from_static(if hit { "HIT" } else { "MISS" }));
         if as_file {
             response_headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
@@ -308,6 +288,38 @@ impl Statics {
         // Its compressed copies were made at build, when they paid: the router doesn't make others.
         response.extensions_mut().insert(crate::compress::AsIs);
         Some(Served { response, bytes: if *method == Method::HEAD { 0 } else { len }, encoding: encoding.header(), not_modified: false })
+    }
+
+    /// The bytes of one of `file`'s copies, and whether they were in memory already; None, with a
+    /// warning, when they can't be had.
+    async fn copy<F, Fut, P>(&self, file: &StaticFile, encoding: Encoding, now: SystemTime, room: &F) -> Option<(Kept, bool)>
+    where
+        F: Fn(usize) -> Fut,
+        Fut: std::future::Future<Output = P>,
+    {
+        let size = file.size_of(encoding)? as usize;
+        let key = file.key(encoding);
+        // What's kept under the key is used only at the size this manifest says: two entries naming
+        // one key with different sizes would otherwise slice past its end.
+        if let Some(kept) = self.cache.lock().unwrap().get(&key).filter(|k| k.bytes.len() == size) {
+            return Some((kept, true));
+        }
+        let _room = room(size).await;
+        match self.fetch(&key, size as u64).await {
+            Ok(bytes) if bytes.len() == size => {
+                let kept = Kept { bytes, at: now };
+                self.cache.lock().unwrap().put(key, kept.clone(), size);
+                Some((kept, false))
+            }
+            Ok(bytes) => {
+                warn!(key, expected = size, got = bytes.len(), "static file has the wrong size");
+                None
+            }
+            Err(e) => {
+                warn!(source = %self.describe(), key, error = %e, "reading a static file failed");
+                None
+            }
+        }
     }
 
     /// When `key`'s bytes came into memory, if they're there.
@@ -855,6 +867,7 @@ mod tests {
             content_type: "text/css".into(),
             cache_control: REVALIDATE.into(),
             br: Some(4),
+            br7: None,
             gz: None,
         };
         let mut headers = HeaderMap::new();
@@ -919,7 +932,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("forkrail-statics-{}", std::process::id()));
             let body: Vec<u8> = (0..100u8).collect();
             let sha = "cd".repeat(32);
-            let file = StaticFile { sha256: sha.clone(), size: 100, content_type: "application/javascript".into(), cache_control: REVALIDATE.into(), br: Some(40), gz: None };
+            let file = StaticFile { sha256: sha.clone(), size: 100, content_type: "application/javascript".into(), cache_control: REVALIDATE.into(), br: Some(40), br7: None, gz: None };
             std::fs::create_dir_all(dir.join("static")).unwrap();
             std::fs::write(dir.join(file.key(Encoding::Identity)), &body).unwrap();
             std::fs::write(dir.join(file.key(Encoding::Brotli)), vec![7u8; 40]).unwrap();
@@ -950,6 +963,16 @@ mod tests {
             // Compressed: no ranges offered.
             let (_, h, b) = get(ask(&[("accept-encoding", "br")]), Method::GET, None).await;
             assert_eq!((h.get("accept-ranges"), h["content-encoding"].to_str().unwrap(), b.len()), (None, "br", 40));
+            // A compressed copy that's missing, or another size than the manifest says: the file as
+            // it is, still told apart by what the client takes.
+            for (br, br7) in [(None, Some(30)), (Some(41), None)] {
+                let odd = StaticFile { br, br7, ..file.clone() };
+                let served = statics.respond(&odd, &Method::GET, &ask(&[("accept-encoding", "br")]), None, Serve::File, |_| async {}).await.unwrap();
+                assert_eq!(served.encoding, None);
+                let (parts, b) = served.response.into_parts();
+                assert_eq!((parts.headers.get("content-encoding"), parts.headers["vary"].to_str().unwrap(), parts.headers["etag"].to_str().unwrap()), (None, "accept-encoding", file.etag(Encoding::Identity).as_str()));
+                assert_eq!(&b.collect().await.unwrap().to_bytes()[..], &body[..]);
+            }
             // A range: 206 of the file as it is, whatever the client takes.
             let (status, h, b) = get(ask(&[("range", "bytes=10-19"), ("accept-encoding", "br")]), Method::GET, None).await;
             assert_eq!((status, h["content-range"].to_str().unwrap(), h.get("content-encoding"), &b[..]), (206, "bytes 10-19/100", None, &body[10..20]));

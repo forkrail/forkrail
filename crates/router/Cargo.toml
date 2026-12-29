@@ -16,7 +16,7 @@ bytes = "1.12.1"
 # answers to clients that take it (compress.rs).
 brotli = "9.1.1"
 flate2 = "1.1.11"
-forkrail-common = { version = "0.1.0", path = "../common", features = ["boxes", "rules", "domains", "images", "kept"] }
+forkrail-common = { version = "0.1.0", path = "../common", features = ["boxes", "connected", "rules", "domains", "images", "kept"] }
 http-body-util = "0.1.5"
 hyper = { version = "1.12.0", features = ["http1", "http2", "server", "client"] }
 # Only to tell a reset stream from a dead tunnel in hyper's errors; the version hyper uses.

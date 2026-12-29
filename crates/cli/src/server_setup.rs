@@ -103,12 +103,13 @@ struct Ready {
     open: &'static str,
 }
 
-const STEPS: [(&str, &str, &str, u32); 6] = [
+const STEPS: [(&str, &str, &str, u32); 7] = [
     ("copy", "Copying forkrail to the server", "The release you gave, from this computer.", 60),
     ("download", "Downloading forkrail", "The server downloads it itself (about 260 MB) and checks that it's the right file.", 40),
     ("files", "Putting it in place", "Forkrail's programs, and the system that your apps run on.", 20),
     ("services", "Starting it", "The router that answers your visitors, the builds and the store.", 15),
     ("dashboard", "Your dashboard", "Puts the dashboard online and gets its certificate.", 25),
+    ("cloud", "Connecting it to Forkrail Cloud", "Cloud gives the server an address of its own and looks whether it answers there.", 20),
     ("reach", "Can visitors get to it?", "Looks from this computer whether the server answers.", 5),
 ];
 
@@ -409,6 +410,8 @@ pub struct Options {
     pub domain: Option<String>,
     /// A release's file, in place of the published one.
     pub release: Option<PathBuf>,
+    /// A code from Forkrail Cloud, which the server is connected to afterwards.
+    pub cloud: Option<String>,
 }
 
 /// The link stays good for 15 minutes; who still waits for a firewall to open by then makes another.
@@ -466,7 +469,7 @@ pub async fn on_page(page: &Page, o: Options) -> Result<()> {
 
 /// The checks there, and then the install. What the person wants instead, or None once it runs.
 async fn at(page: &Page, view: &mut View, there: &There<'_>, server: &str, commands: &mut mpsc::UnboundedReceiver<page::Command>, o: &Options) -> Result<Option<page::Command>> {
-    let mut run = terminal::Options { server: server.to_owned(), domain: None, check_only: true, release: o.release.clone(), for_move: false };
+    let mut run = terminal::Options { server: server.to_owned(), domain: None, check_only: true, release: o.release.clone(), for_move: false, cloud: o.cloud.clone() };
     loop {
         *view = View { stage: Stage::Checks, busy: true, here: view.here, server: std::mem::take(&mut view.server), ..View::default() };
         page.show(view);
@@ -535,6 +538,7 @@ async fn set_up(page: &Page, view: &mut View, there: &There<'_>, run: &terminal:
     let wanted = |id: &str| match id {
         "copy" => run.release.is_some() && there.ssh.is_some(),
         "download" => run.release.is_none(),
+        "cloud" => run.cloud.is_some(),
         "reach" => there.ssh.is_some(),
         _ => true,
     };
@@ -662,7 +666,7 @@ mod tests {
         assert_eq!(view.has, Some(Has { version: "0.5.0".into(), domain: Some("apps.example.com".into()) }));
         assert_eq!(view.checks.iter().map(|c| (c.verdict, c.fix.is_some())).collect::<Vec<_>>(), [("pass", false), ("warn", true)]);
         let states: Vec<_> = view.steps.iter().map(|s| s.state).collect();
-        assert_eq!(states, ["todo", "done", "running", "todo", "todo", "todo"]);
+        assert_eq!(states, ["todo", "done", "running", "todo", "todo", "todo", "todo"]);
         let ready = view.ready.clone().unwrap();
         assert_eq!((ready.link.as_str(), ready.home.as_deref(), ready.dns.len()), ("https://203.0.113.7:4747/sign-in#abc", Some("https://apps.example.com"), 1));
         assert!(!view.failed() && view.log.iter().all(|l| !l.starts_with("::")));

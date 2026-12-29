@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use forkrail_common::files::TOKEN_KEY_PARAM;
-use forkrail_common::install::{CHALLENGE_KEY_PARAM, CLICKHOUSE_BUILDLOG_PARAM, CLICKHOUSE_READER_PARAM, CLOUDFLARE_TOKEN_PARAM, CLOUDFRONT_SECRET_PARAM, EVENTS_QUEUE, GITHUB_APP_PARAM, PEER_KEY_PARAM, ROUTES_KEY, SPEND_QUEUE, STATE_TABLE, WEB_TABLE};
+use forkrail_common::install::{CHALLENGE_KEY_PARAM, CLICKHOUSE_BUILDLOG_PARAM, CLICKHOUSE_READER_PARAM, CLOUDFLARE_TOKEN_PARAM, CLOUDFRONT_SECRET_PARAM, CLOUD_KEY_PARAM, EVENTS_QUEUE, GITHUB_APP_PARAM, PEER_KEY_PARAM, ROUTES_KEY, SPEND_QUEUE, STATE_TABLE, WEB_TABLE};
 use forkrail_common::{codecache, queue, schedules};
 use hyper::Method;
 use serde_json::Value;
@@ -106,7 +106,7 @@ impl Part {
     fn may_read(self, name: &str) -> bool {
         match self {
             Self::Control | Self::Test => true,
-            Self::Router => [CLOUDFLARE_TOKEN_PARAM, CHALLENGE_KEY_PARAM, PEER_KEY_PARAM, CLOUDFRONT_SECRET_PARAM, TOKEN_KEY_PARAM].contains(&name),
+            Self::Router => [CLOUDFLARE_TOKEN_PARAM, CHALLENGE_KEY_PARAM, PEER_KEY_PARAM, CLOUDFRONT_SECRET_PARAM, CLOUD_KEY_PARAM, TOKEN_KEY_PARAM].contains(&name),
             Self::Dashboard => [CLICKHOUSE_READER_PARAM, CLICKHOUSE_BUILDLOG_PARAM, GITHUB_APP_PARAM].contains(&name) || name.starts_with("/forkrail/web/"),
         }
     }

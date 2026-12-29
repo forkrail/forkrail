@@ -334,6 +334,7 @@ mod cache;
 mod certs;
 mod challenge;
 mod compress;
+mod connected;
 mod default_rules;
 mod dns;
 mod drains;
@@ -356,6 +357,7 @@ mod insights;
 mod ja4;
 mod keepwarm;
 mod logs;
+mod link;
 mod loops;
 mod moved;
 mod overflow;
@@ -564,6 +566,13 @@ async fn front_from_env() -> Result<front::Front, BoxError> {
         _ => return Ok(front::Front::default()),
     };
     Ok(front::Front::new(&secret).ok_or("FORKRAIL_CLOUDFRONT_SECRET: at least 32 printable characters")?)
+}
+
+/// This server's private key at Forkrail Cloud (`link.rs`).
+async fn cloud_key() -> Result<String, String> {
+    let name = forkrail_common::install::CLOUD_KEY_PARAM;
+    let out = ssm_client().await.get_parameter().name(name).with_decryption(true).send().await.map_err(|e| format!("{name}: {}", aws_sdk_ssm::error::DisplayErrorContext(&e)))?;
+    out.parameter.and_then(|p| p.value).ok_or_else(|| format!("{name}: no value"))
 }
 
 /// Settings for Lambda clients, in the router's own region.
@@ -1010,6 +1019,16 @@ fn tls_acceptor(certs: &Certs) -> Result<TlsAcceptor, BoxError> {
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
+/// `tls` with HTTP/1.1 alone, for Forkrail Cloud's connections (`Cloud::is_front`). Cloudflare puts
+/// all the visitors of a place on one HTTP/2 connection, and what it takes in on one it takes in for
+/// all: a few who read a large file slowly fill that, and everybody else there waits for them. With
+/// HTTP/1.1 it opens as many connections as it needs, and each visitor waits for themselves.
+fn one_at_a_time(tls: &TlsAcceptor) -> TlsAcceptor {
+    let mut config = rustls::ServerConfig::clone(tls.config());
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    TlsAcceptor::from(Arc::new(config))
+}
+
 #[derive(Clone, Copy)]
 enum Listener {
     Plain(Entry),
@@ -1033,8 +1052,13 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
     // CloudFront's connections (`front.rs`): the same, kept while idle until CloudFront lets go.
     let mut edge_server = server.clone();
     edge_server.http1().header_read_timeout(front::IDLE);
+    // Forkrail Cloud's, on a server connected to it (`connected.rs`): the same.
+    let mut cloud_server = server.clone();
+    cloud_server.http1().header_read_timeout(connected::IDLE);
     let server = Arc::new(server);
     let edge_server = Arc::new(edge_server);
+    let cloud_server = Arc::new(cloud_server);
+    let cloud_tls = tls.as_ref().map(one_at_a_time);
     // Every open connection holds a receiver, and finishes what it carries once told.
     let (finish, _) = tokio::sync::watch::channel(false);
     // Visitors that the server before this one passes on, once it has said who they are.
@@ -1087,9 +1111,17 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
         // install's CloudFront carries many viewers: each of its requests is held to the limits as
         // its viewer's (`front.rs`).
         let edge = matches!(kind, Listener::Tls) && proxy.front.is_edge(peer.ip());
+        // Forkrail Cloud's carry many visitors too, whom it has judged: they only count as open. Who
+        // else sends from Cloudflare's addresses is held to an address's limits, once it has said
+        // what it's here for.
+        let cloud = matches!(kind, Listener::Tls) && proxy.registry.cloud.is_edge(peer.ip());
         let admitted = match kind {
             Listener::Plain(Entry::Schedule) => None,
             _ if edge => None,
+            _ if cloud => match proxy.shield.admit_shared() {
+                Ok(conn) => Some(conn),
+                Err(_) => continue,
+            },
             _ => match proxy.shield.admit(peer.ip()) {
                 Ok(conn) => Some(conn),
                 Err(_) => continue,
@@ -1108,10 +1140,11 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
             }
         };
         let wire = proxy::socket::Wire(std::os::fd::AsRawFd::as_raw_fd(&tcp));
-        let standing = Arc::new(Standing { _admitted: admitted, meter: meter.clone() });
+        let standing = Arc::new(Standing { admitted: std::sync::Mutex::new(admitted), meter: meter.clone() });
         let finish = finish.subscribe();
         let server = if edge { edge_server.clone() } else { server.clone() };
-        let (proxy, tls) = (proxy.clone(), tls.clone());
+        let cloud_server = cloud.then(|| cloud_server.clone());
+        let (proxy, tls, cloud_tls) = (proxy.clone(), tls.clone(), cloud_tls.clone().filter(|_| cloud));
         tokio::spawn(async move {
             match (kind, tls) {
                 (Listener::Tls | Listener::Port(_) | Listener::Apart(443..), Some(tls)) => {
@@ -1120,13 +1153,19 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
                     // rustls as it came.
                     // The host it names may start a worker for its first request now, so the
                     // rest of the handshake runs alongside the start (`early.rs`).
-                    let at_hello = proxy.clone();
+                    let (at_hello, admits) = (proxy.clone(), standing.clone());
                     let handshake = async move {
                         let mut tcp = tcp;
                         let (hello, ja4) = ja4::read_hello(&mut tcp).await?;
                         let early = early::start(&at_hello, &hello, peer.ip());
+                        let front = cloud && at_hello.registry.cloud.is_front(ja4::server_name(&hello).as_deref());
+                        if cloud && !front {
+                            let own = at_hello.shield.admit(peer.ip()).map_err(|_| std::io::Error::other("too many connections from its address"))?;
+                            *admits.admitted.lock().unwrap() = Some(own);
+                        }
+                        let tls = cloud_tls.filter(|_| front).unwrap_or(tls);
                         let stream = tls.accept(ja4::Rewind::new(hello, tcp)).await?;
-                        Ok::<_, std::io::Error>((stream, ja4.map(Arc::<str>::from), early))
+                        Ok::<_, std::io::Error>((stream, ja4.map(Arc::<str>::from), early, front))
                     };
                     let mut ending = finish.clone();
                     let time_is_up = async move {
@@ -1141,7 +1180,10 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
                         () = time_is_up => None,
                     };
                     match shaken {
-                        Some(Ok((stream, ja4, early))) => connection(stream, peer, kind, &server, proxy, finish, ja4, early, meter, edge, wire, &standing, opened).await,
+                        Some(Ok((stream, ja4, early, front))) => {
+                            let server = cloud_server.as_ref().filter(|_| front).unwrap_or(&server);
+                            connection(stream, peer, kind, server, proxy, finish, ja4, early, meter, edge || front, wire, &standing, opened).await;
+                        }
                         Some(Err(e)) => {
                             TLS_FAILED.fetch_add(1, Ordering::Relaxed);
                             debug!(%peer, error = %e, "TLS handshake failed");
@@ -1173,7 +1215,7 @@ async fn serve(listener: TcpListener, kind: Listener, proxy: Arc<Proxy>, tls: Op
 /// on the spend ledger (`spend.rs`). Both end with its last holder: its own task, or the WebSocket
 /// that took it over, since the HTTP server is done with a connection as soon as it's upgraded.
 pub struct Standing {
-    _admitted: Option<shield::Conn>,
+    admitted: std::sync::Mutex<Option<shield::Conn>>,
     meter: Option<Arc<spend::Conn>>,
 }
 
@@ -1290,6 +1332,7 @@ async fn connection<IO>(
     let carried = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let ends = Arc::new(ending::Ends::default());
     let of_each = ends.clone();
+    let from_cloud = proxy.registry.cloud.is_edge(peer.ip());
     let result = match kind {
         Listener::Redirect | Listener::Apart(..443) => {
             let meter = meter.clone();
@@ -1359,7 +1402,7 @@ async fn connection<IO>(
             carry(server.serve_connection_with_upgrades(io, service).into_owned(), finish, ends.clone(), &carried, edge, opened).await
         }
     };
-    if edge {
+    if edge && !from_cloud {
         // An edge's connection carries many viewers' requests at once, and every one still on it
         // ends with it. The HTTP/2 library ends one without a word when a guard of its own trips
         // (too many resets of its own making, too many small DATA frames), and so does the edge
@@ -1811,6 +1854,8 @@ async fn main() -> Result<(), BoxError> {
         start_pages(&proxy, cache, directory.subscribe());
     }
     let (stop_tx, stop) = watch::channel(false);
+    // The live link to Forkrail Cloud, for as long as the table says that there is one (`link.rs`).
+    tokio::spawn(link::keep(proxy.registry.cloud.changes(), proxy.registry.cloud.clock.clone(), cloud_key, stop.clone()));
     let mut servers = Vec::new();
     servers.push(tokio::spawn(serve(schedule_listener, Listener::Plain(Entry::Schedule), proxy.clone(), None, stop.clone())));
     match std::env::var("FORKRAIL_SCHEDULE_QUEUE").ok().filter(|q| !q.is_empty()) {
@@ -1873,6 +1918,7 @@ async fn main() -> Result<(), BoxError> {
             tokio::spawn(certs.clone().maintain(renew_rx));
         }
         tokio::spawn(certs.clone().maintain_domains(proxy.registry.domains()));
+        tokio::spawn(certs.clone().keep_connected(proxy.registry.cloud.changes()));
         let (loaded_tx, loaded_rx) = tokio::sync::oneshot::channel::<()>();
         if address.is_some() {
             let own = own_listen.as_deref().and_then(|listen| {
@@ -2044,6 +2090,16 @@ fn sink_config() -> Result<Option<sink::Config>, BoxError> {
 #[cfg(test)]
 mod tests {
     use super::{BoxError, Duration, Infallible, TokioExecutor, TokioIo, auto, edge_end, parse_cap, service_fn};
+
+    #[test]
+    fn clouds_connections_are_offered_http1_alone() {
+        let ours = crate::tls::self_signed().unwrap().acceptor;
+        let mut config = rustls::ServerConfig::clone(ours.config());
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let ours = super::TlsAcceptor::from(std::sync::Arc::new(config));
+        assert_eq!(super::one_at_a_time(&ours).config().alpn_protocols, [b"http/1.1".to_vec()]);
+        assert_eq!(ours.config().alpn_protocols.len(), 2, "everybody else's stay as they are");
+    }
 
     #[test]
     fn an_edge_connections_end_says_nothing_when_clean_and_every_cause_of_an_error() {

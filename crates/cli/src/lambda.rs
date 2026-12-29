@@ -467,6 +467,23 @@ impl Lambda {
         }
     }
 
+    /// Delete `version` if it was published as `description` says. Lambda answers a publish that
+    /// changed nothing with the version before, which is another deployment's: that one stays.
+    pub async fn delete_version_of(&self, name: &str, project: &str, version: &str, description: &str) -> Result<()> {
+        let cfg = self
+            .client
+            .get_function_configuration()
+            .function_name(name)
+            .qualifier(version)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("reading {name}:{version}: {}", DisplayErrorContext(&e)))?;
+        if cfg.description() != Some(description) {
+            return Ok(());
+        }
+        self.delete_version(name, project, version).await
+    }
+
     /// Delete one published version, after checking the function's tags again.
     pub async fn delete_version(&self, name: &str, project: &str, version: &str) -> Result<()> {
         if version.is_empty() || version == "$LATEST" || version.parse::<u64>().is_err() {

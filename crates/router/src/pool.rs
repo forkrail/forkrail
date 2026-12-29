@@ -226,6 +226,8 @@ pub struct Pool {
     /// them.
     line: Arc<Line>,
     outlet: Mutex<Outlet>,
+    /// And how many of Forkrail Cloud's new visitors should go elsewhere (`connected.rs`).
+    pub spill: crate::connected::Spill,
 }
 
 struct State {
@@ -430,6 +432,8 @@ pub struct Worker {
     /// last looked at, in thousandths.
     cpu: Option<crate::boxes::Cpu>,
     busy: AtomicU64,
+    /// The same with what it would have used (`Pool::load`).
+    wanted: AtomicU64,
     /// And how many requests it works on at once.
     gate: Arc<Gate>,
     /// When its invocation reaches Lambda's deadline, as its runtime said when it connected.
@@ -482,6 +486,7 @@ impl Worker {
             sockets: AtomicUsize::new(0),
             cpu: None,
             busy: AtomicU64::new(0),
+            wanted: AtomicU64::new(0),
             gate: Arc::new(Gate::wide(Instant::now())),
             ends_at: None,
         })
@@ -765,6 +770,7 @@ impl Pool {
             connected: Mutex::new(HashMap::new()),
             line: Arc::default(),
             outlet: Mutex::new(Outlet { wait: Duration::from_secs(forkrail_common::busy::WAIT_S.into()), address: None }),
+            spill: Default::default(),
         })
     }
 
@@ -929,8 +935,18 @@ impl Pool {
         for w in &state.workers {
             let Some(share) = w.cpu.as_ref().and_then(|cpu| cpu.share(now)) else { continue };
             w.busy.store(share.used, Ordering::Relaxed);
-            held |= w.gate.look(self.load(share), line, share.past, now);
+            let load = self.load(share);
+            w.wanted.store(load, Ordering::Relaxed);
+            held |= w.gate.look(load, line, share.past, now);
         }
+        self.spill.look(
+            || {
+                let loads: Vec<u64> = state.workers.iter().filter(|w| w.healthy()).map(|w| w.wanted.load(Ordering::Relaxed)).collect();
+                let app = loads.iter().sum::<u64>().checked_div(loads.len() as u64);
+                if crate::boxes::memory_is_short() { Some(1000) } else { app }
+            },
+            now,
+        );
         if line {
             match state.workers.iter().any(|w| w.healthy()) {
                 true => self.line.call_in(state.workers.iter().filter(|w| w.healthy()).map(|w| &*w.gate)),
@@ -1391,6 +1407,7 @@ impl Pool {
             sockets: AtomicUsize::new(0),
             cpu,
             busy: AtomicU64::new(0),
+            wanted: AtomicU64::new(0),
             gate: Arc::new(gate),
             ends_at: preface.left_ms.map(|ms| Instant::now() + Duration::from_millis(ms)),
         });
@@ -2113,6 +2130,11 @@ pub(crate) mod tests {
     }
 
     /// Workers that start and never connect, so the test connects its own in their place.
+    /// As if its copies had no time for more than `most` requests at once.
+    pub(crate) fn hold(pool: &Pool, most: usize) {
+        pool.state.lock().unwrap().workers.iter().for_each(|w| w.gate.hold(most));
+    }
+
     pub(crate) fn hanging_spawner() -> (Spawner, PathBuf) {
         let dir = std::env::temp_dir().join(format!("forkrail-pool-{}", random_hex(4)));
         std::fs::create_dir_all(&dir).unwrap();

@@ -79,6 +79,10 @@ pub struct Routes {
     /// The ports held for builds that aren't published yet, and until when (Unix seconds).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub held_ports: BTreeMap<String, u64>,
+    /// Forkrail Cloud sends this server visitors (`crate::connected`). None: nobody's word for one is
+    /// taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected: Option<crate::connected::Connected>,
     /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
     #[serde(flatten)]
     pub unknown: crate::unknown::Unknown,
@@ -380,6 +384,10 @@ pub struct ProjectRouting {
     /// ignore it.
     #[serde(default, skip_serializing_if = "crate::busy::Busy::is_default")]
     pub busy: crate::busy::Busy,
+    /// On a server that's connected to Forkrail Cloud (`crate::connected`): production here is Cloud's,
+    /// which sends its visitors. Nobody who comes through Cloud reaches a project without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_cloud: bool,
     /// What a newer forkrail wrote here that this one doesn't know: written back as it was.
     #[serde(flatten)]
     pub unknown: crate::unknown::Unknown,
@@ -472,6 +480,7 @@ impl ProjectRouting {
             && self.drains.is_empty()
             && self.edge_configs.is_empty()
             && self.busy.is_default()
+            && !self.from_cloud
     }
 
     /// Whether it has redirects or rules to run on its requests.

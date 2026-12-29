@@ -445,7 +445,7 @@ impl Backups {
         }
 
         let list = |of: &BTreeMap<String, u64>| of.iter().map(|(file, size)| format!("{file} {size}\n")).collect::<String>();
-        let about = About { version: env!("CARGO_PKG_VERSION").into(), name: self.name.clone(), base_domain: self.base_domain.clone(), address: self.address.clone(), at, settings: own_settings() };
+        let about = About { version: forkrail_common::connected::release().into(), name: self.name.clone(), base_domain: self.base_domain.clone(), address: self.address.clone(), at, settings: own_settings() };
         let mut all = files.clone();
         all.extend(folders.pieces());
         let all = list(&all);

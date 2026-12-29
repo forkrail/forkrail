@@ -60,6 +60,10 @@ pub(super) async fn leave(proxy: &Proxy, target: &Target, head: &mut UpstreamHea
     if sent_on {
         return Some(Leave::Back);
     }
+    // Where else it may run is Forkrail Cloud's to say, not this server's.
+    if let Some(visit) = &log.visit {
+        return visit.may_leave.then_some(Leave::Back);
+    }
     let address = pool.outlet().address?;
     let from_there = from.is_some_and(|mark| mark == address.mark()) && !is_page(&head.method, &head.headers);
     // A file is the same by its name wherever it is, and this one is here.

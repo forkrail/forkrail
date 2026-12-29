@@ -9,6 +9,8 @@
 # root@SERVER`, on a computer of one's own, runs the same script on the server over SSH.
 #
 #   FORKRAIL_BASE_DOMAIN  the domain apps get names under; kept from the first time
+#   FORKRAIL_CLOUD=CODE   connects the server to Forkrail Cloud afterwards; one that has forkrail
+#                         already, new enough to connect, is only connected
 #   FORKRAIL_CHECK=1      only the checks
 #   FORKRAIL_SERVER_RELEASE  a release's file on this server, in place of the download
 #   FORKRAIL_VERSION, FORKRAIL_RELEASE_URL  a release by number, or by its file's address
@@ -145,6 +147,12 @@ checks() {
   fi
 }
 
+# Connects the server to Forkrail Cloud, with the code from there. The installed forkrail does it.
+cloud() {
+  mark step cloud
+  /usr/local/bin/forkrail server connect "$FORKRAIL_CLOUD" || die "forkrail is on this server, but it isn't connected to Forkrail Cloud. Try again with: sudo forkrail server connect CODE"
+}
+
 fetch() {
   url="${FORKRAIL_RELEASE_URL:-https://github.com/${FORKRAIL_REPO:-forkrail/forkrail}/releases/${FORKRAIL_VERSION:+download/v}${FORKRAIL_VERSION:-latest/download}/forkrail-server-linux-$arch.tar.gz}"
   mark step download
@@ -163,6 +171,11 @@ main() {
     *) die "this is $(uname -s), and forkrail needs Linux: run this on your server" ;;
   esac
   [ "$(id -u)" = 0 ] || die "run it as root: put sudo before sh"
+  if [ -n "${FORKRAIL_CLOUD:-}" ] && [ -z "${FORKRAIL_CHECK:-}${FORKRAIL_SERVER_RELEASE:-}${FORKRAIL_RELEASE_URL:-}${FORKRAIL_VERSION:-}" ] && /usr/local/bin/forkrail server connect --help >/dev/null 2>&1; then
+    echo "Forkrail is on this server already."
+    cloud
+    exit 0
+  fi
   checks
   [ "$failed" = 0 ] || die "nothing was changed: fix what's marked FAIL, and run it again"
   [ -z "${FORKRAIL_CHECK:-}" ] || exit 0
@@ -182,6 +195,7 @@ main() {
   mkdir "$tmp/files"
   tar -xzf "$release" -C "$tmp/files" --no-same-owner --warning=no-unknown-keyword
   bash "$tmp/files/setup.sh" "$tmp/files"
+  [ -z "${FORKRAIL_CLOUD:-}" ] || cloud
 }
 
 main "$@"

@@ -120,6 +120,9 @@ enum Command {
         /// passes its environment on, so `open --env FORKRAIL_RELEASE=DIR Forkrail.app` does the same.
         #[arg(long, env = "FORKRAIL_RELEASE", value_name = "DIR")]
         release: Option<PathBuf>,
+        /// For a server: connect it to Forkrail Cloud afterwards, with the code from there.
+        #[arg(long, value_name = "CODE")]
+        cloud: Option<String>,
     },
     /// Delete everything `forkrail install` made in the account: the router, the analytics box,
     /// the apps and their data, the dashboard, the bucket, the secrets and the DNS records it made.
@@ -799,6 +802,15 @@ enum ServerCommand {
         #[arg(long, value_name = "NUMBER|auto", value_parser = parse_at_once)]
         at_once: Option<Setting<u16>>,
     },
+    /// Connect this server to Forkrail Cloud, with the code from there: projects of your team can then run
+    /// here, with Cloud in front of them for when this server is full or can't be reached. What's on
+    /// it stays as it is.
+    Connect {
+        #[arg(value_name = "CODE")]
+        code: String,
+    },
+    /// Take this server back from Forkrail Cloud. The projects from there run on at Cloud.
+    Disconnect,
     /// Look whether everything on this server is well, and say what to do where it isn't: its services,
     /// memory, disk, network, certificates, backups, and what keeps the system safe. Changes nothing.
     Doctor,
@@ -1630,9 +1642,15 @@ async fn run(cli: Cli) -> Result<()> {
     }
     match &cli.command {
         Command::Login { url, no_browser } => return login::login(url.clone(), *no_browser).await,
-        Command::Install { place, domain, email, check, yes, terminal, release } => {
+        Command::Install { place, domain, email, check, yes, terminal, release, cloud } => {
             if (cli.region.is_some() || cli.profile.is_some()) && place.as_deref().is_some_and(|place| place != "aws") {
                 bail!("--region and --profile are for an install on AWS (`forkrail install aws`)");
+            }
+            if cloud.is_some() && place.as_deref() == Some("aws") {
+                bail!("--cloud is for a server of your own (`forkrail install server`)");
+            }
+            if cloud.as_deref().is_some_and(|code| !forkrail_cli::server_install::whole_code(code)) {
+                bail!("that isn't a whole code: copy the command from Forkrail Cloud again");
             }
             let place = match place.as_deref() {
                 None if forkrail_cli::place::on_server() => bail!("forkrail runs on this server already: `forkrail upgrade` brings it up to date"),
@@ -1644,7 +1662,7 @@ async fn run(cli: Cli) -> Result<()> {
                     if email.is_some() || *yes || *terminal {
                         bail!("--email, --yes and --terminal are for an install on AWS");
                     }
-                    let options = forkrail_cli::server_install::Options { server: server.to_owned(), domain: domain.clone(), check_only: *check, release: release.clone(), for_move: false };
+                    let options = forkrail_cli::server_install::Options { server: server.to_owned(), domain: domain.clone(), check_only: *check, release: release.clone(), for_move: false, cloud: cloud.clone() };
                     return match server {
                         "here" if install::HERE => forkrail_cli::server_install::install_here(options).await,
                         "here" => bail!("forkrail runs on Linux, so it can't go on this computer. `forkrail install server` sets up a server of yours"),
@@ -1662,6 +1680,7 @@ async fn run(cli: Cli) -> Result<()> {
                 yes: *yes,
                 terminal: *terminal,
                 release: release.clone(),
+                cloud: cloud.clone(),
             };
             return install::install(options).await;
         }
@@ -2021,6 +2040,8 @@ async fn run(cli: Cli) -> Result<()> {
             ServerCommand::Move { to: Some(to), release, .. } => forkrail_cli::server_move::move_to(&ctx, forkrail_cli::server_move::Move { to, release }).await,
             #[cfg(unix)]
             ServerCommand::Github => forkrail_cli::server_move::github(&ctx).await,
+            ServerCommand::Connect { code } => forkrail_cli::server_care::connect(&ctx, &code).await,
+            ServerCommand::Disconnect => forkrail_cli::server_care::disconnect(&ctx).await,
             ServerCommand::Builds { at_once } => forkrail_cli::server_care::builds(&ctx, at_once.map(|s| s.0)).await,
             _ => unreachable!("answered before"),
         },

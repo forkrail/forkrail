@@ -59,6 +59,8 @@ pub const CHALLENGE_KEY_PARAM: &str = "/forkrail/router/challenge-key";
 /// `front.rs`): made by `deploy/aws/cloudfront.sh`, read only where `FORKRAIL_CLOUDFRONT_SECRET_PARAM`
 /// names it.
 pub const CLOUDFRONT_SECRET_PARAM: &str = "/forkrail/router/cloudfront-secret";
+/// A server's own private key at Forkrail Cloud (`connected`), which it opens its live link with.
+pub const CLOUD_KEY_PARAM: &str = "/forkrail/router/cloud-key";
 /// The routers' shared key for their link, over which pages go between them (the router's
 /// `cache/peers.rs`): 32 random bytes as hex (SecureString), made by `test-env.sh push` if missing.
 pub const PEER_KEY_PARAM: &str = "/forkrail/router/peer-key";

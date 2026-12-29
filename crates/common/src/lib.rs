@@ -3,6 +3,7 @@
 pub mod boxes;
 pub mod busy;
 pub mod codecache;
+pub mod connected;
 pub mod daemons;
 pub mod default_rules;
 pub mod domains;

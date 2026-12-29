@@ -17,6 +17,8 @@ images = ["dep:regex", "dep:fancy-regex", "dep:sha2", "dep:url"]
 boxes = ["dep:sha2", "tokio/net"]
 # Listening sockets that outlive a restart (kept.rs): the router and a server's own process.
 kept = ["dep:libc", "dep:tracing"]
+# A server of one's own that Forkrail Cloud sends visitors to (connected.rs): the router and the CLI.
+connected = ["dep:ring"]
 # Code caches as they're sent and stored (codecache.rs): the CLI and the runtime.
 codecache = ["dep:zstd"]
 

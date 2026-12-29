@@ -39,6 +39,7 @@ use hyper_util::rt::TokioExecutor;
 use tracing::{debug, info, warn};
 
 use crate::BoxError;
+use crate::connected::Visit;
 use crate::logs::LogLimiter;
 use crate::pool::{Lease, Pool, Unavailable};
 use crate::firewall::{Firewalls, Judged};
@@ -390,6 +391,22 @@ impl Entry {
 }
 
 pub async fn handle(mut req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketAddr, entry: Entry) -> Result<Response<ResponseBody>, Infallible> {
+    // From Forkrail Cloud, on a server that's connected to it (`connected.rs`): a visitor's to one of
+    // the apps here.
+    let visit = match entry {
+        Entry::Https => proxy.registry.cloud.take(&mut req, proxy.registry.base_domain()),
+        _ => None,
+    };
+    if let Some(visit) = visit {
+        // A late answer's body begins before the answer does, which neither of these allows.
+        let whole = req.method() == Method::HEAD || req.headers().contains_key(hyper::header::UPGRADE);
+        let answer = async move { handle_as(req, proxy, peer, entry).await.unwrap_or_else(|never| match never {}) };
+        return Ok(crate::connected::answer(visit, whole, answer).await);
+    }
+    handle_as(req, proxy, peer, entry).await
+}
+
+async fn handle_as(mut req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketAddr, entry: Entry) -> Result<Response<ResponseBody>, Infallible> {
     // What CloudFront may keep of an answer is said last, on the answer as it leaves, whatever
     // made it (`edge_cache.rs`): one that nothing marked is kept nowhere. Only for what
     // CloudFront would store at all, a GET's or a HEAD's. With the switch off nothing is marked,
@@ -468,6 +485,9 @@ async fn compressed(mut req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketA
 /// without it keeps the origin's name: held. A custom domain's app may then share a cookie with
 /// its own other names (`Domain=example.com`), as on Vercel.
 fn cookie_scope_host<B>(req: &Request<B>, proxy: &Proxy, peer: SocketAddr, entry: Entry) -> String {
+    if let Some(visit) = req.extensions().get::<Visit>().filter(|visit| !visit.host.is_empty()) {
+        return normalize_host(&visit.host);
+    }
     let viewers = match entry {
         Entry::Https => proxy.front.viewer_host_of(req, peer),
         _ => None,
@@ -520,6 +540,9 @@ async fn answer_request(
         _ => None,
     };
     let peer = edge.as_ref().map_or(peer, |viewer| viewer.addr);
+    // From Forkrail Cloud, which has judged it already (`connected.rs`): its visitor's too.
+    let visit = req.extensions().get::<Visit>().cloned();
+    let peer = visit.as_ref().and_then(|visit| visit.client).unwrap_or(peer);
     // Let's Encrypt asks on port 80 and follows CloudFront's redirect to HTTPS: a custom domain
     // whose DNS points at CloudFront is still answered here (the secret never goes over HTTP).
     if edge.is_some()
@@ -540,6 +563,7 @@ async fn answer_request(
     // The system mitigations, before anything else is spent on the request (or written about it:
     // what they refuse is summed up once a minute instead).
     if run.is_none()
+        && visit.is_none()
         && let Some(blocked) = proxy.shield.request(peer.ip(), &request_host(&req), || proxy.registry.project_of(&request_host(&req)).map(|p| p.0))
     {
         let mut response = refused_by_shield(blocked);
@@ -593,6 +617,20 @@ async fn answer_request(
         log.edge_verdict = req.extensions().get::<crate::edge_cache::Verdict>().cloned();
         log.edge_request = viewer.edge_id;
         log.conn_seq = req.extensions().get::<crate::front::ConnSeq>().map(|s| s.0);
+    }
+    if let Some(visit) = &visit {
+        log.via = Some("cloud");
+        // Each of its requests comes on a connection of its own, and all visitors' from the same few
+        // addresses: one visitor has as many at once as they'd have connections of their own.
+        if let Some(client) = visit.client.filter(|_| !visit.own) {
+            match proxy.shield.hold(client.ip()) {
+                Some(held) => log.held = Some(held),
+                None => {
+                    log.host = normalize_host(&request_host(&req));
+                    return Ok(log.finish_now(refused_by_shield(Duration::from_secs(1)), "shield"));
+                }
+            }
+        }
     }
     if let Some(response) = oversized_head(&req) {
         log.host = normalize_host(&request_host(&req));
@@ -752,8 +790,9 @@ async fn answer_request(
         let outcome = if response.status() == status { "redirect" } else { "redirect_failed" };
         return Ok(log.finish_now(response, outcome));
     }
-    let Some(target) = proxy.registry.resolve(&log.host, entry == Entry::Tester).await else {
-        let response = not_found_response(&head.headers, &log.request_id);
+    let target = proxy.registry.resolve(&log.host, entry == Entry::Tester).await;
+    let Some(target) = target.filter(|target| visit.as_ref().is_none_or(|visit| visit.may_ask(&target.project, proxy.registry.from_cloud(&target.project)))) else {
+        let response = not_run(not_found_response(&head.headers, &log.request_id), "unknown");
         return Ok(log.finish_now(response, "not_found"));
     };
     // Skew protection (skew.rs): a request naming another of the project's deployments may be
@@ -777,6 +816,10 @@ async fn answer_request(
     log.edge_on = proxy.edge_cache.keeps(&target.project);
     log.spend_begin();
     log.function = target.pool.as_ref().map(|pool| FunctionLog::of(pool.config()));
+    if let (Some(visit), Some(pool)) = (&visit, &target.pool) {
+        let _ = visit.pool.set(pool.clone());
+    }
+    log.visit = visit;
     // A browser's answer to the challenge: before the firewall, which would challenge it again.
     if !log.internal() && head.uri.path() == crate::challenge::PATH && head.method == Method::POST {
         let (response, outcome) = solve_challenge(&proxy, &head, body, peer, entry, &log).await;
@@ -793,7 +836,7 @@ async fn answer_request(
     }
     // The firewall, before protection and anything of the deployment's. Schedules' runs and
     // queues' deliveries come from the router itself and pass.
-    if !log.internal() && (proxy.firewalls.active(&target.project) || proxy.shield.attack_mode(&target.project)) {
+    if !log.internal() && log.visit.is_none() && (proxy.firewalls.active(&target.project) || proxy.shield.attack_mode(&target.project)) {
         let target_path = match proxy.firewalls.uses_target_path(&target.project) {
             true => target_path(&proxy, &target, &head, &log.host).await,
             false => None,
@@ -810,6 +853,7 @@ async fn answer_request(
         log.edge_veto = Some("protection");
     }
     if entry == Entry::Https
+        && log.visit.is_none()
         && let Some(gate) = &target.protection
         && let Err((mut response, outcome)) = guard(gate, &head, peer, &mut log)
     {
@@ -818,7 +862,7 @@ async fn answer_request(
     }
     let page_from = crate::cache::cookie(&head.headers, crate::overflow::COOKIE).map(str::to_owned);
     protection::strip_cookies(&mut head.headers);
-    if by_port.is_some() && target.project != forkrail_common::install::DASHBOARD_PROJECT {
+    if by_port.is_some() && log.visit.is_none() && target.project != forkrail_common::install::DASHBOARD_PROJECT {
         crate::ports::strip_dashboards(&mut head.headers);
     }
     // Web Analytics' and Speed Insights' paths (`insights.rs`), before the deployment's own routes.
@@ -1002,6 +1046,10 @@ async fn exchange(
     let limit = effects.max_duration.map_or(pool.max_duration(), |own| own.min(pool.max_duration()));
     let deadline = tokio::time::Instant::now() + limit;
     pool.earn_retry();
+    let new = log.visit.as_ref().map(|visit| visit.new);
+    if let Some(new) = new {
+        pool.spill.came(new);
+    }
     let route = head.uri.path().to_owned();
     let mut tried = Vec::new();
     // A body that can't be sent again doesn't go to another router, which may refuse it
@@ -1039,7 +1087,7 @@ async fn exchange(
             Ok(Err(Unavailable { crash: Some(crash), .. })) => {
                 crash.log(Some(&log.request_id));
                 log.worker = Some(crash.worker.clone());
-                let response = start_failed_response(&head.headers, &log.request_id);
+                let response = not_run(start_failed_response(&head.headers, &log.request_id), "failed");
                 return answer(client, log.finish_now(response, "app_failed"));
             }
             Ok(Err(Unavailable { elsewhere: true, .. })) if let Some(elsewhere::Leave::When(away)) = &effects.leave => {
@@ -1057,11 +1105,14 @@ async fn exchange(
                 continue;
             }
             Ok(Err(Unavailable { busy, elsewhere, retry_after, .. })) if busy || elsewhere => {
-                let response = busy_response(&head.headers, &log.request_id, retry_after);
+                if new == Some(true) {
+                    pool.spill.refused();
+                }
+                let response = not_run(busy_response(&head.headers, &log.request_id, retry_after), "busy");
                 return answer(client, log.finish_now(response, "busy"));
             }
             Ok(Err(unavailable)) if pool.config().on_server => {
-                let response = starting_response(&head.headers, &log.request_id, unavailable.retry_after);
+                let response = not_run(starting_response(&head.headers, &log.request_id, unavailable.retry_after), "starting");
                 return answer(client, log.finish_now(response, "unavailable"));
             }
             Ok(Err(unavailable)) => return answer(client, log.finish_now(service_unavailable(unavailable.retry_after), "unavailable")),
@@ -1770,6 +1821,10 @@ struct AccessLog {
     /// `cloudfront` for a request that came through the install's distribution (`front.rs`), with
     /// CloudFront's id for it and which request it was on the edge's connection.
     via: Option<&'static str>,
+    /// Or `cloud` for one that Forkrail Cloud sent here (`connected.rs`), and whose that is.
+    visit: Option<Visit>,
+    /// That visitor's place among their own requests, until this one's answer is done.
+    held: Option<crate::shield::Held>,
     edge_request: Option<String>,
     /// Through CloudFront, the bytes (in, out) already charged while the request went on: an open
     /// WebSocket's (`socket::carry`). Its end charges the rest.
@@ -1883,6 +1938,8 @@ impl AccessLog {
             quiet: false,
             relayed: false,
             via: None,
+            visit: None,
+            held: None,
             edge_request: None,
             edge_charged: (0, 0),
             conn_seq: None,
@@ -1950,6 +2007,8 @@ impl AccessLog {
             quiet: false,
             relayed: false,
             via: None,
+            visit: None,
+            held: None,
             edge_request: None,
             edge_charged: (0, 0),
             conn_seq: None,
@@ -3896,6 +3955,12 @@ fn external_client(connect: Option<Duration>) -> Result<External, BoxError> {
     Ok(Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build(connector))
 }
 
+/// A client for one connection at a time that may become something else (`link.rs`).
+pub fn http1_client() -> Result<Client<hyper_rustls::HttpsConnector<HttpConnector>, ProxyBody>, BoxError> {
+    let connector = hyper_rustls::HttpsConnectorBuilder::new().with_provider_and_platform_verifier(rustls::crypto::ring::default_provider())?.https_or_http().enable_http1().build();
+    Ok(Client::builder(TokioExecutor::new()).build(connector))
+}
+
 /// A rewrite elsewhere reaches the public internet only, as on Vercel: never this box (the
 /// tester's port, the instance metadata service whose credentials are the router's role), the
 /// VPC, or any other private network. A name is resolved here and only its public addresses are
@@ -4135,6 +4200,12 @@ fn error_page(request: &HeaderMap, request_id: &str, status: StatusCode, code: &
         *response.body_mut() = Full::new(Bytes::from(page)).map_err(|never| match never {}).boxed();
         response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
     }
+    response
+}
+
+/// `response` stands in place of the app's answer, which never saw the request (`connected.rs`).
+fn not_run(mut response: Response<ResponseBody>, why: &'static str) -> Response<ResponseBody> {
+    response.extensions_mut().insert(crate::connected::Refused(why));
     response
 }
 
@@ -4920,7 +4991,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("forkrail-worker-file-{}-{}", std::process::id(), forkrail_common::quick_id()));
         let mut manifest = Manifest::default();
         for (path, body, sha) in [("/another.txt", "some text\n", "ab".repeat(32)), ("/café.txt", "crème\n", "cd".repeat(32))] {
-            let file = StaticFile { sha256: sha, size: body.len() as u64, content_type: "text/plain".into(), cache_control: "public, max-age=0, must-revalidate".into(), br: None, gz: None };
+            let file = StaticFile { sha256: sha, size: body.len() as u64, content_type: "text/plain".into(), cache_control: "public, max-age=0, must-revalidate".into(), br: None, br7: None, gz: None };
             let at = dir.join(file.key(Encoding::Identity));
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             std::fs::write(at, body).unwrap();
@@ -5375,6 +5446,96 @@ mod tests {
         let answers = on_one_connection(proxy.clone(), "130.176.88.11:40000".parse().unwrap(), plain).await;
         assert!(answers.iter().any(|(s, _)| *s == StatusCode::TOO_MANY_REQUESTS), "{answers:?}");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// On a server connected to Forkrail Cloud (`connected.rs`).
+    #[tokio::test]
+    async fn clouds_visitors_reach_the_app_they_asked_for() {
+        use forkrail_common::connected::{self as names, Connected, new_key, pass, read_key};
+        let (private, public) = new_key();
+        let path = std::env::temp_dir().join(format!("forkrail-connected-{}.json", forkrail_common::random_hex(4)));
+        let mut routes = forkrail_common::routes::Routes { connected: Some(Connected { server: "srv1".into(), keys: vec![public], ..Default::default() }), ..Default::default() };
+        routes.projects.entry("shop".into()).or_default().from_cloud = true;
+        for (project, id) in [("shop", "aaaa1111"), (forkrail_common::install::DASHBOARD_PROJECT, "bbbb2222"), ("billing", "dddd4444")] {
+            let deployment = serde_json::json!({"project": project, "function": "f", "qualifier": "1", "max_inflight": 800, "tunnel_token": "t"});
+            routes.deployments.insert(id.into(), serde_json::from_value(deployment).unwrap());
+            routes.hosts.insert(format!("{project}.acme.test"), id.into());
+        }
+        std::fs::write(&path, serde_json::to_vec(&routes).unwrap()).unwrap();
+        let template = crate::pool::PoolConfig { on_server: true, max_inflight: 800, ..crate::pool::tests::single() };
+        let (_, dir) = crate::pool::tests::hanging_spawner();
+        let registry = Registry::new(Some(crate::registry::Source::File(path.clone())), crate::registry::Backend::Local(dir.join("hang.sh")), template, None, Some("acme.test".into()));
+        registry.refresh().await;
+        let pool = registry.resolve("shop.acme.test", false).await.unwrap().pool.unwrap();
+        let proxy = Arc::new(Proxy::new(registry, 1 << 20, 64 << 20, Geo::open(std::path::PathBuf::from("/nonexistent")), None));
+        let cloudflare: SocketAddr = "172.68.1.1:40000".parse().unwrap();
+        let pass = pass(&read_key(&private).unwrap(), "srv1", unix_now() + 100);
+        let visit = |app: &str, may_leave: bool| {
+            let request = Request::get("/a?b=1").header(HOST, "s-srv1.forkrail.test").header("cookie", "forkrail_theme=dark").header(names::PASS, &pass).header(names::APP, app);
+            let request = request.header(names::HOST, "www.shop.example").header(names::CLIENT, "203.0.113.9");
+            match may_leave {
+                true => request.header(names::MAY_LEAVE, "1").header(names::NEW, "1"),
+                false => request,
+            }.body(Empty::<Bytes>::new()).unwrap()
+        };
+        let ask = |request| on_one_connection(proxy.clone(), cloudflare, vec![request]);
+        // The app's first copy starts, and says what it was asked.
+        let first = tokio::spawn(ask(visit("shop", true)));
+        let preface = loop {
+            match crate::pool::tests::spawned(&pool).pop() {
+                Some(p) => break p,
+                None => crate::pool::tests::settle().await,
+            }
+        };
+        pool.claim(&preface.worker_id, &preface.token).unwrap();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                let text = |name: &str| header_values(req.headers(), name).join(",");
+                let ours = req.headers().keys().filter(|name| name.as_str().starts_with(names::PREFIX)).count();
+                let said = format!("{} {} {} {} {ours}", req.uri(), text("x-forwarded-for"), text("x-forwarded-host"), text("cookie"));
+                Ok::<_, Infallible>(Response::builder().header("x-said", said).header(names::SHARE, "999").header("set-cookie", "a=1; Domain=shop.example").body(Empty::<Bytes>::new()).unwrap())
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(server_io), service).await;
+        });
+        let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new()).handshake(TokioIo::new(client_io)).await.unwrap();
+        tokio::spawn(conn);
+        pool.register(&preface, sender, None);
+        let (status, headers) = first.await.unwrap().remove(0);
+        assert_eq!(status, 200);
+        assert_eq!(header_values(&headers, "x-said"), ["http://www.shop.example/a?b=1 203.0.113.9 www.shop.example forkrail_theme=dark 0"]);
+        // The visitor's domain is the app's own, so its cookies are too.
+        assert_eq!((header_values(&headers, names::SHARE).join(","), header_values(&headers, "set-cookie").join(",")), ("0".into(), "a=1; Domain=shop.example".into()));
+        assert!(!headers.contains_key(names::REFUSED));
+
+        // It has no time: who can go elsewhere hears it at once, who can't waits for its turn.
+        crate::pool::tests::hold(&pool, 0);
+        let (status, headers) = ask(visit("shop", true)).await.remove(0);
+        assert_eq!((status.as_u16(), header_values(&headers, names::REFUSED).join(",")), (503, "busy".into()));
+        let waits = tokio::spawn(ask(visit("shop", false)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waits.is_finished());
+        waits.abort();
+
+        // What isn't here, or is no visitor's business.
+        for app in ["gone", "shop/cccc3333", "billing", forkrail_common::install::DASHBOARD_PROJECT] {
+            let (status, headers) = ask(visit(app, true)).await.remove(0);
+            assert_eq!((status.as_u16(), header_values(&headers, names::REFUSED).join(",")), (404, "unknown".into()), "{app}");
+        }
+        // One visitor has so many requests here at once, and the rest of the world has its own.
+        let theirs: Vec<_> = std::iter::from_fn(|| proxy.shield.hold("203.0.113.9".parse().unwrap())).take(100_000).collect();
+        assert!((8..=4_096).contains(&theirs.len()), "{}", theirs.len());
+        let (status, headers) = ask(visit("shop", true)).await.remove(0);
+        assert_eq!((status.as_u16(), headers.contains_key(names::REFUSED)), (429, false), "nor is it sent to run elsewhere");
+        assert!(proxy.shield.hold("203.0.113.10".parse().unwrap()).is_some());
+        drop(theirs);
+        assert!(proxy.shield.hold("203.0.113.9".parse().unwrap()).is_some());
+        // Without the pass it's a request for a host that isn't here either.
+        let mut anybody = visit("shop", true);
+        anybody.headers_mut().insert(names::PASS, HeaderValue::from_static("9999999999.00"));
+        let (status, headers) = ask(anybody).await.remove(0);
+        assert_eq!((status.as_u16(), headers.contains_key(names::SHARE), headers.contains_key(names::REFUSED)), (404, false, false));
+        std::fs::remove_file(path).unwrap();
     }
 
     /// A router started without `FORKRAIL_EDGE_CACHE` (a new one, a setting lost) marks every

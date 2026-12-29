@@ -3,6 +3,20 @@
 What changed in each forkrail release, in plain words. Every release is on
 [GitHub](https://github.com/forkrail/forkrail/releases).
 
+## 0.6.0
+
+- **A server can be connected to Forkrail Cloud.** Cloud then stands in front of the projects you choose:
+  visitors reach the place of Cloud's nearest to them, which sends them on to your server, and when the
+  server is full or doesn't answer, a copy of the project on Cloud answers them. `forkrail server connect
+  CODE` connects it, `sudo forkrail server disconnect` ends it at any time. It's optional: a server that
+  isn't connected never speaks to Cloud, and works as before. Cloud opens this step by step, so your team
+  may not see it there yet. [docs/server.md](docs/server.md) says what connecting means for the server.
+- **Builds with many static files are faster**: compressing them takes a fraction of the time. A site of
+  39 MB in 236 files took 5 seconds to build instead of 75.
+- A build that's canceled while it's being published stops there, and leaves nothing behind.
+
+On AWS an upgrade brings the last two.
+
 ## 0.5.1
 
 A small release, mostly for forkrail on a server of your own.

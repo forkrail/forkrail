@@ -446,7 +446,7 @@ async fn sweep_files(ctx: &Ctx, only: Option<&str>, delete: bool) -> Result<()> 
 /// What under `static/` is a kind of: its id, a hex SHA-256 for all but `Seed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum StaticKind {
-    /// `static/<sha>`, and its `.br` and `.gz` copies.
+    /// `static/<sha>`, and its compressed copies.
     File,
     Manifest,
     Rules,
@@ -500,7 +500,7 @@ fn static_kind(key: &str) -> Option<(StaticKind, &str)> {
     } else if let Some(id) = rest.strip_prefix("redirects/") {
         (StaticKind::Redirects, id)
     } else {
-        (StaticKind::File, rest.strip_suffix(".br").or_else(|| rest.strip_suffix(".gz")).unwrap_or(rest))
+        (StaticKind::File, forkrail_common::statics::copy_of(rest).0)
     };
     is_sha(id).then_some((kind, id))
 }
@@ -682,8 +682,10 @@ mod tests {
         let stored = [
             object(&format!("static/{a}"), 9_000),
             object(&format!("static/{a}.br"), 9_000),
+            object(&format!("static/{a}.7.br"), 9_000),
             object(&format!("static/{b}"), 9_000),
             object(&format!("static/{b}.gz"), 9_000),
+            object(&format!("static/{b}.7.br"), 9_000),
             object(&format!("static/{b}.br"), 30),
             object(&format!("static/manifests/{m}.json"), 9_000),
             object(&format!("static/firewall/{m}.json"), 9_000),
@@ -703,7 +705,7 @@ mod tests {
         let used: StaticUse =
             [(StaticKind::File, a.clone()), (StaticKind::Manifest, m.clone()), (StaticKind::Rules, a.clone()), (StaticKind::Next, a.clone()), (StaticKind::Images, a.clone()), (StaticKind::Seed, "shop-1a2b3c4d".to_owned())].into();
         let left: Vec<String> = static_leftovers(&stored, &used, now).iter().map(|o| o.key.clone()).collect();
-        let unused = [format!("static/{b}"), format!("static/{b}.gz"), format!("static/firewall/{m}.json"), format!("static/next/{b}.json"), format!("static/images/{b}.json"), "static/next-seed/shop-9f8e7d6c/index.json".to_owned()];
+        let unused = [format!("static/{b}"), format!("static/{b}.gz"), format!("static/{b}.7.br"), format!("static/firewall/{m}.json"), format!("static/next/{b}.json"), format!("static/images/{b}.json"), "static/next-seed/shop-9f8e7d6c/index.json".to_owned()];
         assert_eq!(left, unused);
         assert_eq!(static_kind(&format!("static/redirects/{a}")), Some((StaticKind::Redirects, a.as_str())));
         assert_eq!(static_kind("static/manifests/short.json"), None);

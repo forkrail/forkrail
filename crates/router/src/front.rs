@@ -237,7 +237,7 @@ fn viewer_address(text: &str) -> Option<SocketAddr> {
 }
 
 /// The viewer's host as the router takes one: a name or address, with a port at most.
-fn viewer_host(text: &str) -> Option<String> {
+pub(crate) fn viewer_host(text: &str) -> Option<String> {
     let authority: hyper::http::uri::Authority = text.trim().parse().ok()?;
     (!authority.as_str().contains('@') && !authority.host().is_empty()).then(|| authority.as_str().to_owned())
 }
@@ -248,7 +248,7 @@ fn valid_ja4(text: &str) -> bool {
 }
 
 /// `Host`, and the request's authority if it has one (HTTP/2's `:authority`), say `host`.
-fn set_host<B>(req: &mut Request<B>, host: &str) {
+pub(crate) fn set_host<B>(req: &mut Request<B>, host: &str) {
     let Ok(value) = HeaderValue::from_str(host) else { return };
     if req.uri().authority().is_some() {
         let mut parts = req.uri().clone().into_parts();

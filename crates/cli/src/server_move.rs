@@ -140,7 +140,7 @@ pub async fn move_to(ctx: &Ctx, o: Move) -> Result<()> {
     if there.get("version").is_err() {
         fits(&there)?;
         println!("Forkrail isn't there yet: installing it.");
-        server_install::install(server_install::Options { server: o.to.clone(), domain: None, check_only: false, release: o.release.clone(), for_move: true }).await?;
+        server_install::install(server_install::Options { server: o.to.clone(), domain: None, check_only: false, release: o.release.clone(), for_move: true, cloud: None }).await?;
         there = There::ask(&ssh).await?;
     }
     let (here, version) = (env!("CARGO_PKG_VERSION"), there.get("version")?);

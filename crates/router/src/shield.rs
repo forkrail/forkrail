@@ -110,6 +110,8 @@ impl Settings {
 #[derive(Debug, Default, Clone, Copy)]
 struct Client {
     conns: u32,
+    /// Requests under way that came through Forkrail Cloud (`hold`).
+    held: u32,
     /// The request window's number, and requests in it.
     window: u64,
     count: u32,
@@ -124,7 +126,7 @@ struct Client {
 
 impl Client {
     fn idle(&self, now: u64) -> bool {
-        self.conns == 0 && self.blocked_until <= now && self.window + 1 < now / WINDOW_S && self.dropped == 0 && self.refused == 0
+        self.conns == 0 && self.held == 0 && self.blocked_until <= now && self.window + 1 < now / WINDOW_S && self.dropped == 0 && self.refused == 0
     }
 }
 
@@ -239,6 +241,21 @@ impl Drop for Conn {
     }
 }
 
+/// A request that came through Forkrail Cloud, counted for its visitor until it's dropped.
+pub struct Held {
+    shield: Arc<Shield>,
+    key: Option<u128>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let Some(key) = self.key else { return };
+        if let Some(c) = self.shield.shard(key).lock().unwrap().get_mut(&key) {
+            c.held = c.held.saturating_sub(1);
+        }
+    }
+}
+
 impl Default for Shield {
     fn default() -> Self {
         Self::new(Settings::default())
@@ -288,6 +305,37 @@ impl Shield {
     /// Admit a connection from `ip`, or say why not.
     pub fn admit(self: &Arc<Self>, ip: IpAddr) -> Result<Conn, Refused> {
         self.admit_at(ip, now_s())
+    }
+
+    /// Admit a connection that carries many visitors' requests: as long as there's room for any.
+    pub fn admit_shared(self: &Arc<Self>) -> Result<Conn, Refused> {
+        if self.open.load(Ordering::Relaxed) >= self.settings.read().unwrap().with(&self.policy().limits).open {
+            self.full_now.fetch_add(1, Ordering::Relaxed);
+            return Err(Refused::Full);
+        }
+        self.open.fetch_add(1, Ordering::Relaxed);
+        Ok(Conn { shield: self.clone(), key: None })
+    }
+
+    /// Take a request of the visitor `ip` that came through Forkrail Cloud, whose connections carry
+    /// everybody's: None when they have as many under way as they may have connections.
+    pub fn hold(self: &Arc<Self>, ip: IpAddr) -> Option<Held> {
+        let (policy, key) = (self.policy(), key(ip));
+        let settings = self.settings.read().unwrap().with(&policy.limits);
+        let limit = share(crate::project_shield::accept_limit(&policy, settings), self.open.load(Ordering::Relaxed), settings.open);
+        let mut map = self.shard(key).lock().unwrap();
+        if !map.contains_key(&key) && map.len() >= self.per_shard {
+            return Some(Held { shield: self.clone(), key: None });
+        }
+        let client = map.entry(key).or_default();
+        if client.held >= limit && !policy.paused(now_s()) && !policy.install.contains(ip) {
+            client.refused = client.refused.saturating_add(1);
+            client.over_connections = true;
+            self.refused_now.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        client.held += 1;
+        Some(Held { shield: self.clone(), key: Some(key) })
     }
 
     fn admit_at(self: &Arc<Self>, ip: IpAddr, now: u64) -> Result<Conn, Refused> {

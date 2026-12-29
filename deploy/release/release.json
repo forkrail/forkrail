@@ -2,8 +2,8 @@
   "monthly_usd": 55,
   "min_cli": "0.4.0",
   "notes": [
-    "A small release, mostly for forkrail on a server of your own: a notice and a button when an app's disk fills up, and SSH on a port of your choice is safe from it.",
-    "On AWS only the command line changes: after `forkrail logout` it says where to sign in again.",
+    "A server of your own can be connected to Forkrail Cloud, which then stands in front of the projects you choose. It's optional, Cloud opens it step by step, and nothing changes on a server that isn't connected.",
+    "Builds with many static files are faster, on AWS and on a server, and a build that's canceled while it's being published leaves nothing behind.",
     "This release needs CLI 0.4.0 or later on every computer that deploys with AWS credentials. Coming from 0.3.0 or newer, your apps need no new deployment."
   ]
 }

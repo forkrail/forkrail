@@ -29,6 +29,7 @@ use crate::secrets::{self, Secrets};
 use crate::source;
 use crate::state::{self, DeploymentRecord, Floor, GitCommit, Pinned, Project, ROUTES_KEY, Settings, Status, Summary, Target, now_rfc3339, now_rfc3339_ms};
 use crate::statics;
+use crate::track::Canceled;
 use crate::warm;
 
 /// How long a publish may hold its project's lock before another may take it.
@@ -314,6 +315,10 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
     }
 
 
+    // Canceled since its build ended (by a newer push, mostly, whose own build may be waiting for
+    // this one to be over): nothing is uploaded.
+    not_canceled(ctx, id).await?;
+
     let package_key = build.package.as_ref().map(|p| format!("packages/{project}/{}.zip", p.sha256));
     if let (Some(package), Some(package_key)) = (&build.package, &package_key) {
         let exists = ctx.store.exists(package_key).await?;
@@ -441,6 +446,9 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
         if dest.current.is_some() && fresh.is_none() {
             bail!("{project} was deleted while deployment {id} waited to publish; nothing was published");
         }
+        // Again, as the files' upload and the wait for the lock take seconds: no function version
+        // is made for a canceled one.
+        not_canceled(ctx, id).await?;
         // The dashboard's, building or publishing as an upgrade began: production is the
         // upgrade's, and this one keeps its own address (install/upgrade.rs `dashboard_taken`).
         // Read under the lock, which going back waits for: whichever is later sees the other.
@@ -551,27 +559,16 @@ pub async fn publish(ctx: &Ctx, dest: &Destination, files: Files<'_>, build: &Bu
             next_router: build.next_router.clone(),
             unknown: Default::default(),
         };
-        // The id was chosen before the build, which was told its URL; one in four billion clashes.
-        // A deployment recorded as building (track.rs) is this one: it keeps when it started, how
-        // it was asked for, where it was built, and its log.
-        let record = ctx
-            .store
-            .update::<DeploymentRecord, _>(&state::deployment_key(id), |current| match current {
-                None => Ok(record.clone()),
-                Some(r) if r.project == *project && r.status.in_progress() => Ok(DeploymentRecord {
-                    created: r.created,
-                    via: r.via,
-                    building_at: r.building_at,
-                    log: r.log,
-                    builder: r.builder,
-                    upload: r.upload,
-                    github_deployment: r.github_deployment,
-                    deploy_hook: r.deploy_hook,
-                    ..record.clone()
-                }),
-                Some(_) => bail!("a deployment {id} exists already; build again for a new id"),
-            })
-            .await?;
+        let written = ctx.store.update::<DeploymentRecord, _>(&state::deployment_key(id), |current| recorded(current, &record)).await;
+        // Canceled while Lambda made its versions: no record names them, so they go now.
+        if has_function && written.as_ref().is_err_and(|e| e.is::<Canceled>()) {
+            for (region, version) in std::iter::once((&own_region, &version)).chain(&replicas) {
+                if let Err(e) = ctx.lambda_in(region).delete_version_of(function, project, version, &description).await {
+                    eprintln!("warning: deployment {id} was canceled, but its version in {region} stays: {e:#}");
+                }
+            }
+        }
+        let record = written?;
         keep_one_source(ctx, &record).await;
 
         let mut entry = Deployment {
@@ -833,6 +830,39 @@ async fn keep_source(ctx: &Ctx, project: &str, files: Files<'_>, build: &Build) 
     }
 }
 
+/// `Canceled` if deployment `id` was canceled. One with no record yet, or that a store can't read
+/// here, goes on: `recorded` looks again.
+async fn not_canceled(ctx: &Ctx, id: &str) -> Result<()> {
+    match ctx.store.get_value::<DeploymentRecord>(&state::deployment_key(id)).await {
+        Ok(Some(r)) if r.status == Status::Canceled => Err(Canceled.into()),
+        _ => Ok(()),
+    }
+}
+
+/// The record of a deployment being published, `made`, over what's recorded of it since it was
+/// asked for (`current`). The id was chosen before the build, which was told its URL; one in four
+/// billion clashes. A deployment recorded as building (track.rs) is this one: it keeps when it
+/// started, how it was asked for, where it was built, and its log. `Canceled` if it was canceled
+/// meanwhile.
+fn recorded(current: Option<DeploymentRecord>, made: &DeploymentRecord) -> Result<DeploymentRecord> {
+    match current {
+        None => Ok(made.clone()),
+        Some(r) if r.project == made.project && r.status.in_progress() => Ok(DeploymentRecord {
+            created: r.created,
+            via: r.via,
+            building_at: r.building_at,
+            log: r.log,
+            builder: r.builder,
+            upload: r.upload,
+            github_deployment: r.github_deployment,
+            deploy_hook: r.deploy_hook,
+            ..made.clone()
+        }),
+        Some(r) if r.project == made.project && r.status == Status::Canceled => Err(Canceled.into()),
+        Some(_) => bail!("a deployment {} exists already; build again for a new id", made.id),
+    }
+}
+
 /// A remote build's upload that zips to the same bytes as the source kept for the dashboard (it
 /// held nothing the dashboard's copy leaves out: no `.env`, no `.npmrc`) is the same file twice:
 /// the upload goes, and the dashboard's copy serves rebuilds too (remote.rs `stored_source`). One
@@ -1002,6 +1032,29 @@ fn code_cache_token(target: Target, runtime: &str, entry: &str) -> Option<(Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A newer push cancels a branch's older build, which may be publishing by then: that's a
+    /// cancel, not a clash of ids.
+    #[test]
+    fn a_deployment_canceled_while_it_published_ends_as_canceled() {
+        let record = |status: &str| -> DeploymentRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": "a1b2c3d4", "project": "shop", "target": "preview", "created": "2026-12-28T14:00:00Z", "status": status,
+                "function": "forkrail-shop", "version": "", "runtime": "nodejs24.x", "entry": "server.js", "memory_mb": 640,
+                "max_duration_s": 300, "concurrent": true, "source_sha256": "", "package_sha256": "", "package_key": "", "package_bytes": 0
+            }))
+            .unwrap()
+        };
+        let made = DeploymentRecord { version: "7".into(), created: "2026-12-28T14:01:00Z".into(), ..record("ready") };
+        assert_eq!(recorded(None, &made).unwrap().created, made.created);
+        let over = recorded(Some(record("building")), &made).unwrap();
+        assert_eq!((over.status, over.version.as_str(), over.created.as_str()), (Status::Ready, "7", "2026-12-28T14:00:00Z"));
+        assert!(recorded(Some(record("canceled")), &made).unwrap_err().downcast_ref::<Canceled>().is_some());
+        // Anything else that has the id is another deployment, or this one ended already.
+        for taken in [record("ready"), record("error"), DeploymentRecord { project: "other".into(), ..record("canceled") }] {
+            assert!(recorded(Some(taken), &made).unwrap_err().to_string().contains("exists already"));
+        }
+    }
 
     #[test]
     fn every_version_control_asks_for_its_code_cache_has_a_token_of_its_own() {

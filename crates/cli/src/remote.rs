@@ -303,7 +303,7 @@ async fn put_source(ctx: &Ctx, zipped: &Zipped, project: &str) -> Result<bool> {
 /// the dashboard's copy of the same bytes (`sources/`). A source that holds nothing the dashboard's
 /// copy leaves out zips to the very same bytes as that copy, so once a build of it is published its
 /// upload goes and the one copy serves both (publish.rs `keep_one_source`).
-pub(crate) async fn stored_source(ctx: &Ctx, project: &str, sha256: &str) -> Result<Option<String>> {
+pub async fn stored_source(ctx: &Ctx, project: &str, sha256: &str) -> Result<Option<String>> {
     for key in [upload_key(project, sha256), source::archive_key(project, sha256)] {
         if ctx.store.exists(&key).await? {
             return Ok(Some(key));
@@ -1217,8 +1217,10 @@ async fn ended_with(ctx: &Ctx, run: &Run, rec: &DeploymentRecord, outcome: &Outc
                     eprintln!("warning: noting the build cache's use: {e:#}");
                 }
             }
-            publish_built(ctx, run, rec, outcome).await?;
-            Ok(format!("published ({timings})"))
+            Ok(match publish_built(ctx, run, rec, outcome).await? {
+                Ending::Canceled => format!("built, but canceled while it published ({timings})"),
+                _ => format!("published ({timings})"),
+            })
         }
         Ending::Built => {
             // Its time was up first (`status_now`): the record says so too.
@@ -1246,7 +1248,8 @@ async fn ended_with(ctx: &Ctx, run: &Run, rec: &DeploymentRecord, outcome: &Outc
 }
 
 /// Publish the builder's output, its lines going on in the deployment's log after the builder's.
-async fn publish_built(ctx: &Ctx, run: &Run, rec: &DeploymentRecord, outcome: &Outcome) -> Result<()> {
+/// `Ending::Canceled` if it was canceled before it was published.
+async fn publish_built(ctx: &Ctx, run: &Run, rec: &DeploymentRecord, outcome: &Outcome) -> Result<Ending> {
     let order: Order = ctx.store.get_value(&build_key(&run.project, &run.id, ORDER_FILE)).await?.context("the build's order is gone")?;
     let env = order.request.value().env.clone();
     // Publishing's lines go to the dashboard with the build's key, after the builder's.
@@ -1294,12 +1297,16 @@ async fn publish_built(ctx: &Ctx, run: &Run, rec: &DeploymentRecord, outcome: &O
         publish::publish(ctx, &dest, Files::Folder(&out), &build, &opts, started).await
     };
     let result = report::scope(report.clone(), work).await;
-    let failure = match &result {
-        Ok(_) => None,
+    let (status, failure) = match &result {
+        Ok(_) => (Status::Ready, None),
+        Err(e) if e.downcast_ref::<track::Canceled>().is_some() => {
+            report.info("Canceled");
+            (Status::Canceled, None)
+        }
         Err(e) => {
             let message = report.mask(&format!("{e:#}"));
             report.info(&format!("Error: {message}"));
-            Some(Failure { step: report.step_now().or_else(|| Some(buildlog::PUBLISHING.to_owned())), message })
+            (Status::Error, Some(Failure { step: report.step_now().or_else(|| Some(buildlog::PUBLISHING.to_owned())), message }))
         }
     };
     let closed = report.close().await;
@@ -1309,9 +1316,11 @@ async fn publish_built(ctx: &Ctx, run: &Run, rec: &DeploymentRecord, outcome: &O
         false => None,
     };
     let log = LogEnd { lines: u64::from(outcome.lines) + closed.lines.len() as u64, bytes: closed.bytes, cut: outcome.cut || closed.cut, kept };
-    let status = if failure.is_none() { Status::Ready } else { Status::Error };
     track::ended(ctx, &run.project, &run.id, status, failure, log).await?;
-    result.map(|_| ())
+    if status == Status::Canceled {
+        return Ok(Ending::Canceled);
+    }
+    result.map(|_| Ending::Built)
 }
 
 /// The production deployment started after `id` that is building or ready, if there is one.
@@ -1540,6 +1549,118 @@ mod tests {
         assert_eq!(function_of("arn:aws:lambda:us-east-1:123456789012:function:forkrail-builder"), Some(BUILDER_FUNCTION));
         assert_eq!(function_of("arn:aws:lambda:us-east-1:123456789012:function:forkrail-builder-large:$LATEST"), Some(BUILDER_LARGE_FUNCTION));
         assert_eq!(function_of("not an arn"), None);
+    }
+
+    /// Against a stand-in AWS:
+    ///
+    ///   moto_server -p 5055   (with `127.0.0.1 forkrail-e2e.localhost` in /etc/hosts)
+    ///   AWS_ENDPOINT_URL=http://localhost:5055 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
+    ///   AWS_REGION=us-east-1 cargo test -p forkrail-cli --lib cancel_e2e -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs a stand-in AWS: moto_server on localhost:5055 (see its comment)"]
+    fn cancel_e2e_a_build_canceled_while_it_publishes_leaves_nothing() {
+        // A debug build's stack frame for this long test is more than a test thread's stack holds.
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(16 << 20).enable_all().build().unwrap();
+        std::thread::Builder::new().stack_size(16 << 20).spawn(move || runtime.block_on(canceled_while_it_publishes())).unwrap().join().unwrap();
+    }
+
+    async fn canceled_while_it_publishes() {
+        const BUCKET: &str = "forkrail-e2e";
+        let aws = aws_config::defaults(aws_config::BehaviorVersion::latest()).load().await;
+        let _ = aws_sdk_s3::Client::new(&aws).create_bucket().bucket(BUCKET).send().await;
+        let kms = aws_sdk_kms::Client::new(&aws);
+        let key = kms.create_key().send().await.unwrap().key_metadata.unwrap().key_id;
+        let _ = kms.create_alias().alias_name(forkrail_common::install::ENV_KEY_ALIAS).target_key_id(&key).send().await;
+        for role in ["forkrail-worker", "forkrail-app"] {
+            let _ = aws_sdk_iam::Client::new(&aws).create_role().role_name(role).assume_role_policy_document("{}").send().await;
+        }
+        let functions = aws_sdk_lambda::Client::new(&aws);
+        let ctx = Ctx::connect(aws, "us-east-1", Some(BUCKET)).await.unwrap();
+        let project = format!("ca-{}", forkrail_common::random_hex(3));
+        let function = forkrail_common::install::function_name(&project);
+        let mut file = serde_json::to_value(crate::deploy::new_project(&project)).unwrap();
+        file["deployments"] = json!([]);
+        ctx.store.put_bytes(&state::project_key(&project), serde_json::to_vec(&file).unwrap(), "application/json").await.unwrap();
+
+        // A deployment built, its output where the builder leaves it.
+        let built = async |id: &str| {
+            let tmp = TempDir::new("cancel-e2e").unwrap();
+            let zip = |path: &Path, name: &str, bytes: &[u8]| {
+                let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                std::io::Write::write_all(&mut zip, bytes).unwrap();
+                zip.finish().unwrap();
+            };
+            let package = tmp.path().join(crate::build::PACKAGE_FILE);
+            zip(&package, "app/server.js", format!("// {id}").as_bytes());
+            let bytes = std::fs::read(&package).unwrap();
+            let sha256 = forkrail_common::hex(&Sha256::digest(&bytes));
+            let now = now_rfc3339();
+            let build = json!({
+                "format": crate::build::FORMAT, "id": id, "project": project, "target": "preview", "built": now, "language": "node",
+                "runtime": "nodejs24.x", "entry": "server.js", "source_sha256": sha256, "source_files": 1,
+                "package": {"sha256": sha256, "zipped": bytes.len(), "unzipped": 10, "entries": 1},
+            });
+            let out = tmp.path().join(OUTPUT_FILE);
+            let mut whole = zip::ZipWriter::new(std::fs::File::create(&out).unwrap());
+            for (name, bytes) in [(crate::build::BUILD_FILE, serde_json::to_vec(&build).unwrap()), (crate::build::PACKAGE_FILE, bytes)] {
+                whole.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                std::io::Write::write_all(&mut whole, &bytes).unwrap();
+            }
+            whole.finish().unwrap();
+            ctx.store.upload(&build_key(&project, id, OUTPUT_FILE), &out).await.unwrap();
+            let record = json!({
+                "id": id, "project": project, "target": "preview", "created": now, "building_at": now, "status": "building",
+                "builder": BUILDER_FUNCTION, "log": {"key_sha256": forkrail_common::hex(&Sha256::digest(b"the key"))},
+            });
+            ctx.store.put_bytes(&state::deployment_key(id), serde_json::to_vec(&record).unwrap(), "application/json").await.unwrap();
+            let dest = Destination::read(&ctx, &project, Target::Preview, None).await.unwrap();
+            let order = Order { request: BuildSource::Project(dest.request(id)), publish: PublishOptions::default(), no_cache: false };
+            ctx.store.put_bytes(&build_key(&project, id, ORDER_FILE), serde_json::to_vec(&order).unwrap(), "application/json").await.unwrap();
+            sha256
+        };
+        let run = |id: &str| Run { id: id.into(), project: project.clone(), key: "the key".into(), sent_ms: now_ms(), builder: Some(BUILDER_FUNCTION.into()), ended_ms: None };
+        let outcome: Outcome = serde_json::from_value(json!({"ending": "built", "lines": 7, "bytes": 70})).unwrap();
+        let versions = async || {
+            let got = functions.list_versions_by_function().function_name(&function).send().await.unwrap();
+            got.versions().iter().filter(|v| v.version() != Some("$LATEST")).map(|v| v.description().unwrap_or("").to_owned()).collect::<Vec<_>>()
+        };
+        let record = async |id: &str| deploy::record(&ctx, id).await.unwrap();
+        let left = async |id: &str| ctx.store.bucket_list(&format!("builds/{project}/{id}/")).await.unwrap().len();
+
+        // One that nobody cancels is published.
+        let first = format!("{project}-aaaa1111");
+        built(&first).await;
+        let done = end(&ctx, &run(&first), Ok(outcome.clone()), "one").await.unwrap();
+        assert!(done.starts_with("published "), "{done}");
+        assert_eq!((record(&first).await.status, versions().await), (Status::Ready, vec![format!("forkrail deployment {first}")]));
+
+        // Canceled just before it publishes: nothing is uploaded, no version is made.
+        let second = format!("{project}-bbbb2222");
+        let package = built(&second).await;
+        let before = record(&second).await;
+        cancel(&ctx, &second).await.unwrap();
+        assert_eq!(publish_built(&ctx, &run(&second), &before, &outcome).await.unwrap(), Ending::Canceled);
+        let rec = record(&second).await;
+        assert_eq!((rec.status, rec.error.is_none(), versions().await.len()), (Status::Canceled, true, 1));
+        assert!(!ctx.store.exists(&format!("packages/{project}/{package}.zip")).await.unwrap());
+
+        // Canceled while Lambda makes its version: the version goes again.
+        let third = format!("{project}-cccc3333");
+        built(&third).await;
+        let code = async || functions.get_function_configuration().function_name(&function).send().await.unwrap().code_sha256.unwrap();
+        let was = code().await;
+        let stop = async {
+            while code().await == was {}
+            cancel(&ctx, &third).await.unwrap();
+        };
+        let third_run = run(&third);
+        let (done, ()) = tokio::join!(end(&ctx, &third_run, Ok(outcome.clone()), "one"), stop);
+        let done = done.unwrap();
+        assert!(done.starts_with("built, but canceled while it published "), "{done}");
+        assert_eq!((record(&third).await.status, versions().await, left(&third).await), (Status::Canceled, vec![format!("forkrail deployment {first}")], 0));
+        let routes = ctx.store.get_value::<forkrail_common::routes::Routes>(state::ROUTES_KEY).await.unwrap().unwrap();
+        assert!(routes.deployments.contains_key(&first) && !routes.deployments.contains_key(&second) && !routes.deployments.contains_key(&third));
     }
 
     #[test]

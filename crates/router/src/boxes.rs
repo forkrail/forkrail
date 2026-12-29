@@ -663,6 +663,7 @@ impl Boxes {
                 self.end(slot, number, false, NO_MEMORY).await;
             }
             let all_out = idle.iter().all(|(.., out)| *out);
+            MEMORY_IS_SHORT.store(short && all_out, Ordering::Relaxed);
             let (mut moved, mut ended) = (0, 0);
             for (unused, slot, number, out) in idle {
                 if unused >= self.settings.stop_after {
@@ -887,6 +888,13 @@ const APPS_PRESSURE: &str = "/sys/fs/cgroup/forkrail.slice/forkrail-apps.slice/m
 /// Where the kernel keeps the group of box `slot`.
 fn group(slot: u16) -> String {
     format!("/sys/fs/cgroup/forkrail.slice/forkrail-apps.slice/forkrail-box-{slot}.service")
+}
+
+/// The server's memory is as good as full, with everything asleep that can be.
+static MEMORY_IS_SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn memory_is_short() -> bool {
+    MEMORY_IS_SHORT.load(Ordering::Relaxed)
 }
 
 /// What the server has left.

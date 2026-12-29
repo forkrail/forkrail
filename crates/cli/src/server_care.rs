@@ -512,6 +512,35 @@ fn own_settings(about: &Value) -> Result<()> {
     Ok(())
 }
 
+/// `forkrail server connect CODE` (`crates/server/src/cloud.rs`).
+pub async fn connect(ctx: &Ctx, code: &str) -> Result<()> {
+    eprintln!("Connecting this server to Forkrail Cloud (up to two minutes)...");
+    let answer = ask(ctx, json!({"op": "cloud_connect", "code": code})).await?;
+    let (server, team) = (answer["server"].as_str().unwrap_or_default(), answer["team"].as_str().unwrap_or_default());
+    // The installer's page reads it too.
+    if std::env::var_os("FORKRAIL_MARKS").is_some() {
+        println!("::cloud {} {server}", if answer["ready"] == true { "ready" } else { "waiting" });
+    }
+    if answer["ready"] == true {
+        println!("Connected to {team} on Forkrail Cloud, as {server}. Choose there which projects run on this server.");
+        return Ok(());
+    }
+    let why = answer["why"].as_str().unwrap_or("it didn't say why");
+    println!("Connected to {team} on Forkrail Cloud, as {server}, but it can't reach this server yet: {why}");
+    println!("Port 443 has to be open to the internet, here and in your provider's firewall. Cloud looks again by itself.");
+    Ok(())
+}
+
+/// `forkrail server disconnect`.
+pub async fn disconnect(ctx: &Ctx) -> Result<()> {
+    let answer = ask(ctx, json!({"op": "cloud_disconnect"})).await?;
+    println!("This server isn't connected to Forkrail Cloud any more. What's on it stays, and goes on at its own addresses.");
+    if answer["told"] != true {
+        println!("Cloud couldn't be told: remove {} there too, under Servers.", answer["disconnected"].as_str().unwrap_or("the server"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

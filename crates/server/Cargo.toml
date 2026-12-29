@@ -22,7 +22,7 @@ base64 = "0.23.1"
 bytes = "1.12.1"
 flate2 = "1.1.11"
 forkrail-cli = { path = "../cli" }
-forkrail-common = { version = "0.1.0", path = "../common", features = ["boxes", "kept"] }
+forkrail-common = { version = "0.1.0", path = "../common", features = ["boxes", "connected", "kept"] }
 forkrail-control = { path = "../control" }
 forkrail-local = { path = "../local" }
 forkrail-logs = { path = "../logs" }

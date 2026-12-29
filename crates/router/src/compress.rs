@@ -34,8 +34,8 @@
 //!
 //! Brotli at quality 4 with a 256 KiB window. Measured 2026-11-30 on a TanStack Start page (the
 //! dashboard's home, 97,359 bytes as its server rendered it), flushed every 16 KB, on one 2.1 GHz
-//! Xeon core: 10.8% of its size in 0.85 ms (quality 5: 10.0%, 1.2 ms; quality 11, what a build
-//! makes: 9.3%, 86 ms; gzip at level 4: 11.3%, 0.9 ms). It holds 1.3 MB of memory while an answer
+//! Xeon core: 10.8% of its size in 0.85 ms (quality 5: 10.0%, 1.2 ms; quality 11, what builds then
+//! made: 9.3%, 86 ms; gzip at level 4: 11.3%, 0.9 ms). It holds 1.3 MB of memory while an answer
 //! is being compressed (gzip, 0.35 MB): at most `MAX_BROTLI` answers are compressed with Brotli
 //! at once and `MAX_ACTIVE` in all; past those, gzip, then the answer as it is.
 

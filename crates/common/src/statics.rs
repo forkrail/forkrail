@@ -1,7 +1,7 @@
 //! A deployment's static files: what the CLI uploads and the router serves before the function.
 //!
 //! Each file is stored once per region, by content: `static/<sha256>` in the region's bucket, with
-//! `static/<sha256>.br` and `static/<sha256>.gz` beside it when compressing pays. A deployment's
+//! `static/<sha256>.7.br` and `static/<sha256>.gz` beside it when compressing pays. A deployment's
 //! manifest maps URL paths to those files and is stored the same way, at
 //! `static/manifests/<sha256 of the manifest>.json`; the routing table names it by that hash. So
 //! files shared by deployments are uploaded once, and nothing is ever rewritten.
@@ -24,9 +24,16 @@ pub struct StaticFile {
     pub size: u64,
     pub content_type: String,
     pub cache_control: String,
-    /// Sizes of the Brotli and gzip copies, when there are any.
+    /// The size of the Brotli copy a build made at quality 11, `static/<sha256>.br`: builds up to
+    /// December 2026. A copy's size is its quality's, and one that's stored is never sent again, so
+    /// another quality has another name (`br7`): under this one, a manifest would say the new
+    /// copy's size of the old copy, which the router then won't serve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub br: Option<u64>,
+    /// The size of the Brotli copy at quality 7, `static/<sha256>.7.br`: builds since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub br7: Option<u64>,
+    /// The size of the gzip copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gz: Option<u64>,
 }
@@ -53,14 +60,17 @@ impl Encoding {
 impl StaticFile {
     /// The copy's key in a region's bucket.
     pub fn key(&self, encoding: Encoding) -> String {
-        object_key(&self.sha256, encoding)
+        match encoding {
+            Encoding::Brotli if self.br7.is_some() => brotli7_key(&self.sha256),
+            _ => object_key(&self.sha256, encoding),
+        }
     }
 
     /// The copy's size, if it exists.
     pub fn size_of(&self, encoding: Encoding) -> Option<u64> {
         match encoding {
             Encoding::Identity => Some(self.size),
-            Encoding::Brotli => self.br,
+            Encoding::Brotli => self.br7.or(self.br),
             Encoding::Gzip => self.gz,
         }
     }
@@ -77,7 +87,7 @@ impl StaticFile {
 
     /// Whether it has compressed copies, so its responses vary by `Accept-Encoding`.
     pub fn compressed(&self) -> bool {
-        self.br.is_some() || self.gz.is_some()
+        self.size_of(Encoding::Brotli).is_some() || self.gz.is_some()
     }
 }
 
@@ -87,6 +97,19 @@ pub fn object_key(sha256: &str, encoding: Encoding) -> String {
         Encoding::Brotli => format!("static/{sha256}.br"),
         Encoding::Gzip => format!("static/{sha256}.gz"),
     }
+}
+
+/// The key of a file's Brotli copy at quality 7 (`StaticFile::br7`).
+pub fn brotli7_key(sha256: &str) -> String {
+    format!("static/{sha256}.7.br")
+}
+
+/// The file's hash and the copy's encoding, from a key's last part: `<sha256>`, `<sha256>.br` …
+pub fn copy_of(name: &str) -> (&str, Encoding) {
+    if let Some(name) = name.strip_suffix(".7.br").or_else(|| name.strip_suffix(".br")) {
+        return (name, Encoding::Brotli);
+    }
+    name.strip_suffix(".gz").map_or((name, Encoding::Identity), |name| (name, Encoding::Gzip))
 }
 
 pub fn manifest_key(id: &str) -> String {
@@ -148,7 +171,7 @@ pub fn redirects_key(id: &str) -> String {
 /// The best copy the client takes, by its `Accept-Encoding`: Brotli, then gzip, then the file as
 /// it is. A coding with `q=0` is refused; `*` stands for any coding not named.
 pub fn negotiate(file: &StaticFile, accept_encoding: Option<&str>) -> Encoding {
-    preferred(accept_encoding, file.br.is_some(), file.gz.is_some())
+    preferred(accept_encoding, file.size_of(Encoding::Brotli).is_some(), file.gz.is_some())
 }
 
 /// The best of the codings on offer (Brotli if `br`, gzip if `gz`) that `Accept-Encoding` takes,
@@ -258,6 +281,7 @@ mod tests {
             content_type: "text/css; charset=utf-8".into(),
             cache_control: REVALIDATE.into(),
             br: br.then_some(20),
+            br7: None,
             gz: gz.then_some(25),
         }
     }
@@ -290,6 +314,18 @@ mod tests {
         let f = file(true, true);
         assert_eq!(f.key(Encoding::Brotli), format!("static/{}.br", "ab".repeat(32)));
         assert_ne!(f.etag(Encoding::Identity), f.etag(Encoding::Gzip));
+        // A Brotli copy of another quality has a name of its own, and its own size.
+        let seven = StaticFile { br: None, br7: Some(22), ..f.clone() };
+        assert_eq!((seven.key(Encoding::Brotli), seven.size_of(Encoding::Brotli)), (format!("static/{}.7.br", "ab".repeat(32)), Some(22)));
+        assert_eq!((f.size_of(Encoding::Brotli), negotiate(&seven, Some("br"))), (Some(20), Encoding::Brotli));
+        for encoding in [Encoding::Identity, Encoding::Brotli, Encoding::Gzip] {
+            for file in [&f, &seven] {
+                assert_eq!(copy_of(file.key(encoding).strip_prefix("static/").unwrap()), (file.sha256.as_str(), encoding));
+            }
+        }
+        // A router from before it serves the gzip copy.
+        let text = serde_json::to_value(&seven).unwrap();
+        assert_eq!((text.get("br"), text["br7"].as_u64(), text["gz"].as_u64()), (None, Some(22), Some(25)));
         assert!(valid_manifest_id(&"0f".repeat(32)) && !valid_manifest_id("0f") && !valid_manifest_id(&"0F".repeat(32)));
         assert_eq!(content_type("a/b.WOFF2"), "font/woff2");
         assert!(compressible(content_type("x.js")) && !compressible(content_type("x.png")));

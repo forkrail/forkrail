@@ -226,6 +226,8 @@ pub struct Registry {
     shield: watch::Sender<Arc<crate::shield::Policy>>,
     /// The table's purges of the response cache, by project (`cache/tags.rs`).
     purges: watch::Sender<Arc<BTreeMap<String, Vec<forkrail_common::purge::Purge>>>>,
+    /// Forkrail Cloud, where the table connects this server to it (`connected.rs`).
+    pub cloud: crate::connected::Cloud,
 }
 
 /// What a daemon's pool is made from: with another one of these it's another program.
@@ -314,6 +316,7 @@ impl Registry {
             firewalls: watch::channel(crate::firewall::Refs::default()).0,
             shield: watch::channel(Arc::default()).0,
             purges: watch::channel(Arc::default()).0,
+            cloud: Default::default(),
         })
     }
 
@@ -369,6 +372,11 @@ impl Registry {
             return Some((deployment.project.clone(), deployment.target.clone().unwrap_or_default()));
         }
         inner.routes.domain(host).map(|(_, d)| (d.project.clone(), String::new()))
+    }
+
+    /// Whether `project`'s production here is Forkrail Cloud's (`ProjectRouting::from_cloud`).
+    pub fn from_cloud(&self, project: &str) -> bool {
+        self.inner.lock().unwrap().routes.projects.get(project).is_some_and(|p| p.from_cloud)
     }
 
     /// The custom domains in the current table, updated with it.
@@ -1062,6 +1070,7 @@ impl Registry {
             changed
         });
         self.shield.send_replace(Arc::new(crate::shield::Policy::from_routes(&routes)));
+        self.cloud.set(routes.connected.as_ref());
         let purges: BTreeMap<String, Vec<forkrail_common::purge::Purge>> =
             routes.projects.iter().filter(|(_, r)| !r.purges.is_empty()).map(|(p, r)| (p.clone(), r.purges.clone())).collect();
         self.purges.send_if_modified(|current| {

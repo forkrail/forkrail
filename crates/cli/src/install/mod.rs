@@ -126,13 +126,15 @@ pub struct Options {
     /// makes one), uploaded from here. Without it, the account copies the published release for
     /// this CLI's version itself. For a server, a release's file.
     pub release: Option<PathBuf>,
+    /// For a server: a code from Forkrail Cloud, which it's connected to afterwards.
+    pub cloud: Option<String>,
 }
 
 impl Options {
     /// Where it goes, by what else was said: some of it is only for AWS, and so was all of it once.
     fn said(&self) -> Option<Place> {
         let aws = self.yes || self.email.is_some() || self.region.is_some() || self.profile.is_some() || self.release.as_ref().is_some_and(|r| r.is_dir());
-        self.place.or(aws.then_some(Place::Aws))
+        self.place.or(aws.then_some(Place::Aws)).or(self.cloud.as_ref().map(|_| Place::Server))
     }
 }
 
@@ -326,7 +328,7 @@ fn on_a_server(options: &Options, server: String) -> Result<server_install::Opti
         }
         given => given.clone(),
     };
-    Ok(server_install::Options { server, domain, check_only: options.check_only, release: options.release.clone(), for_move: false })
+    Ok(server_install::Options { server, domain, check_only: options.check_only, release: options.release.clone(), for_move: false, cloud: options.cloud.clone() })
 }
 
 /// Ask in the terminal where forkrail goes. None is this very machine.
@@ -362,7 +364,7 @@ async fn on_page(options: Options, page: &page::Page) -> Result<()> {
             let work = async {
                 match picked {
                     Place::Aws => on_aws(options.clone(), Some(page)).await,
-                    Place::Server => server_setup::on_page(page, server_setup::Options { domain: options.domain.clone(), release: options.release.clone() }).await,
+                    Place::Server => server_setup::on_page(page, server_setup::Options { domain: options.domain.clone(), release: options.release.clone(), cloud: options.cloud.clone() }).await,
                 }
             };
             tokio::select! {

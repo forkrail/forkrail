@@ -339,6 +339,55 @@ and the other projects are asked right after: it says if one of them doesn't ans
 
 Both servers need the same type of processor, and the new one twice the room of what's on the old one.
 
+## Connect it to Forkrail Cloud
+
+Forkrail Cloud can stand in front of a server of yours. Your visitors then reach the place of Cloud's
+that's nearest to them, which sends them on to your server, and when that's full or down, the copy of the
+project on Cloud answers them. It's optional, and a server that isn't connected never speaks to Cloud.
+
+In Forkrail Cloud, open **Settings → Servers** and add a server (Cloud opens this step by step, so your team
+may not have the page yet). It gives you a command, which works once and within the hour:
+
+```sh
+curl -fsSL https://forkrail.com/server | sudo FORKRAIL_CLOUD=CODE sh   # a new server
+sudo forkrail server connect CODE                                      # one that runs Forkrail already
+forkrail install server --cloud CODE                                   # from your computer, over SSH
+sudo forkrail server disconnect                                        # and back
+```
+
+Then choose in a project's settings on Cloud, under **Server**, that its production runs here.
+
+- **What's here stays.** Apps you deployed to the server yourself go on at their own addresses, and Cloud
+  sees nothing of them. If one has the name of a Cloud project, an owner of the team is asked before the
+  Cloud project takes its place. It then has everything the app had here: its env vars, its database and
+  its disk.
+- **Visitors come through Cloud**, past the project's firewall and protection there. At the server's own
+  address, a project that Cloud put here asks for a sign-in to the server's dashboard, so nobody gets
+  around them. The project's protection settings here change that. A project that took the place of an app
+  of yours stays open at that app's address, past Cloud's firewall: turn on protection for it here if it
+  shouldn't.
+- **Port 443 must be open** to the internet, here and in your provider's firewall. The server opens the
+  live link to Cloud itself.
+- **Each new version is built here**, from the source and the env vars that Cloud sends. The version
+  before serves until it's ready. Previews are built and served on Cloud.
+- **A visitor stays where they are.** Who has been here before comes back here for as long as the server
+  answers, so sign-ins and carts don't break; only new visitors go to the copy when it's full.
+- **An order is never run twice.** If the server goes away while it works on something that changes data,
+  the visitor gets an error, as Cloud can't know whether it went through. Pages are loaded from the copy.
+- **Files and databases on the server aren't on the copy.** An app that needs them there should keep them
+  in a database or a file store that both reach, or have its copy turned off in the project's settings.
+- **Scheduled jobs run here**, and not while the server is down.
+- A page that's kept for a while and renewed (ISR) is renewed here and on the copy separately.
+
+Neither side keeps a password of the other. The server makes its keys itself and sends Cloud the public
+halves. Every request from Cloud is signed, for this server alone and for a few minutes, and the server
+serves nothing at Cloud's address without it. `sudo forkrail server disconnect` ends all of it at once.
+
+Connected, Cloud can build and run code on the server: what your team deploys to the projects it put
+there. It runs as every app here does, in its own box. Cloud can't read your other projects or change the
+server's settings, but one that a Cloud project takes the place of is open to that project's code. If the
+server has something that your team at Cloud must never reach, connect another server.
+
 ## Is all well?
 
 ```bash

@@ -35,6 +35,8 @@ pub struct Options {
     pub release: Option<PathBuf>,
     /// For a server that another one's apps move to (server_move.rs): nothing to open there yet.
     pub for_move: bool,
+    /// A code from Forkrail Cloud, which the server is connected to afterwards.
+    pub cloud: Option<String>,
 }
 
 /// Whether `server` is a name for `ssh` and nothing else: it's an argument of its own there, and
@@ -192,6 +194,7 @@ pub(crate) fn script(o: &Options, folder: &str, told: impl Fn(&str) -> Option<St
     if o.for_move {
         vars.push("FORKRAIL_FOR_MOVE=1".to_owned());
     }
+    vars.extend(o.cloud.as_ref().filter(|_| !o.check_only).map(|code| format!("FORKRAIL_CLOUD={code}")));
     let vars: Vec<String> = vars.iter().map(|v| word(v)).collect();
     format!("env {} sh {}", vars.join(" "), word(&format!("{folder}/install.sh")))
 }
@@ -203,6 +206,11 @@ fn command(o: &Options, folder: &str, told: impl Fn(&str) -> Option<String>) -> 
     format!("if [ \"$(id -u)\" = 0 ]; then {run}; else sudo {run}; fi; ended=$?; rm -rf {}; exit $ended", word(folder))
 }
 
+/// Whether `code` can be one of Forkrail Cloud's for a server: which one, and its secret.
+pub fn whole_code(code: &str) -> bool {
+    code.split_once('-').is_some_and(|(server, secret)| server.starts_with("srv") && secret.len() >= 32 && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
 /// Whether what was asked for makes sense, before anybody goes anywhere.
 fn sensible(o: &Options) -> Result<()> {
     if let Some(domain) = o.domain.as_deref().filter(|d| !valid_domain(d) && *d != NO_DOMAIN) {
@@ -210,6 +218,9 @@ fn sensible(o: &Options) -> Result<()> {
     }
     if let Some(release) = o.release.as_deref().filter(|r| !r.is_file()) {
         bail!("{} isn't a release's file (forkrail-server-linux-….tar.gz)", release.display());
+    }
+    if o.cloud.as_deref().is_some_and(|code| !whole_code(code)) {
+        bail!("that isn't a whole code: copy the command from Forkrail Cloud again");
     }
     Ok(())
 }
@@ -382,15 +393,19 @@ mod tests {
 
     #[test]
     fn what_runs_there_says_the_version_and_only_what_was_asked() {
-        let mut o = Options { server: "a".into(), domain: None, check_only: true, release: Some("/x".into()), for_move: false };
+        let mut o = Options { server: "a".into(), domain: None, check_only: true, release: Some("/x".into()), for_move: false, cloud: Some(format!("srv0123456789abcdef-{}", "ab".repeat(20))) };
         let checks = command(&o, "/var/tmp/forkrail-ssh.abc", |_| None);
-        assert!(checks.contains(&format!("'FORKRAIL_VERSION={}'", download::version())) && checks.contains("'FORKRAIL_CHECK=1'") && !checks.contains("RELEASE"));
+        assert!(checks.contains(&format!("'FORKRAIL_VERSION={}'", download::version())) && checks.contains("'FORKRAIL_CHECK=1'") && !checks.contains("RELEASE") && !checks.contains("CLOUD"));
         assert!(!checks.contains("BASE_DOMAIN"), "the server keeps its own");
         o.check_only = false;
         o.domain = Some("apps.example.com".into());
         let whole = command(&o, "/var/tmp/forkrail-ssh.abc", |name| (name == "FORKRAIL_ADDRESS").then(|| "203.0.113.7".to_owned()));
         assert!(whole.contains("'FORKRAIL_ADDRESS=203.0.113.7'") && !whole.contains("STAGING"), "{whole}");
         assert!(whole.contains("'FORKRAIL_BASE_DOMAIN=apps.example.com'") && whole.contains("'FORKRAIL_SERVER_RELEASE=/var/tmp/forkrail-ssh.abc/release.tar.gz'"));
+        assert!(whole.contains("'FORKRAIL_CLOUD=srv0123456789abcdef-abab") && sensible(&Options { release: None, ..o }).is_ok());
+        for code in ["", "srv0123456789abcdef", "srv0123456789abcdef-ab", "srv0123456789abcdef-$(reboot)$(reboot)$(reboot)$(reboot)"] {
+            assert!(!whole_code(code), "{code}");
+        }
         assert_eq!(word("a'b"), r"'a'\''b'");
     }
 }

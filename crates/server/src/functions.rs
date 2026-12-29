@@ -81,6 +81,9 @@ impl Functions for Own {
                         // Control's alone: it has seen who may make a database, or delete one.
                         Some(op) if op.starts_with("postgres_") && part == Part::Control => postgres.answer(&request).await,
                         Some("builds" | "builds_at_once") => builds.say(&request).await,
+                        // Connecting is root's, through control; what Cloud asks for comes by the dashboard, which knows it.
+                        Some("cloud_status" | "cloud_put" | "cloud_look" | "cloud_leave") => crate::cloud::answer(ctx, &request).await,
+                        Some("cloud_connect" | "cloud_disconnect") if part == Part::Control => crate::cloud::answer(ctx, &request).await,
                         _ => backups.answer(&request).await,
                     };
                     // What it says is for whoever asked, as control's answers are.

@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use crate::state::s3_error;
 use aws_sdk_s3::primitives::ByteStream;
 use forkrail_common::statics::{
-    Encoding, IMMUTABLE, Manifest, REVALIDATE, StaticFile, compressible, content_type, manifest_key, object_key, redirects_key, rules_key,
+    Encoding, IMMUTABLE, Manifest, REVALIDATE, StaticFile, brotli7_key, compressible, content_type, copy_of, manifest_key, object_key, redirects_key, rules_key,
 };
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
@@ -156,14 +156,14 @@ pub fn prepare_with(public: &Path, out: &Path, project_root: bool, hashed: &[&st
         let kind = overrides.types.get(&rel).cloned().unwrap_or_else(|| content_type(&rel).to_owned());
         let size = data.len() as u64;
         bytes += size;
-        let (mut br, mut gz) = (None, None);
+        let (mut br7, mut gz) = (None, None);
         if compressible(&kind) && size >= MIN_COMPRESS {
             let brotli = compress_brotli(&data)?;
             let gzip = compress_gzip(&data)?;
             if (brotli.len() as u64) * 100 <= size * KEEP_IF_UNDER_PCT {
-                br = Some(brotli.len() as u64);
-                if seen.insert(object_key(&sha256, Encoding::Brotli)) {
-                    write(&object_key(&sha256, Encoding::Brotli), &brotli)?;
+                br7 = Some(brotli.len() as u64);
+                if seen.insert(brotli7_key(&sha256)) {
+                    write(&brotli7_key(&sha256), &brotli)?;
                 }
             }
             if (gzip.len() as u64) * 100 <= size * KEEP_IF_UNDER_PCT {
@@ -178,7 +178,7 @@ pub fn prepare_with(public: &Path, out: &Path, project_root: bool, hashed: &[&st
         }
         let hashed_here = hashed.iter().any(|h| url.starts_with(h)) && !overrides.revalidated.iter().any(|r| url.starts_with(r.as_str()));
         let cache_control = if hashed_here { IMMUTABLE } else { REVALIDATE };
-        manifest.files.insert(url, StaticFile { sha256, size, content_type: kind, cache_control: cache_control.to_owned(), br, gz });
+        manifest.files.insert(url, StaticFile { sha256, size, content_type: kind, cache_control: cache_control.to_owned(), br: None, br7, gz });
     }
     if manifest.files.is_empty() {
         return Ok(None);
@@ -218,11 +218,7 @@ pub fn content_id(id: &str) -> bool {
 pub fn check_content(key: &str, path: &Path, size: Option<u64>) -> Result<()> {
     use std::io::Read;
     let name = key.rsplit('/').next().unwrap_or(key);
-    let (name, encoding) = match (name.strip_suffix(".br"), name.strip_suffix(".gz")) {
-        (Some(name), _) => (name, Encoding::Brotli),
-        (_, Some(name)) => (name, Encoding::Gzip),
-        _ => (name, Encoding::Identity),
-    };
+    let (name, encoding) = copy_of(name);
     let id = name.strip_suffix(".json").unwrap_or(name);
     if !content_id(id) {
         bail!("{key} isn't named by its content");
@@ -273,8 +269,11 @@ fn read_manifest(out: &Path, id: &str) -> Result<Manifest> {
 fn compress_brotli(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     {
-        // Quality 11 is slow, but runs once per file and the copy is served for good.
-        let mut writer = brotli::CompressorWriter::new(&mut out, 64 << 10, 11, 22);
+        // Every build compresses every file again, in the project's build minutes: quality 11 took
+        // a site of 68 MB nearly two minutes each time. 7 is some 30 times faster and its copies a
+        // tenth larger (10 MB of scripts, pages and styles: 0.4 s to 19.0%; 11: 13.9 s to 17.0%).
+        // Another quality needs another key (`StaticFile::br7`), as would other sizes for gzip.
+        let mut writer = brotli::CompressorWriter::new(&mut out, 64 << 10, 7, 22);
         writer.write_all(data)?;
     }
     Ok(out)
@@ -500,7 +499,7 @@ mod tests {
         let p = prepare(&dir, &out, false, &["/assets/"], None).unwrap().unwrap();
         let manifest = read_manifest(&out, &p.id).unwrap();
         let css_file = &manifest.files["/assets/app-1a2b.css"];
-        assert!(css_file.br.is_some() && css_file.gz.is_some());
+        assert!(css_file.br7.is_some() && css_file.br.is_none() && css_file.gz.is_some());
         assert_eq!(css_file.cache_control, IMMUTABLE);
         assert_eq!(manifest.files["/copy.css"].cache_control, REVALIDATE);
         // A prefix inside a hashed folder that's revalidated instead (Next's service workers).
