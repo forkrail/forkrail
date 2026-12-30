@@ -126,6 +126,9 @@ pub struct Order {
     /// Build without the project's build cache, and write a new one: Vercel's `--force`.
     #[serde(default)]
     pub no_cache: bool,
+    /// What's published was built elsewhere, under its deployment's id there (`Built`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
 }
 
 /// Publishing's flags, from the deploy that asked for the build.
@@ -464,6 +467,7 @@ pub async fn watch(ctx: &Ctx, started: &Started, progress: &Progress, production
 }
 
 /// A remote build to start.
+#[derive(Clone)]
 pub struct Start {
     pub project: String,
     pub target: Target,
@@ -557,10 +561,13 @@ impl Reserved {
 /// while GitHub's archive of the commit is fetched (connect.rs). `launch` sends its build; `abandon`
 /// or `forget` end it if that never happens.
 pub async fn reserve(ctx: &Ctx, r: Reserve) -> Result<Reserved> {
+    // Chosen first, so the build knows its URL.
+    reserve_as(ctx, r, forkrail_common::random_hex(4)).await
+}
+
+async fn reserve_as(ctx: &Ctx, r: Reserve, id: String) -> Result<Reserved> {
     check_project(&r.project)?;
     let mut dest = Destination::read(ctx, &r.project, r.target, r.git.as_ref()).await?;
-    // Chosen first, so the build knows its URL.
-    let id = forkrail_common::random_hex(4);
     if dest.settings.ports.is_some() {
         // And the ports of its hosts, on a server that has no domain for them.
         let base = &dest.settings.base_domain;
@@ -625,13 +632,121 @@ pub async fn launch(ctx: &Ctx, r: &Reserved, s: Start) -> Result<Launched> {
     request.previous_sha = s.previous_sha.clone();
     let function = rec.builder.clone().unwrap_or_else(|| BUILDER_FUNCTION.to_owned());
     let request = s.upload.with_request(request);
-    if let Err(e) = send(ctx, &r.dest, &function, id, &r.key, &source_key, Order { request, publish: s.publish, no_cache: s.no_cache }).await {
+    if let Err(e) = send(ctx, &r.dest, &function, id, &r.key, &source_key, Order { request, publish: s.publish, no_cache: s.no_cache, elsewhere: false }).await {
         abandon(ctx, r, &format!("the build couldn't be sent to the builder: {e:#}")).await;
         return Err(e.context(format!("starting deployment {id}'s build")));
     }
     crate::buildcheck::begin(ctx, &s.project, id).await;
     crate::events::deployment(ctx, crate::events::DEPLOYMENT_CREATED, &rec).await;
     Ok(Launched::Sent(r.started()))
+}
+
+/// A project's build that was made elsewhere, as Forkrail Cloud makes one of every version anyway:
+/// a small server hasn't the memory for some. What `forkrail build` wrote, zipped, as a builder
+/// leaves it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Built {
+    /// Where it's fetched from.
+    pub url: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+/// The most such a build may be, zipped.
+const MAX_BUILT_BYTES: u64 = 1 << 30;
+
+/// Record a deployment whose build was made elsewhere, as `id`, its id there: the pages of the two
+/// ask for their files by the same one. Under one of its own if there's a deployment `id` already.
+/// `publish_elsewhere` does the rest.
+pub async fn reserve_built(ctx: &Ctx, s: &Start, id: &str) -> Result<Reserved> {
+    check_project(&s.project)?;
+    refuse_paused(ctx, &s.project).await?;
+    let free = valid_id(id) && ctx.store.get_value::<DeploymentRecord>(&state::deployment_key(id)).await?.is_none();
+    let r = Reserve {
+        project: s.project.clone(),
+        target: s.target,
+        via: s.via,
+        deployer: s.deployer.clone(),
+        git: s.git.clone(),
+        redeploy_of: s.publish.redeploy_of.clone(),
+        upload: Some(s.upload.clone()),
+        github_deployment: s.github_deployment,
+        deploy_hook: None,
+    };
+    reserve_as(ctx, r, if free { id.to_owned() } else { forkrail_common::random_hex(4) }).await
+}
+
+/// Fetch the recorded deployment's build and publish it, as when a builder of this install's own had
+/// made it. Whatever goes wrong is the deployment's failure, and said there.
+pub async fn publish_elsewhere(ctx: &Ctx, r: &Reserved, s: Start, built: &Built) {
+    let id = r.id.as_str();
+    let taken = async {
+        let mut request = r.dest.request(id);
+        request.git = s.git.clone();
+        request.deployer = s.deployer.clone();
+        let env = request.env.clone();
+        let endpoint = track::endpoint_url(r.dest.settings.dashboard.as_deref(), id).map(|url| Endpoint { url, key: r.key.clone() });
+        let report = Report::start(endpoint, Mask::new(&env), Echo::Masked);
+        let order = Order { request: s.upload.with_request(request), publish: s.publish.clone(), no_cache: false, elsewhere: true };
+        let fetched = report::scope(report.clone(), fetch_built(ctx, &s.project, id, &order, built)).await;
+        if let Err(e) = &fetched {
+            report.info(&format!("Error: {e:#}"));
+        }
+        let closed = report.close().await;
+        fetched?;
+        let outcome = Outcome {
+            ending: Ending::Built,
+            error: None,
+            lines: closed.lines.last().map_or(0, |l| l.seq),
+            bytes: closed.bytes,
+            cut: closed.cut,
+            log_kept: false,
+            timings: Timings::default(),
+            out_of_memory: false,
+            cache_used: false,
+        };
+        let run = Run { id: id.to_owned(), project: s.project.clone(), key: r.key.clone(), sent_ms: now_ms(), builder: None, ended_ms: None };
+        Ok::<End, anyhow::Error>(End { run, outcome })
+    };
+    let end = match taken.await {
+        Ok(end) => end,
+        Err(e) => return abandon(ctx, r, &format!("the finished build couldn't be fetched: {e:#}")).await,
+    };
+    if let Ok(rec) = deploy::record(ctx, id).await {
+        crate::events::deployment(ctx, crate::events::DEPLOYMENT_CREATED, &rec).await;
+    }
+    // What it does itself goes on the deployment; the rest is this install's own trouble.
+    if let Err(e) = finished_as_left(ctx, end, now_ms(), &format!("built-{}", forkrail_common::random_hex(8))).await {
+        abandon(ctx, r, &format!("the finished build couldn't be published: {e:#}")).await;
+    }
+}
+
+/// The build in this install's store, beside its order, where a builder would have left it.
+async fn fetch_built(ctx: &Ctx, project: &str, id: &str, order: &Order, built: &Built) -> Result<()> {
+    log(&format!("Forkrail Cloud has built this version already: fetching that build ({:.1} MB)", built.bytes as f64 / 1e6));
+    let started = Instant::now();
+    if built.bytes == 0 || built.bytes > MAX_BUILT_BYTES {
+        bail!("a build of {} bytes: from 1 byte to {} MB", built.bytes, MAX_BUILT_BYTES >> 20);
+    }
+    let kms = ctx.env_key(&ctx.install.home_region).await?;
+    ctx.store.put_sealed(&build_key(project, id, ORDER_FILE), ByteStream::from(serde_json::to_vec(order)?), "application/json", &kms).await?;
+    let tmp = TempDir::new("built")?;
+    let zip = tmp.path().join(OUTPUT_FILE);
+    // The address is for this server's journal alone.
+    let bytes = crate::fetch::Http::new()?.download(&built.url, &[], &zip, built.bytes).await.map_err(|e| {
+        eprintln!("fetching the finished build of {project} {id}: {e:#}");
+        anyhow::anyhow!("it didn't come; the server's journal says why")
+    })?;
+    let sha256 = {
+        let zip = zip.clone();
+        tokio::task::spawn_blocking(move || crate::package::file_sha256(&zip)).await.context("reading the build")??
+    };
+    if bytes != built.bytes || forkrail_common::hex(&sha256) != built.sha256 {
+        bail!("what came isn't the build that was announced");
+    }
+    ctx.store.upload(&build_key(project, id, OUTPUT_FILE), &zip).await?;
+    log(&format!("fetched in {:.1} s", started.elapsed().as_secs_f64()));
+    Ok(())
 }
 
 /// What `launch` came to.
@@ -1268,6 +1383,9 @@ async fn publish_built(ctx: &Ctx, run: &Run, rec: &DeploymentRecord, outcome: &O
         let (from, to) = (zip.clone(), out.clone());
         tokio::task::spawn_blocking(move || unzip(&from, &to)).await.context("unzipping the output")??;
         let mut build = Build::read(&out)?;
+        if order.elsewhere {
+            build.id = run.id.clone();
+        }
         if build.id != run.id || build.project != run.project || build.target != rec.target {
             bail!("the output isn't deployment {}'s build", run.id);
         }
@@ -1615,7 +1733,7 @@ mod tests {
             });
             ctx.store.put_bytes(&state::deployment_key(id), serde_json::to_vec(&record).unwrap(), "application/json").await.unwrap();
             let dest = Destination::read(&ctx, &project, Target::Preview, None).await.unwrap();
-            let order = Order { request: BuildSource::Project(dest.request(id)), publish: PublishOptions::default(), no_cache: false };
+            let order = Order { request: BuildSource::Project(dest.request(id)), publish: PublishOptions::default(), no_cache: false, elsewhere: false };
             ctx.store.put_bytes(&build_key(&project, id, ORDER_FILE), serde_json::to_vec(&order).unwrap(), "application/json").await.unwrap();
             sha256
         };

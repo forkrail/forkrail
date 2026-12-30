@@ -56,7 +56,7 @@ struct Welcome {
     command_keys: Vec<String>,
 }
 
-pub async fn answer(ctx: &Ctx, request: &Value) -> Result<Value> {
+pub async fn answer(ctx: &'static Ctx, request: &Value) -> Result<Value> {
     let connected = ctx.store.get_value::<Routes>(ROUTES_KEY).await?.and_then(|routes| routes.connected);
     match (request["op"].as_str(), connected) {
         (Some("cloud_connect"), connected) => connect(ctx, request["code"].as_str().unwrap_or_default().trim(), connected).await,

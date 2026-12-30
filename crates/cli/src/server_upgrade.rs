@@ -197,7 +197,7 @@ async fn follow(ctx: Option<&Ctx>, mut command: Command, mut run: Run) -> Result
     }
     let ended = child.wait().await?;
     if ended.success() {
-        progress.next(&mut run);
+        progress.finished(&mut run);
         run.state = "done".into();
         if let Some(now) = kept("current") {
             run.to = now;
@@ -240,6 +240,13 @@ impl Progress {
         self.start(run);
     }
 
+    /// All of it is done, also a step that nothing was said about.
+    fn finished(&mut self, run: &mut Run) {
+        while self.step < run.steps.len() {
+            self.next(run);
+        }
+    }
+
     /// Whether `line` says that a step is done.
     fn said(&mut self, run: &mut Run, line: &str) -> bool {
         self.whole &= !line.starts_with(LINK);
@@ -251,7 +258,13 @@ impl Progress {
         }
         let at = run.steps.get(self.step).map(|s| s.id.clone());
         self.undone |= line.starts_with(UNDONE);
-        // The first line of setup.sh's own is the first after the checks and the download.
+        // The first line of setup.sh's own is the first after the checks and the download. That one may be
+        // `RUNS` already, when nothing had to be unpacked.
+        if !self.undone && at.as_deref() == Some("release") && line.starts_with(RUNS) {
+            self.next(run);
+            self.next(run);
+            return true;
+        }
         let done = match at.as_deref() {
             _ if self.undone => false,
             Some("release") => line.starts_with("==> "),
@@ -318,8 +331,20 @@ mod tests {
         assert!(!p.said(&mut run, "    https://203.0.113.7:4747/sign-in#secret"));
         assert!(!p.last.iter().any(|l| l.contains("secret")), "the link isn't the dashboard's to show");
         assert_eq!(states(&run), ["done", "done", "running"]);
-        p.next(&mut run);
+        p.finished(&mut run);
         assert_eq!(states(&run), ["done", "done", "done"]);
+    }
+
+    /// An upgrade that has nothing to unpack: its first line is that Forkrail runs.
+    #[test]
+    fn a_short_one_is_done_with_every_step_too() {
+        let mut run = run(&["release", "server", "dashboard"]);
+        let mut p = Progress { step: 0, since: now_ms(), last: VecDeque::new(), whole: true, undone: false };
+        p.start(&mut run);
+        assert!(p.said(&mut run, "==> Forkrail runs"));
+        assert_eq!(run.steps.iter().map(|s| s.state.as_str()).collect::<Vec<_>>(), ["done", "done", "running"]);
+        p.finished(&mut run);
+        assert!(run.steps.iter().all(|s| s.state == "done" && s.secs.is_some()));
     }
 
     #[test]

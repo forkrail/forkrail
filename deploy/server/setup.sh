@@ -323,6 +323,8 @@ Persistent=true
 WantedBy=timers.target
 U
 mark step services
+# (Said each time, so whoever follows an upgrade sees that the download is behind it.)
+say "starting the services"
 systemctl daemon-reload
 up() {
   systemctl -q is-active "forkrail-$1.service" || return 1

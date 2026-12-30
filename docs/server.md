@@ -368,8 +368,12 @@ Then choose in a project's settings on Cloud, under **Server**, that its product
   shouldn't.
 - **Port 443 must be open** to the internet, here and in your provider's firewall. The server opens the
   live link to Cloud itself. With both an IPv4 and an IPv6 address, it's the IPv4 one that Cloud uses.
-- **Each new version is built here**, from the source and the env vars that Cloud sends. The version
-  before serves until it's ready. Previews are built and served on Cloud.
+- **A new version comes built.** Cloud builds each one anyway, for its copy, and sends the server that
+  build, so a small server needs neither the memory nor the time for it. Two kinds of apps are built here,
+  from the source and the env vars that Cloud sends: those with parts that are compiled for one kind of
+  processor (most Python apps, programs in Go and Rust), and those with env vars of this server's own, such
+  as its database's address. The version before serves until the new one is ready. Previews are built and
+  served on Cloud.
 - **A visitor stays where they are.** Who has been here before comes back here for as long as the server
   answers, so sign-ins and carts don't break; only new visitors go to the copy when it's full.
 - **An order is never run twice.** If the server goes away while it works on something that changes data,

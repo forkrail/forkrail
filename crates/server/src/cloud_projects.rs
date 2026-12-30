@@ -21,10 +21,11 @@ use anyhow::{Context, Result, bail};
 use forkrail_cli::deploy::{self, Ctx, PreviewEnv};
 use forkrail_cli::edge::update_routes;
 use forkrail_cli::project::{self, Change};
-use forkrail_cli::remote::{self, PublishOptions, Start};
+use forkrail_cli::remote::{self, Built, PublishOptions, Start};
 use forkrail_cli::secrets::Secrets;
 use forkrail_cli::source::{Archive, BuildSource};
-use forkrail_cli::state::{self, DeploymentRecord, EnvTarget, GitCommit, Project, ROUTES_KEY, Status, Target, Via};
+use forkrail_cli::state::{self, DeploymentRecord, EnvTarget, Failure, GitCommit, Project, ROUTES_KEY, Status, Target, Via};
+use forkrail_cli::track::{self, LogEnd};
 use forkrail_cli::{env, place, schedules};
 use forkrail_common::protection::{Protection, ProtectionScope};
 use forkrail_common::routes::Routes;
@@ -40,6 +41,8 @@ const VERSIONS: usize = 50;
 
 /// One thing at a time: Cloud may ask again before it has heard.
 static TURN: Mutex<()> = Mutex::const_new(());
+/// The deployments whose finished build is being fetched and published by this very process.
+static FETCHING: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Placed {
@@ -52,6 +55,9 @@ struct One {
     /// Cloud's deployments of it, the newest last, and what each is here.
     #[serde(default)]
     versions: Vec<(String, String)>,
+    /// The last one here whose build came from Cloud finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fetched: Option<String>,
     /// The env vars that came from Cloud.
     #[serde(default)]
     env: BTreeSet<String>,
@@ -87,6 +93,10 @@ struct Put {
     version: String,
     /// Its source, which was sent to this server's store before (`/api/v1/uploads`).
     source: BuildSource<Archive>,
+    /// Its build, finished, when Cloud has one that runs on this server's processor: this server
+    /// then builds nothing, and needs no source.
+    #[serde(default)]
+    built: Option<Built>,
     #[serde(default)]
     git: Option<GitCommit>,
     #[serde(default)]
@@ -118,7 +128,7 @@ struct Settings {
     output_directory: Option<String>,
 }
 
-pub async fn answer(ctx: &Ctx, request: &Value, server: &str) -> Result<Value> {
+pub async fn answer(ctx: &'static Ctx, request: &Value, server: &str) -> Result<Value> {
     match request["op"].as_str() {
         Some("cloud_put") => {
             let _turn = TURN.lock().await;
@@ -168,7 +178,7 @@ fn mark(mut routes: Routes, project: &str, clouds: bool) -> Routes {
 }
 
 /// Where `put` got to: `source` (it has to be sent first), `building`, `failed` (and why) or `ready`.
-async fn put(ctx: &Ctx, p: Put, server: &str) -> Result<Value> {
+async fn put(ctx: &'static Ctx, mut p: Put, server: &str) -> Result<Value> {
     deploy::check_project(&p.project)?;
     if p.project == forkrail_common::install::DASHBOARD_PROJECT {
         bail!("{} is this server's own dashboard: a project of that name can't run here", p.project);
@@ -191,8 +201,18 @@ async fn put(ctx: &Ctx, p: Put, server: &str) -> Result<Value> {
         Some(id) => ctx.store.get_value::<DeploymentRecord>(&state::deployment_key(id)).await?,
         None => None,
     };
-    let to_build = known.as_ref().is_none_or(|r| matches!(r.status_now(), Status::Error | Status::Canceled) && p.again);
-    if to_build && remote::stored_source(ctx, project, &p.source.value().sha256).await?.is_none() {
+    // This server stopped while it fetched that version's finished build: once more.
+    let lost = known.as_ref().filter(|r| r.status.in_progress() && one.fetched.as_ref() == Some(&r.id) && !FETCHING.lock().unwrap().contains(&r.id));
+    if let Some(r) = lost {
+        let why = Failure { step: None, message: "this server was restarted while it fetched the finished build".to_owned() };
+        track::ended(ctx, project, &r.id, Status::Error, Some(why), LogEnd::default()).await?;
+    }
+    let to_build = lost.is_some() || known.as_ref().is_none_or(|r| matches!(r.status_now(), Status::Error | Status::Canceled) && p.again);
+    // Its pages may be made from what this server gave it, a database say, which Cloud's build never saw.
+    if to_build && p.built.is_some() && has_own(&Secrets::new(ctx).values(project, EnvTarget::Production).await?, &p.env, &one.env) {
+        p.built = None;
+    }
+    if to_build && p.built.is_none() && remote::stored_source(ctx, project, &p.source.value().sha256).await?.is_none() {
         return Ok(json!({"state": "source"}));
     }
     if !is_marked {
@@ -218,15 +238,33 @@ async fn put(ctx: &Ctx, p: Put, server: &str) -> Result<Value> {
                 github_deployment: None,
                 previous_sha: None,
             };
-            let started = remote::start(ctx, start).await?;
+            let reserved = match &p.built {
+                Some(_) => Some(remote::reserve_built(ctx, &start, &p.version).await?),
+                None => None,
+            };
+            let id = match &reserved {
+                Some(reserved) => reserved.id.clone(),
+                None => remote::start(ctx, start.clone()).await?.id,
+            };
+            let fetched = reserved.as_ref().map(|r| r.id.clone());
             keep(ctx, project, |one| {
                 one.versions.retain(|(v, _)| *v != p.version);
-                one.versions.push((p.version.clone(), started.id.clone()));
+                one.versions.push((p.version.clone(), id.clone()));
                 let over = one.versions.len().saturating_sub(VERSIONS);
                 one.versions.drain(..over);
+                one.fetched = fetched.clone().or(one.fetched.take());
             })
             .await?;
-            return Ok(json!({"state": "building", "id": started.id}));
+            if let (Some(reserved), Some(built)) = (reserved, p.built) {
+                // Cloud asks again in a while how it went.
+                let id = id.clone();
+                FETCHING.lock().unwrap().insert(id.clone());
+                tokio::spawn(async move {
+                    remote::publish_elsewhere(ctx, &reserved, start, &built).await;
+                    FETCHING.lock().unwrap().remove(&id);
+                });
+            }
+            return Ok(json!({"state": "building", "id": id, "fetched": fetched.is_some()}));
         }
     };
     if record.status == Status::Ready {
@@ -239,7 +277,10 @@ async fn put(ctx: &Ctx, p: Put, server: &str) -> Result<Value> {
         }
         off(ctx, project, &p.off).await?;
     }
-    Ok(standing(&record))
+    let mut standing = standing(&record);
+    // Cloud then knows that its own build was what failed, and has this server make one.
+    standing["fetched"] = json!(one.fetched.as_ref() == Some(&record.id));
+    Ok(standing)
 }
 
 /// `project`'s own address here only for who's signed in to this server's dashboard, unless its owner
@@ -285,6 +326,11 @@ fn env_changes(have: &BTreeMap<String, String>, want: &BTreeMap<String, String>,
     let set = want.iter().filter(|(k, v)| !v.is_empty() && have.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
     let gone = came.iter().filter(|k| have.contains_key(*k) && !want.contains_key(*k)).cloned().collect();
     (set, gone)
+}
+
+/// Whether the project has an env var that's neither in what Cloud wants now nor `came` from there before.
+fn has_own(have: &BTreeMap<String, String>, want: &BTreeMap<String, String>, came: &BTreeSet<String>) -> bool {
+    have.keys().any(|k| !want.contains_key(k) && !came.contains(k) && !deploy::SYSTEM_ENV.contains(&k.as_str()))
 }
 
 async fn settings(ctx: &Ctx, project: &str, s: &Settings) -> Result<()> {
@@ -393,6 +439,9 @@ mod tests {
         let (set, gone) = env_changes(&have, &want, &came);
         assert_eq!(set, vars(&[("NEW_VALUE", "4"), ("ADDED", "5")]));
         assert_eq!(gone, ["OLD"]);
+        // DATABASE_URL is this server's own; without it, everything here is Cloud's.
+        assert!(has_own(&have, &want, &came));
+        assert!(!has_own(&vars(&[("OLD", "1"), ("SAME", "2"), ("ADDED", "6")]), &want, &came));
     }
 
     /// Whatever a project has set at Cloud, the server takes it: a refusal would keep the project from it.
@@ -420,6 +469,12 @@ mod tests {
         assert_eq!((put.settings.memory_mb, put.source.value().files, put.replace), (Some(512), 3, false));
         let put: Put = serde_json::from_value(json!({"project": "shop", "version": "a1b2c3d4", "env": {}, "source": {"root": "apps/web", "workspace": {"sha256": "ab", "files": 3, "bytes": 10}}})).unwrap();
         assert_eq!(put.source.root(), Some("apps/web"));
+        assert!(put.built.is_none());
+        let put: Put = serde_json::from_value(json!({
+            "project": "shop", "version": "a1b2c3d4", "env": {}, "source": {"sha256": "ab", "files": 3, "bytes": 10}, "built": {"url": "https://a.test/b.zip", "sha256": "cd", "bytes": 7, "later": 1},
+        }))
+        .unwrap();
+        assert_eq!(put.built.map(|b| (b.url, b.sha256, b.bytes)), Some(("https://a.test/b.zip".to_owned(), "cd".to_owned(), 7)));
     }
 
     #[test]

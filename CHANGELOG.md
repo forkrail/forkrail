@@ -3,6 +3,18 @@
 What changed in each forkrail release, in plain words. Every release is on
 [GitHub](https://github.com/forkrail/forkrail/releases).
 
+## 0.6.3
+
+- **A connected server gets its apps built.** Forkrail Cloud builds every version anyway, for its copy, and
+  the server now takes that build instead of making its own. A server of 1 or 2 GB can run apps that it
+  hasn't the memory to build, and its other apps keep the processor meanwhile. Apps with parts compiled for
+  one kind of processor (most Python apps, programs in Go and Rust), and those with env vars of the server's
+  own, are built on the server as before.
+- **An upgrade shows its last step as done.** In a server's dashboard, "Your dashboard" went on turning after
+  an upgrade that had finished.
+
+On AWS, and on a server that isn't connected to Cloud, nothing changes.
+
 ## 0.6.2
 
 - **Forkrail Cloud's Logs show what your app prints on your own server.** The lines stay on the server. When
