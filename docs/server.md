@@ -367,7 +367,7 @@ Then choose in a project's settings on Cloud, under **Server**, that its product
   of yours stays open at that app's address, past Cloud's firewall: turn on protection for it here if it
   shouldn't.
 - **Port 443 must be open** to the internet, here and in your provider's firewall. The server opens the
-  live link to Cloud itself.
+  live link to Cloud itself. With both an IPv4 and an IPv6 address, it's the IPv4 one that Cloud uses.
 - **Each new version is built here**, from the source and the env vars that Cloud sends. The version
   before serves until it's ready. Previews are built and served on Cloud.
 - **A visitor stays where they are.** Who has been here before comes back here for as long as the server

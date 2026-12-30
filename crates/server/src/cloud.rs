@@ -10,6 +10,7 @@
 //! Nothing about the server's own domains, apps and people changes, and both ways out are open at any
 //! time: here, whatever Cloud says to it, and there.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -34,6 +35,7 @@ const CLOUD: &str = "https://dashboard.forkrail.com";
 const CLOUD_ENV: &str = "FORKRAIL_CLOUD_URL";
 /// One question to it.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(40);
+const LOOK_FOR_IPV4: Duration = Duration::from_secs(10);
 /// How long Cloud may take to reach the server once it's connected: a name of its own has to be known
 /// to the world first.
 const REACHED_WITHIN: Duration = Duration::from_secs(120);
@@ -65,13 +67,38 @@ pub async fn answer(ctx: &Ctx, request: &Value) -> Result<Value> {
     }
 }
 
+fn cloud() -> String {
+    std::env::var(CLOUD_ENV).ok().filter(|url| !url.is_empty()).unwrap_or_else(|| CLOUD.to_owned())
+}
+
+/// An IPv4 address of `base` that answers, for the one question that has to come from this server's
+/// own: Cloud sends visitors to the address that it's asked from. Every server has an IPv4 one that
+/// the world reaches. An IPv6 one beside it may be another tomorrow, or closed in the provider's firewall.
+async fn by_ipv4(base: &str) -> Option<SocketAddr> {
+    let look = async {
+        let url: hyper::Uri = base.parse().ok()?;
+        let port = url.port_u16().unwrap_or(if url.scheme_str() == Some("http") { 80 } else { 443 });
+        for at in tokio::net::lookup_host((url.host()?, port)).await.ok()?.filter(SocketAddr::is_ipv4) {
+            if tokio::net::TcpStream::connect(at).await.is_ok() {
+                return Some(at);
+            }
+        }
+        None
+    };
+    tokio::time::timeout(LOOK_FOR_IPV4, look).await.ok().flatten()
+}
+
 /// Ask Cloud's API. What it refuses it says why.
 async fn ask(path: &str, headers: &[(&str, &str)], body: Value) -> Result<Value> {
-    let base = std::env::var(CLOUD_ENV).ok().filter(|url| !url.is_empty()).unwrap_or_else(|| CLOUD.to_owned());
+    ask_at(None, path, headers, body).await
+}
+
+async fn ask_at(at: Option<SocketAddr>, path: &str, headers: &[(&str, &str)], body: Value) -> Result<Value> {
+    let base = cloud();
     let url = format!("{}/api/v1/servers/{path}", base.trim_end_matches('/'));
     let headers: Vec<_> = [("content-type", "application/json")].into_iter().chain(headers.iter().copied()).collect();
     let http = Http::new()?;
-    let answered = tokio::time::timeout(ANSWERS_WITHIN, http.exchange(Method::POST, &url, &headers, Some(Bytes::from(body.to_string())))).await;
+    let answered = tokio::time::timeout(ANSWERS_WITHIN, http.exchange_at(at, Method::POST, &url, &headers, Some(Bytes::from(body.to_string())))).await;
     let (status, text) = answered.map_err(|_| anyhow::anyhow!("Forkrail Cloud didn't answer")).and_then(|r| r).with_context(|| format!("asking {base}"))?;
     let answer: Value = serde_json::from_slice(&text).unwrap_or_default();
     match answer["error"].as_str() {
@@ -97,7 +124,7 @@ async fn connect(ctx: &Ctx, code: &str, before: Option<Connected>) -> Result<Val
         "processors": std::thread::available_parallelism().map_or(1, usize::from),
         "memory_mb": memory_mb(),
     });
-    let welcome = ask("connect", &[], json!({"code": code, "key": public, "csr": asks, "machine": machine})).await?;
+    let welcome = ask_at(by_ipv4(&cloud()).await, "connect", &[], json!({"code": code, "key": public, "csr": asks, "machine": machine})).await?;
     let welcome: Welcome = serde_json::from_value(welcome).context("Forkrail Cloud's answer couldn't be read: this server may need a newer Forkrail")?;
     let host = checked(&welcome, server)?;
 

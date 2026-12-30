@@ -154,7 +154,12 @@ impl Change {
     }
 
     pub fn check(&self) -> Result<()> {
-        self.check_place(place::on_server(), place::memory_mb)?;
+        self.check_on(place::on_server(), place::memory_mb)
+    }
+
+    /// `check` for a place that's said: a server with that much memory, or AWS.
+    pub fn check_on(&self, on_server: bool, server_mb: fn() -> u32) -> Result<()> {
+        self.check_place(on_server, server_mb)?;
         self.check_anywhere()
     }
 

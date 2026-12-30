@@ -10,6 +10,8 @@
 //!   once there's a certificate. Hosts the table doesn't have get 404 `DEPLOYMENT_NOT_FOUND`
 //! - `FORKRAIL_REDIRECT_LISTEN`: plain HTTP that answers 308 to the same URL over HTTPS, e.g.
 //!   `0.0.0.0:80`; off by default
+//! - `FORKRAIL_LISTEN_IPV6`: `1` has both of these take visitors at the machine's IPv6 addresses too,
+//!   where it has any
 //! - `FORKRAIL_OWN_LISTEN`: on a server of one's own, where its boxes' connections to its own public
 //!   addresses arrive (`boxes::OWN_PORT`), so an app that calls itself is answered to the last while
 //!   the router stops. Without it they come in among the visitors'
@@ -1436,12 +1438,40 @@ fn edge_end(result: &Result<(), BoxError>) -> String {
 ///
 /// Where the router before this one left its socket (`kept.rs`), it's that one.
 fn shared_listener(addr: &str) -> Result<TcpListener, BoxError> {
-    let addr: SocketAddr = addr.parse().map_err(|e| format!("{addr}: {e}"))?;
+    listener_at(addr.parse().map_err(|e| format!("{addr}: {e}"))?, false)
+}
+
+/// The listeners of a port that's everyone's: `addr`'s own, and with `FORKRAIL_LISTEN_IPV6` one for
+/// the machine's IPv6 addresses. A machine without IPv6 goes on without it.
+fn public_listeners(addr: &str) -> Result<Vec<TcpListener>, BoxError> {
+    let mut listeners = vec![shared_listener(addr)?];
+    if std::env::var("FORKRAIL_LISTEN_IPV6").is_ok_and(|v| v == "1")
+        && let Some(also) = beside(addr.parse()?)
+    {
+        match listener_at(also, true) {
+            Ok(listener) => listeners.push(listener),
+            Err(e) => warn!(error = %e, "nothing is taken at this machine's IPv6 addresses"),
+        }
+    }
+    Ok(listeners)
+}
+
+/// Where IPv6 is listened for beside `addr`: nowhere if it's one address, or has IPv6 already.
+fn beside(addr: SocketAddr) -> Option<SocketAddr> {
+    (addr.is_ipv4() && addr.ip().is_unspecified()).then(|| (std::net::Ipv6Addr::UNSPECIFIED, addr.port()).into())
+}
+
+/// With `only_ipv6`, the port stays free for a listener for IPv4, whose visitors' addresses are then
+/// never written as IPv6 ones.
+fn listener_at(addr: SocketAddr, only_ipv6: bool) -> Result<TcpListener, BoxError> {
     if let Some(socket) = kept::take(addr) {
         socket.set_nonblocking(true)?;
         return Ok(TcpListener::from_std(socket)?);
     }
     let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    if only_ipv6 {
+        socket.set_only_v6(true)?;
+    }
     socket.set_reuse_address(true)?;
     socket.set_reuse_port(true)?;
     socket.set_nonblocking(true)?;
@@ -1953,19 +1983,24 @@ async fn main() -> Result<(), BoxError> {
                 _ = stop.wait_for(|stop| *stop) => return,
             }
             let _ = loaded_tx.send(());
-            match shared_listener(&tls_listen) {
-                Ok(listener) => {
+            match public_listeners(&tls_listen) {
+                Ok(listeners) => {
                     info!(%tls_listen, %base, "HTTPS up");
                     let _ = https_up_tx.send(());
-                    serve(listener, Listener::Tls, proxy, Some(acceptor), stop).await;
+                    let mut all = tokio::task::JoinSet::new();
+                    for listener in listeners {
+                        all.spawn(serve(listener, Listener::Tls, proxy.clone(), Some(acceptor.clone()), stop.clone()));
+                    }
+                    while all.join_next().await.is_some() {}
                 }
                 Err(e) => warn!(%tls_listen, error = %e, "binding the HTTPS listener failed"),
             }
         }));
     }
     if let Some(redirect_listen) = &redirect_listen {
-        let listener = shared_listener(redirect_listen)?;
-        servers.push(tokio::spawn(serve(listener, Listener::Redirect, proxy.clone(), None, stop.clone())));
+        for listener in public_listeners(redirect_listen)? {
+            servers.push(tokio::spawn(serve(listener, Listener::Redirect, proxy.clone(), None, stop.clone())));
+        }
     }
     let listener = shared_listener(&listen)?;
     info!(%listen, %tunnel_listen, %tunnel_addr, tls_listen, redirect_listen, base_domain, default_pool, "router up");
@@ -2090,6 +2125,14 @@ fn sink_config() -> Result<Option<sink::Config>, BoxError> {
 #[cfg(test)]
 mod tests {
     use super::{BoxError, Duration, Infallible, TokioExecutor, TokioIo, auto, edge_end, parse_cap, service_fn};
+
+    #[test]
+    fn a_public_port_is_listened_to_on_ipv6_beside_ipv4() {
+        let beside = |addr: &str| super::beside(addr.parse().unwrap()).map(|a| a.to_string());
+        assert_eq!(beside("0.0.0.0:443").as_deref(), Some("[::]:443"));
+        // One that has IPv6 already, as an owner may have set it, and one address alone.
+        assert_eq!((beside("[::]:443"), beside("203.0.113.7:443"), beside("127.0.0.1:443")), (None, None, None));
+    }
 
     #[test]
     fn clouds_connections_are_offered_http1_alone() {

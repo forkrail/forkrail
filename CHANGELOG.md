@@ -3,6 +3,17 @@
 What changed in each forkrail release, in plain words. Every release is on
 [GitHub](https://github.com/forkrail/forkrail/releases).
 
+## 0.6.1
+
+- **A server with an IPv6 address answers there too.** Forkrail listened on IPv4 alone, so a server that
+  asked Forkrail Cloud from its IPv6 address was shown as connected, but no visitor reached it. Ports 80 and
+  443 are open on both now, and `forkrail server connect` asks from the IPv4 address first.
+- **A project with settings of its own runs on a connected server.** One that had a memory size or a number
+  of requests at once set on Forkrail Cloud was refused by the server, and stayed on Cloud. The server now
+  takes what applies to it and leaves out the rest.
+
+On AWS nothing changes.
+
 ## 0.6.0
 
 - **A server can be connected to Forkrail Cloud.** Cloud then stands in front of the projects you choose:

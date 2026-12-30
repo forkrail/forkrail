@@ -25,7 +25,7 @@ use forkrail_cli::remote::{self, PublishOptions, Start};
 use forkrail_cli::secrets::Secrets;
 use forkrail_cli::source::{Archive, BuildSource};
 use forkrail_cli::state::{self, DeploymentRecord, EnvTarget, GitCommit, Project, ROUTES_KEY, Status, Target, Via};
-use forkrail_cli::{env, schedules};
+use forkrail_cli::{env, place, schedules};
 use forkrail_common::protection::{Protection, ProtectionScope};
 use forkrail_common::routes::Routes;
 use serde::{Deserialize, Serialize};
@@ -112,9 +112,6 @@ struct Put {
 struct Settings {
     memory_mb: Option<u32>,
     max_duration_s: Option<u64>,
-    #[serde(alias = "fluid")]
-    concurrent: Option<bool>,
-    max_inflight: Option<u32>,
     framework: Option<String>,
     build_command: Option<String>,
     install_command: Option<String>,
@@ -291,26 +288,30 @@ fn env_changes(have: &BTreeMap<String, String>, want: &BTreeMap<String, String>,
 }
 
 async fn settings(ctx: &Ctx, project: &str, s: &Settings) -> Result<()> {
+    let change = changes(s, place::memory_mb());
     let p = ctx.store.get_value::<Project>(&state::project_key(project)).await?;
     let same = p.as_ref().is_some_and(|p| {
-        (p.memory_mb, p.max_duration_s, p.concurrent, p.max_inflight) == (s.memory_mb, s.max_duration_s, s.concurrent, s.max_inflight)
+        (Some(p.memory_mb), Some(p.max_duration_s)) == (change.memory_mb, change.max_duration_s)
             && (&p.framework, &p.build_command, &p.install_command, &p.output_directory) == (&s.framework, &s.build_command, &s.install_command, &s.output_directory)
     });
     if same {
         return Ok(());
     }
-    let change = Change {
-        memory_mb: Some(s.memory_mb),
+    project::update(ctx, project, &change, true).await.map(|_| ())
+}
+
+/// A project's settings at Cloud, as far as a server has them: a running app here takes its requests
+/// together, as many as come, and may have the whole server's memory at most.
+fn changes(s: &Settings, server_mb: u32) -> Change {
+    Change {
+        memory_mb: Some(s.memory_mb.map(|mb| mb.min(server_mb))),
         max_duration_s: Some(s.max_duration_s),
-        concurrent: Some(s.concurrent),
-        max_inflight: Some(s.max_inflight),
         framework: Some(s.framework.clone()),
         build_command: Some(s.build_command.clone()),
         install_command: Some(s.install_command.clone()),
         output_directory: Some(s.output_directory.clone()),
         ..Change::default()
-    };
-    project::update(ctx, project, &change, true).await.map(|_| ())
+    }
 }
 
 /// Turn the schedules `off` off, and every other one on.
@@ -392,6 +393,21 @@ mod tests {
         let (set, gone) = env_changes(&have, &want, &came);
         assert_eq!(set, vars(&[("NEW_VALUE", "4"), ("ADDED", "5")]));
         assert_eq!(gone, ["OLD"]);
+    }
+
+    /// Whatever a project has set at Cloud, the server takes it: a refusal would keep the project from it.
+    #[test]
+    fn a_server_takes_every_setting_from_cloud() {
+        let of = |settings: Value| changes(&serde_json::from_value(settings).unwrap(), 3814);
+        let all = json!({
+            "memory_mb": 10_240, "max_duration_s": 900, "concurrent": true, "max_inflight": 50,
+            "framework": "nextjs", "build_command": "npm run build", "install_command": "npm ci", "output_directory": "dist",
+        });
+        let nothing = json!({"memory_mb": null, "max_duration_s": null, "concurrent": null, "max_inflight": null, "framework": null});
+        for settings in [all.clone(), nothing, json!({}), json!({"memory_mb": 128, "fluid": false})] {
+            of(settings.clone()).check_on(true, || 3814).unwrap_or_else(|e| panic!("{settings}: {e:#}"));
+        }
+        assert_eq!((of(all).memory_mb, of(json!({"memory_mb": 512})).memory_mb, of(json!({})).memory_mb), (Some(Some(3814)), Some(Some(512)), Some(None)));
     }
 
     #[test]

@@ -184,7 +184,12 @@ impl Http {
     /// One request, sent once, and whatever it's answered: the status and the body. For an API whose
     /// refusals are worth reading, and whose requests mustn't be repeated unasked.
     pub async fn exchange(&self, method: Method, url: &str, headers: &[(&str, &str)], body: Option<Bytes>) -> Result<(u16, Bytes)> {
-        let response = tokio::time::timeout(REQUEST_TIMEOUT, self.once(method, url, body, headers))
+        self.exchange_at(None, method, url, headers, body).await
+    }
+
+    /// `exchange`, with the machine at `at` whatever address the URL's host has.
+    pub async fn exchange_at(&self, at: Option<SocketAddr>, method: Method, url: &str, headers: &[(&str, &str)], body: Option<Bytes>) -> Result<(u16, Bytes)> {
+        let response = tokio::time::timeout(REQUEST_TIMEOUT, self.once_at(at, method, url, body, headers))
             .await
             .map_err(|_| anyhow::anyhow!("no answer in {} s", REQUEST_TIMEOUT.as_secs()))??;
         let status = response.status().as_u16();

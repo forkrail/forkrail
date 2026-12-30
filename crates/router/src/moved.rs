@@ -22,7 +22,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 
-use crate::{BoxError, shared_listener};
+use crate::{BoxError, public_listeners};
 
 /// Locked while a move copies its last changes.
 pub const MOVING: &str = "/run/forkrail/moving";
@@ -72,9 +72,10 @@ pub async fn instead() -> Result<bool, BoxError> {
     let room = Arc::new(Semaphore::new(AT_ONCE));
     let (stop, stopping) = watch::channel(false);
     for listen in ["FORKRAIL_TLS_LISTEN", "FORKRAIL_REDIRECT_LISTEN"].iter().filter_map(|name| std::env::var(name).ok()) {
-        let listener = shared_listener(&listen)?;
-        let port = listener.local_addr()?.port();
-        tokio::spawn(pass_on(listener, SocketAddr::new(to, port), room.clone(), stopping.clone()));
+        for listener in public_listeners(&listen)? {
+            let port = listener.local_addr()?.port();
+            tokio::spawn(pass_on(listener, SocketAddr::new(to, port), room.clone(), stopping.clone()));
+        }
     }
     // The ports of its own address are the new server's own now: whoever asks here is refused.
     kept::forget_rest(|_| true);
