@@ -620,6 +620,9 @@ async fn answer_request(
     }
     if let Some(visit) = &visit {
         log.via = Some("cloud");
+        if let Some(id) = &visit.request {
+            log.request_id = id.to_string();
+        }
         // Each of its requests comes on a connection of its own, and all visitors' from the same few
         // addresses: one visitor has as many at once as they'd have connections of their own.
         if let Some(client) = visit.client.filter(|_| !visit.own) {

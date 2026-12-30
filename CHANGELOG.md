@@ -3,6 +3,15 @@
 What changed in each forkrail release, in plain words. Every release is on
 [GitHub](https://github.com/forkrail/forkrail/releases).
 
+## 0.6.2
+
+- **Forkrail Cloud's Logs show what your app prints on your own server.** The lines stay on the server. When
+  someone of your team opens a project's logs on Cloud, Cloud asks the server for the lines and outgoing
+  calls of that project and shows them with the request they belong to. Before, they were only in the
+  server's own dashboard. Cloud can ask for the projects it put there and for no others.
+
+On AWS, and on a server that isn't connected to Cloud, nothing changes.
+
 ## 0.6.1
 
 - **A server with an IPv6 address answers there too.** Forkrail listened on IPv4 alone, so a server that

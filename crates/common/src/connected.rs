@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "connected")]
-pub use proofs::{command_pass, link_proof, link_proven, new_key, pass, read_key};
+pub use proofs::{command_pass, link_proof, link_proven, logs_pass, new_key, pass, read_key};
 
 /// Every header that's between Cloud and a server begins with it. None ever comes from a visitor or
 /// goes on to an app.
@@ -34,6 +34,9 @@ pub const MAY_LEAVE: &str = "x-forkrail-cloud-may-leave";
 /// `1`: a visitor who has no state here yet (no cookie, no login), whom Cloud may send elsewhere
 /// before asking.
 pub const NEW: &str = "x-forkrail-cloud-new";
+/// The request's id at Cloud. It has the same one here, so that what the app prints for it is found by
+/// it from there too.
+pub const REQUEST: &str = "x-forkrail-cloud-request";
 
 /// The release that this program is of. It's the CLI's version: the other crates' own stay as they are.
 pub fn release() -> &'static str {
@@ -118,6 +121,11 @@ mod proofs {
         sign(key, "command", server, until)
     }
 
+    /// Cloud's pass for reading the logs of its projects on `server`, and nothing else there.
+    pub fn logs_pass(key: &Ed25519KeyPair, server: &str, until: u64) -> String {
+        sign(key, "logs", server, until)
+    }
+
     impl Connected {
         /// Until when `pass` is good, if it's Cloud's and for this server.
         pub fn passes(&self, pass: &str, now: u64) -> Option<u64> {
@@ -127,6 +135,11 @@ mod proofs {
         /// The same for a `command_pass`.
         pub fn commands(&self, pass: &str, now: u64) -> Option<u64> {
             verify(&self.command_keys, "command", &self.server, pass, now)
+        }
+
+        /// The same for a `logs_pass`.
+        pub fn reads(&self, pass: &str, now: u64) -> Option<u64> {
+            verify(&self.command_keys, "logs", &self.server, pass, now)
         }
     }
 
@@ -192,6 +205,10 @@ mod tests {
         // Nor does either pass stand for the other.
         let command = command_pass(&key, "srv1", now + 60);
         assert_eq!((connected.commands(&command, now), connected.passes(&command, now), connected.commands(&good, now)), (Some(now + 60), None, None));
+        // One for the logs is no command, and a visitor's key makes none.
+        let logs = logs_pass(&key, "srv1", now + 60);
+        assert_eq!((connected.reads(&logs, now), connected.commands(&logs, now), connected.passes(&logs, now), connected.reads(&command, now), connected.reads(&good, now)), (Some(now + 60), None, None, None, None));
+        assert_eq!(Connected { command_keys: vec![], ..connected.clone() }.reads(&logs, now), None);
         // A server that isn't connected takes nobody's word.
         assert_eq!(Connected::default().passes(&good, now), None);
     }

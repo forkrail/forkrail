@@ -383,6 +383,10 @@ Neither side keeps a password of the other. The server makes its keys itself and
 halves. Every request from Cloud is signed, for this server alone and for a few minutes, and the server
 serves nothing at Cloud's address without it. `sudo forkrail server disconnect` ends all of it at once.
 
+What the apps print stays here, in the server's own logs. When someone of your team opens a project's logs
+on Cloud, Cloud asks the server for the lines and outgoing calls of that project and shows them there; it
+doesn't keep them. It can ask that only for the projects it put here.
+
 Connected, Cloud can build and run code on the server: what your team deploys to the projects it put
 there. It runs as every app here does, in its own box. Cloud can't read your other projects or change the
 server's settings, but one that a Cloud project takes the place of is open to that project's code. If the
