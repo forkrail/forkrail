@@ -3,6 +3,14 @@
 What changed in each forkrail release, in plain words. Every release is on
 [GitHub](https://github.com/forkrail/forkrail/releases).
 
+## 0.6.4
+
+- **Forkrail Cloud shows how busy your server is.** Its CPU, memory and disk are next to it there and follow
+  it every two seconds, while someone of your team looks at the page. The server gives out those numbers for
+  the whole machine and nothing else, and its dashboard doesn't have to wake up for it.
+
+On AWS, and on a server that isn't connected to Cloud, nothing changes.
+
 ## 0.6.3
 
 - **A connected server gets its apps built.** Forkrail Cloud builds every version anyway, for its copy, and

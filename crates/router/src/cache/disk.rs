@@ -436,6 +436,11 @@ impl Disk {
 
 /// Free bytes on the filesystem holding `path`, for the user the router runs as.
 fn free_bytes(path: &Path) -> Option<u64> {
+    room(path).map(|(_, free)| free)
+}
+
+/// The size of the filesystem holding `path`, and what's free of it for the user the router runs as.
+pub fn room(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -444,7 +449,7 @@ fn free_bytes(path: &Path) -> Option<u64> {
         return None;
     }
     #[allow(clippy::unnecessary_cast)]
-    Some(stat.f_bavail as u64 * stat.f_frsize as u64)
+    Some((stat.f_blocks as u64 * stat.f_frsize as u64, stat.f_bavail as u64 * stat.f_frsize as u64))
 }
 
 fn scan_dir(root: &Path) -> Vec<(String, Info)> {

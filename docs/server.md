@@ -391,6 +391,10 @@ What the apps print stays here, in the server's own logs. When someone of your t
 on Cloud, Cloud asks the server for the lines and outgoing calls of that project and shows them there; it
 doesn't keep them. It can ask that only for the projects it put here.
 
+While someone of your team looks at this server on Cloud, their browser asks it every two seconds how busy
+it is: how much of its processor, memory and disk is taken, as numbers for the whole server and nothing
+else. Cloud doesn't keep those either.
+
 Connected, Cloud can build and run code on the server: what your team deploys to the projects it put
 there. It runs as every app here does, in its own box. Cloud can't read your other projects or change the
 server's settings, but one that a Cloud project takes the place of is open to that project's code. If the

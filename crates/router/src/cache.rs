@@ -53,7 +53,7 @@ pub mod next;
 pub mod peers;
 pub mod tags;
 
-pub use disk::{Disk, SWEEP_EVERY};
+pub use disk::{Disk, SWEEP_EVERY, room};
 pub use peers::Link;
 pub use tags::{TagMark, TagMarks, Verdict};
 

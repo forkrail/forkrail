@@ -73,7 +73,7 @@ pub struct Cloud {
     changes: watch::Sender<Option<Arc<Connected>>>,
     /// Passes proven lately, and until when each is good: every router of Cloud's shows the same one
     /// for a minute.
-    proven: ArcSwap<Vec<(String, bool, u64)>>,
+    proven: ArcSwap<Vec<(String, For, u64)>>,
     /// How many seconds Cloud's clock is ahead of this server's (`link.rs`).
     pub clock: Arc<AtomicI64>,
     edges: IpSet<()>,
@@ -89,11 +89,23 @@ impl Default for Cloud {
     }
 }
 
+/// What one of Cloud's passes is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum For {
+    Visitor,
+    /// A request of its own to the dashboard, which holds it to what that pass is for.
+    Itself,
+    /// How busy this server is (`load.rs`), which this router says itself.
+    Load,
+}
+
 /// On a request that Cloud sent (its extension): whose it is.
 #[derive(Clone)]
 pub struct Visit {
     /// Cloud's own, for this server's dashboard: no visitor's.
     pub own: bool,
+    /// It may only ask how busy this server is, and gets no further than this router.
+    pub load: bool,
     /// The visitor.
     pub client: Option<SocketAddr>,
     /// What the visitor asked for.
@@ -143,23 +155,23 @@ impl Cloud {
         now.saturating_add_signed(self.clock.load(Ordering::Relaxed))
     }
 
-    /// Whether `pass` is one of Cloud's: a visitor's, or for a request of its own (true), which the
-    /// dashboard holds to what that pass is for.
-    fn proves(&self, pass: &str) -> Option<bool> {
+    /// What `pass` is for, if it's one of Cloud's.
+    fn proves(&self, pass: &str) -> Option<For> {
         let connected = self.now.load_full()?;
         let now = self.unix_now();
         let proven = self.proven.load();
-        if let Some((_, own, _)) = proven.iter().find(|(p, _, until)| p == pass && *until >= now) {
-            return Some(*own);
+        if let Some((_, what, _)) = proven.iter().find(|(p, _, until)| p == pass && *until >= now) {
+            return Some(*what);
         }
-        let (own, until) = match connected.passes(pass, now) {
-            Some(until) => (false, until),
-            None => (true, connected.commands(pass, now).or_else(|| connected.reads(pass, now))?),
+        let (what, until) = match (connected.passes(pass, now), connected.looks(pass, now)) {
+            (Some(until), _) => (For::Visitor, until),
+            (_, Some(until)) => (For::Load, until),
+            _ => (For::Itself, connected.commands(pass, now).or_else(|| connected.reads(pass, now))?),
         };
         let mut kept: Vec<_> = proven.iter().filter(|(.., until)| *until >= now).take(32).cloned().collect();
-        kept.push((pass.to_owned(), own, until));
+        kept.push((pass.to_owned(), what, until));
         self.proven.store(Arc::new(kept));
-        Some(own)
+        Some(what)
     }
 
     /// Whose request `req` is, if Cloud sent it: from here on it's one for the app's own host under
@@ -172,7 +184,8 @@ impl Cloud {
         }
         let all: Vec<(HeaderName, HeaderValue)> = names.into_iter().filter_map(|name| headers.remove(&name).map(|value| (name, value))).collect();
         let said = |name: &str| all.iter().find(|(n, _)| n == name).and_then(|(_, v)| v.to_str().ok());
-        let own = self.proves(said(PASS)?)?;
+        let what = self.proves(said(PASS)?)?;
+        let own = what != For::Visitor;
         let base = base?;
         let app = match own {
             true => DASHBOARD_PROJECT.to_owned(),
@@ -198,6 +211,7 @@ impl Cloud {
         req.extensions_mut().remove::<crate::proxy::Ja4>();
         let visit = Visit {
             own,
+            load: what == For::Load,
             client: said(CLIENT).and_then(|ip| ip.trim().parse::<IpAddr>().ok()).map(|ip| SocketAddr::new(ip, 0)),
             host: host.unwrap_or_default(),
             may_leave: !own && said(MAY_LEAVE) == Some("1"),
@@ -395,7 +409,7 @@ fn next_share(share: f64, load: f64, known: f64, new: f64, refused: f64) -> f64 
 
 #[cfg(test)]
 mod tests {
-    use forkrail_common::connected::{command_pass, logs_pass, new_key, pass, read_key};
+    use forkrail_common::connected::{command_pass, load_pass, logs_pass, new_key, pass, read_key};
 
     use super::*;
 
@@ -467,7 +481,13 @@ mod tests {
         for good in [logs_pass(&key, "srv1", cloud.unix_now() + 100), command_pass(&key, "srv1", cloud.unix_now() + 100)] {
             let visit = cloud.take(&mut request(&[(PASS, &good), (APP, "shop"), (REQUEST, "a721cb3d5bb22091")]), Some("b.test")).unwrap();
             // Only the dashboard's, which reads the pass again.
-            assert!(visit.own && visit.request.is_none() && visit.may_ask(DASHBOARD_PROJECT, false) && !visit.may_ask("shop", true));
+            assert!(visit.own && !visit.load && visit.request.is_none() && visit.may_ask(DASHBOARD_PROJECT, false) && !visit.may_ask("shop", true));
+        }
+        // How busy the server is has a pass of its own. It's asked again and again: the second time it's known.
+        let load = load_pass(&key, "srv1", cloud.unix_now() + 100);
+        for _ in 0..2 {
+            let visit = cloud.take(&mut request(&[(PASS, &load), (APP, "shop"), (MAY_LEAVE, "1")]), Some("b.test")).unwrap();
+            assert!(visit.load && visit.own && !visit.may_leave && !visit.may_ask("shop", true));
         }
         assert!(cloud.take(&mut request(&[(PASS, &logs_pass(&key, "srv2", cloud.unix_now() + 100))]), Some("b.test")).is_none());
     }
@@ -493,7 +513,7 @@ mod tests {
     }
 
     fn visit() -> Visit {
-        Visit { own: false, client: Some("203.0.113.9:0".parse().unwrap()), host: "shop.example.com".into(), may_leave: true, new: true, request: None, pool: Arc::default() }
+        Visit { own: false, load: false, client: Some("203.0.113.9:0".parse().unwrap()), host: "shop.example.com".into(), may_leave: true, new: true, request: None, pool: Arc::default() }
     }
 
     fn page(text: &'static str) -> Response<ResponseBody> {

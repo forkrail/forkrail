@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "connected")]
-pub use proofs::{command_pass, link_proof, link_proven, logs_pass, new_key, pass, read_key};
+pub use proofs::{command_pass, link_proof, link_proven, load_pass, logs_pass, new_key, pass, read_key};
 
 /// Every header that's between Cloud and a server begins with it. None ever comes from a visitor or
 /// goes on to an app.
@@ -51,6 +51,10 @@ pub const REFUSED: &str = "x-forkrail-cloud-refused";
 /// `1`: the app hasn't answered yet. What follows is a line break now and then for as long as that
 /// takes, then one line of JSON (`LateHead`), then the answer's body.
 pub const LATE: &str = "x-forkrail-cloud-late";
+
+/// Where Cloud's page about a server asks how busy it is (`load_pass`), every few seconds while someone
+/// looks at it. The router answers, so that nothing has to wake for it.
+pub const LOAD: &str = "/api/v1/load";
 
 /// How far ahead a pass may be made: one that somebody got hold of is worth nothing soon.
 pub const PASS_FOR_S: u64 = 600;
@@ -126,6 +130,11 @@ mod proofs {
         sign(key, "logs", server, until)
     }
 
+    /// Cloud's pass for how busy `server` is (`LOAD`), and nothing else there.
+    pub fn load_pass(key: &Ed25519KeyPair, server: &str, until: u64) -> String {
+        sign(key, "load", server, until)
+    }
+
     impl Connected {
         /// Until when `pass` is good, if it's Cloud's and for this server.
         pub fn passes(&self, pass: &str, now: u64) -> Option<u64> {
@@ -140,6 +149,11 @@ mod proofs {
         /// The same for a `logs_pass`.
         pub fn reads(&self, pass: &str, now: u64) -> Option<u64> {
             verify(&self.command_keys, "logs", &self.server, pass, now)
+        }
+
+        /// The same for a `load_pass`.
+        pub fn looks(&self, pass: &str, now: u64) -> Option<u64> {
+            verify(&self.command_keys, "load", &self.server, pass, now)
         }
     }
 
@@ -209,6 +223,10 @@ mod tests {
         let logs = logs_pass(&key, "srv1", now + 60);
         assert_eq!((connected.reads(&logs, now), connected.commands(&logs, now), connected.passes(&logs, now), connected.reads(&command, now), connected.reads(&good, now)), (Some(now + 60), None, None, None, None));
         assert_eq!(Connected { command_keys: vec![], ..connected.clone() }.reads(&logs, now), None);
+        // One for how busy the server is opens neither, and is made with Cloud's own key alone.
+        let load = load_pass(&key, "srv1", now + 60);
+        assert_eq!((connected.looks(&load, now), connected.reads(&load, now), connected.commands(&load, now), connected.passes(&load, now), connected.looks(&logs, now), connected.looks(&good, now)), (Some(now + 60), None, None, None, None, None));
+        assert_eq!(Connected { command_keys: vec![], ..connected.clone() }.looks(&load, now), None);
         // A server that isn't connected takes nobody's word.
         assert_eq!(Connected::default().passes(&good, now), None);
     }

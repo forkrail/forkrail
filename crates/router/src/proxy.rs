@@ -398,6 +398,9 @@ pub async fn handle(mut req: Request<Incoming>, proxy: Arc<Proxy>, peer: SocketA
         _ => None,
     };
     if let Some(visit) = visit {
+        if visit.load {
+            return Ok(crate::load::answer(&req).await);
+        }
         // A late answer's body begins before the answer does, which neither of these allows.
         let whole = req.method() == Method::HEAD || req.headers().contains_key(hyper::header::UPGRADE);
         let answer = async move { handle_as(req, proxy, peer, entry).await.unwrap_or_else(|never| match never {}) };
@@ -5454,10 +5457,11 @@ mod tests {
     /// On a server connected to Forkrail Cloud (`connected.rs`).
     #[tokio::test]
     async fn clouds_visitors_reach_the_app_they_asked_for() {
-        use forkrail_common::connected::{self as names, Connected, new_key, pass, read_key};
+        use forkrail_common::connected::{self as names, Connected, load_pass, new_key, pass, read_key};
         let (private, public) = new_key();
+        let (own_key, own_public) = new_key();
         let path = std::env::temp_dir().join(format!("forkrail-connected-{}.json", forkrail_common::random_hex(4)));
-        let mut routes = forkrail_common::routes::Routes { connected: Some(Connected { server: "srv1".into(), keys: vec![public], ..Default::default() }), ..Default::default() };
+        let mut routes = forkrail_common::routes::Routes { connected: Some(Connected { server: "srv1".into(), keys: vec![public], command_keys: vec![own_public], ..Default::default() }), ..Default::default() };
         routes.projects.entry("shop".into()).or_default().from_cloud = true;
         for (project, id) in [("shop", "aaaa1111"), (forkrail_common::install::DASHBOARD_PROJECT, "bbbb2222"), ("billing", "dddd4444")] {
             let deployment = serde_json::json!({"project": project, "function": "f", "qualifier": "1", "max_inflight": 800, "tunnel_token": "t"});
@@ -5524,6 +5528,13 @@ mod tests {
         for app in ["gone", "shop/cccc3333", "billing", forkrail_common::install::DASHBOARD_PROJECT] {
             let (status, headers) = ask(visit(app, true)).await.remove(0);
             assert_eq!((status.as_u16(), header_values(&headers, names::REFUSED).join(",")), (404, "unknown".into()), "{app}");
+        }
+        // Cloud's page asks how busy the server is, and gets no further with that.
+        let load = load_pass(&read_key(&own_key).unwrap(), "srv1", unix_now() + 100);
+        for (path, status) in [(names::LOAD, 200), ("/", 404), ("/api/v1/projects", 404)] {
+            let request = Request::get(path).header(HOST, "s-srv1.forkrail.test").header(names::PASS, &load).header(names::APP, "shop").body(Empty::<Bytes>::new()).unwrap();
+            let (said, headers) = ask(request).await.remove(0);
+            assert_eq!((said.as_u16(), header_values(&headers, "content-type").join(",")), (status, "application/json".into()), "{path}");
         }
         // One visitor has so many requests here at once, and the rest of the world has its own.
         let theirs: Vec<_> = std::iter::from_fn(|| proxy.shield.hold("203.0.113.9".parse().unwrap())).take(100_000).collect();

@@ -936,7 +936,7 @@ fn stalled(pressure: &str) -> Option<f64> {
     pressure.lines().find_map(|l| l.strip_prefix("full avg10=")?.split(' ').next()?.parse().ok())
 }
 
-fn kb(meminfo: &str, name: &str) -> Option<u64> {
+pub fn kb(meminfo: &str, name: &str) -> Option<u64> {
     meminfo.lines().find_map(|l| l.strip_prefix(name)?.trim().strip_suffix("kB")?.trim().parse().ok())
 }
 
