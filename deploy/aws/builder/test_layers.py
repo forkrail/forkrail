@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Tests of layers.py's GCC layer, on a small made-up build image, and its Bun layer:
+"""Tests of layers.py's GCC layer, on a small made-up build image, of its Bun layer, and of its layer
+of everyday commands, on small made-up packages (which needs Python 3.14 or the `zstd` command):
 
   python3 deploy/aws/builder/test_layers.py
 """
 
 import contextlib
+import hashlib
 import io
 import os
+import shutil
 import sqlite3
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -178,6 +182,155 @@ class Bun(unittest.TestCase):
                 f.write("404: Not Found")
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 layers.bun(out, archive, licence)
+
+
+
+def cpio(files):
+    """A cpio archive ("newc") of (name, mode, content), as RPM packages have it. Several names in
+    place of one are hard links of one file: the last has the content."""
+    out = b""
+    for inode, (names, mode, content) in enumerate(files + [("TRAILER!!!", 0, b"")], 1):
+        names = (names,) if isinstance(names, str) else names
+        for name in names:
+            body = content if name == names[-1] else b""
+            name = (name if name == "TRAILER!!!" else f"./{name}").encode() + b"\0"
+            numbers = (inode, mode, 0, 0, len(names), 0, len(body), 0, 0, 0, 0, len(name), 0)
+            for part in (b"070701" + b"".join(b"%08x" % n for n in numbers) + name, body):
+                out += part + bytes(-len(part) % 4)
+    return out
+
+
+def zstd(data):
+    try:
+        from compression import zstd
+    except ImportError:
+        return subprocess.run(["zstd", "-qc"], input=data, stdout=subprocess.PIPE, check=True).stdout
+    return zstd.compress(data)
+
+
+def rpm(path, files):
+    magic = b"\x8e\xad\xe8\x01" + bytes(4)
+    signatures = magic + header("x", ["usr/x"])
+    signatures += bytes(-len(signatures) % 8)
+    with open(path, "wb") as f:
+        f.write(b"\xed\xab\xee\xdb" + bytes(92) + signatures + magic + header("x", ["usr/lib/xy"]) + zstd(cpio(files)))
+
+
+FILE, DIR, LINK = 0o100755, 0o040755, 0o120777
+LICENCE = ("usr/share/licenses/x/COPYING", 0o100644, b"GPL")
+COMMANDS = {
+    "tools": [("usr/bin", DIR, b"")]
+    + [(c, FILE, ELF) for c in layers.COMMANDS_NEEDED if c.startswith("usr/bin/") and c not in ("usr/bin/unzip", "usr/bin/ps")]
+    + [
+        ("usr/bin/ps", 0o104755, ELF + b"ps"),
+        (("usr/bin/unzip", "usr/bin/zipinfo"), FILE, ELF + b"unzip"),
+        ("usr/bin/gtar", LINK, b"tar"),
+        ("usr/share/man/man1/tar.1.gz", 0o100644, b"x"),
+        ("usr/share/licenses/tar/COPYING", 0o100644, b"GPL"),
+        ("etc/tar.conf", 0o100644, b"x"),
+    ],
+    "git-core": [
+        ("usr/bin/git", FILE, ELF + b"git"),
+        ("usr/bin/git-upload-pack", LINK, b"git"),
+        ("usr/libexec/git-core", DIR, b""),
+        ("usr/libexec/git-core/git", LINK, b"../../bin/git"),
+        ("usr/libexec/git-core/git-remote-http", FILE, ELF),
+        ("usr/libexec/git-core/git-remote-https", LINK, b"git-remote-http"),
+        ("usr/share/git-core/templates/info/exclude", 0o100644, b"#"),
+        ("usr/share/licenses/git-core/COPYING", 0o100644, b"GPL"),
+    ],
+    "systemd-libs": [("usr/lib64/libsystemd.so.0", LINK, b"libsystemd.so.0.35.0"), ("usr/lib64/libsystemd.so.0.35.0", FILE, ELF), ("usr/lib64/libnss_resolve.so.2", FILE, ELF), ("usr/share/licenses/systemd-libs/LICENSE.LGPL2.1", 0o100644, b"LGPL")],
+}
+
+
+@unittest.skipUnless(sys.version_info >= (3, 14) or shutil.which("zstd"), "needs Python 3.14 or zstd")
+class Commands(unittest.TestCase):
+    def layer(self, packages):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        for name, files in packages.items():
+            rpm(os.path.join(folder, name), files)
+        out = os.path.join(folder, "out.tar")
+        with contextlib.redirect_stderr(io.StringIO()):
+            layers.commands(out, [os.path.join(folder, name) for name in packages])
+        with tarfile.open(out) as tar:
+            return [(m, tar.extractfile(m).read() if m.isfile() else None) for m in tar.getmembers()]
+
+    def test_programs_libraries_and_licences_are_where_the_packages_have_them(self):
+        found = {m.name: (m, content) for m, content in self.layer(COMMANDS)}
+        self.assertEqual(found["usr/bin/tar"][1], ELF)
+        self.assertEqual(found["usr/bin/gtar"][0].linkname, "tar")
+        self.assertEqual(found["usr/lib64/libsystemd.so.0"][0].linkname, "libsystemd.so.0.35.0")
+        self.assertIn("usr/share/licenses/tar/COPYING", found)
+        for name in ("usr/share/man/man1/tar.1.gz", "etc/tar.conf", "usr/lib64/libnss_resolve.so.2", "TRAILER!!!"):
+            self.assertNotIn(name, found)
+        # One file with two names stays one (the content is with its last name), and nothing is setuid.
+        self.assertEqual(sorted((found[n][0].islnk(), found[n][0].linkname, found[n][1] is not None) for n in ("usr/bin/unzip", "usr/bin/zipinfo")), [(False, "", True), (True, "usr/bin/zipinfo", False)])
+        self.assertEqual((found["usr/bin/ps"][0].mode, found["usr/bin/ps"][0].uid), (0o755, 0))
+
+    def test_the_licences_and_the_source_go_with_them(self):
+        found = {m.name: content for m, content in self.layer(COMMANDS)}
+        self.assertEqual(found["usr/share/licenses/git-core/COPYING"], b"GPL")
+        source = found["usr/share/licenses/forkrail-commands/SOURCE.txt"].decode()
+        self.assertIn("\n  git-core\n  systemd-libs\n  tools\n", source)
+        self.assertIn("  tar-1.34-1.amzn2023.0.4\n", layers.commands_source(["/x/tar-1.34-1.amzn2023.0.4.aarch64.rpm"]))
+
+    def test_git_is_in_a_folder_of_its_own(self):
+        found = {m.name: (m, content) for m, content in self.layer(COMMANDS)}
+        self.assertEqual(found["opt/git/bin/git"][1], ELF + b"git")
+        self.assertEqual(found["opt/git/bin/git-upload-pack"][0].linkname, "git")
+        self.assertEqual(found["usr/libexec/git-core/git"][0].linkname, "../../../opt/git/bin/git")
+        self.assertEqual(found["usr/libexec/git-core/git-remote-https"][0].linkname, "git-remote-http")
+        self.assertFalse([n for n in found if n.startswith("usr/bin/git")])
+
+    def test_every_folder_comes_before_what_is_in_it_once(self):
+        have, names = {"usr", "usr/bin", "usr/lib64", "usr/libexec", "usr/share", "usr/share/licenses", "opt"}, []
+        for member, _ in self.layer(COMMANDS):
+            self.assertIn(os.path.dirname(member.name), have, member.name)
+            names.append(member.name)
+            if member.isdir():
+                self.assertNotIn(member.name, have)
+                have.add(member.name)
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_a_package_is_what_its_sha256_says(self):
+        with tempfile.TemporaryDirectory() as folder:
+            names, kept = os.path.join(folder, "names.txt"), os.path.join(folder, "kept")
+            os.mkdir(kept)
+            with open(os.path.join(kept, "a.rpm"), "wb") as f:
+                f.write(b"a")
+            with open(names, "w") as f:
+                f.write(f"# the list\n{hashlib.sha256(b'a').hexdigest()} a.rpm\n")
+            self.assertEqual(layers.commands_packages(names, kept), [os.path.join(kept, "a.rpm")])
+            with open(names, "w") as f:
+                f.write(f"{hashlib.sha256(b'b').hexdigest()} a.rpm\n")
+            with self.assertRaisesRegex(SystemExit, "a.rpm: not the package"):
+                layers.commands_packages(names, kept)
+            self.assertEqual(os.listdir(kept), [])
+
+    def test_both_processors_get_the_same_packages(self):
+        lists = []
+        for machine in ("aarch64", "x86_64"):
+            with open(os.path.join(os.path.dirname(layers.__file__), f"commands-{machine}.txt")) as f:
+                rows = [line.split() for line in f if not line.startswith("#")]
+            self.assertTrue(all(len(sha) == 64 and name.endswith(f".{machine}.rpm") for sha, name in rows))
+            lists.append([name.removesuffix(f".{machine}.rpm") for _, name in rows])
+        self.assertEqual(lists[0], lists[1])
+
+    def test_what_makes_no_layer(self):
+        without = {**COMMANDS, "tools": [f for f in COMMANDS["tools"] if f[0] != "usr/bin/tar"]}
+        with self.assertRaisesRegex(SystemExit, "have no usr/bin/tar$"):
+            self.layer(without)
+        with self.assertRaisesRegex(SystemExit, "usr/bin/tar is in two packages"):
+            self.layer({**COMMANDS, "more": [("usr/bin/tar", FILE, ELF), LICENCE]})
+        with self.assertRaisesRegex(SystemExit, "isn't for aarch64"):
+            self.layer({**COMMANDS, "more": [("usr/bin/x", FILE, ELF[:18] + b"\x3e\0"), LICENCE]})
+        with self.assertRaisesRegex(SystemExit, "more has no licence"):
+            self.layer({**COMMANDS, "more": [("usr/bin/x", FILE, ELF)]})
+        with tempfile.NamedTemporaryFile(suffix=".rpm") as page, self.assertRaisesRegex(SystemExit, "isn't an RPM package"):
+            page.write(b"<html>" * 40)
+            page.flush()
+            layers.rpm_payload(page.name)
 
 
 if __name__ == "__main__":

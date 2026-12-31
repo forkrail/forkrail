@@ -30,6 +30,7 @@ archs="${3:-x86_64 aarch64}"
 for arch in $archs; do case "$arch" in x86_64 | aarch64) ;; *) die "not a processor: $arch" ;; esac; done
 for tool in cargo-zigbuild npm git unzip python3; do command -v "$tool" >/dev/null || die "needs $tool"; done
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || die "needs Python 3.11 or newer"
+command -v zstd >/dev/null || python3 -c 'import compression.zstd' 2>/dev/null || die "needs zstd"
 [ -e "$web/.git" ] || die "no dashboard checkout at $web"
 # As bundle.sh: no paths of this machine's in the binaries, no macOS attributes in the archives.
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=~"

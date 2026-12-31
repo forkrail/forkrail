@@ -744,6 +744,7 @@ pub fn variables(memory_mb: u32) -> BTreeMap<String, String> {
         ("FORKRAIL_NODE_22", "/opt/fetched/node22".to_owned()),
         ("FORKRAIL_RUST_CC", "/opt/fetched/cc".to_owned()),
         ("FORKRAIL_NODE_CC", "/opt/fetched/cc".to_owned()),
+        ("FORKRAIL_GIT", "/opt/git/bin".to_owned()),
     ]
     .map(|(name, value)| (name.to_owned(), value))
     .into()

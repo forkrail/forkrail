@@ -9,8 +9,11 @@
 # (zig links and compiles C for it), each pinned below by version and SHA-256, and in /opt/gcc GCC and
 # make from AWS's own Amazon Linux 2023 build image, pinned by digest: on PATH only while a Node
 # project's packages are installed (npm compiles those without a binary for arm64), so to pip and the
-# rest the image has no C compiler. No Docker: crane (Homebrew's) assembles it from layers
-# and pushes it to the install's ECR repository (stack forkrail-registry).
+# rest the image has no C compiler. The everyday commands Vercel's build image has and Lambda's
+# images don't (tar, find, unzip ...) come from Amazon Linux 2023's own packages, pinned in
+# builder/commands-aarch64.txt, and with them git, in /opt/git/bin: on PATH only while a project's
+# dependencies are installed. No Docker: crane (Homebrew's) assembles it from layers and pushes it to
+# the install's ECR repository (stack forkrail-registry).
 #
 #   deploy/aws/builder.sh repo [--yes]      create or update the image repository (stack registry)
 #   deploy/aws/builder.sh image             build the binaries and the image and push it; prints
@@ -20,7 +23,7 @@
 #                                           the changes and asks first)
 #   deploy/aws/builder.sh plan [KEY=VALUE...]  the image, then what applying would change
 #
-# Needs cargo-zigbuild and crane (both Homebrew's), and Python 3.10 or newer for layers.py
+# Needs cargo-zigbuild, crane and zstd (all Homebrew's), and Python 3.10 or newer for layers.py
 # (python3.13 when there is one). FORKRAIL_PREBUILT=1 takes the builder and the runtime target/ has,
 # without compiling (release.sh compiles everything at once first). The layers taken from AWS's
 # images and the toolchains are kept in target/builder-layers by what they're made from (image
@@ -62,6 +65,8 @@ ZIG_SHA=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
 # and C++ libraries are the versions Lambda's images run.
 GCC_IMAGE=public.ecr.aws/sam/build-provided.al2023@sha256:cfe481dcf5eacb93c39dedb90c0a9b8ca76ce4902f7a2e387b59bbb598c24231
 ZIGBUILD_URL=https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/cargo-zigbuild-aarch64-unknown-linux-gnu.tar.xz
+# The everyday commands' packages, by SHA-256: Amazon Linux 2023's own.
+COMMANDS="$ROOT/deploy/aws/builder/commands-aarch64.txt"
 
 log() { echo "==> $*" >&2; }
 die() { echo "$*" >&2; exit 1; }
@@ -107,6 +112,7 @@ fetch() {
 image() {
   command -v crane >/dev/null || die "needs crane: brew install crane"
   "$PYTHON3" -c 'import sys; sys.exit(sys.version_info < (3, 10))' || die "layers.py needs Python 3.10 or newer: set PYTHON3"
+  command -v zstd >/dev/null || "$PYTHON3" -c 'import compression.zstd' 2>/dev/null || die "needs zstd: brew install zstd"
   [ "${FORKRAIL_PREBUILT:-0}" = 1 ] ||
     (cd "$ROOT" && cargo zigbuild --release --target "$TARGET.2.34" -p forkrail-builder -p forkrail-runtime >&2)
   local bin
@@ -156,6 +162,8 @@ image() {
   zigbuild="$(fetch cargo-zigbuild.tar.xz "$ZIGBUILD_URL")"
   layer rust "$RUSTC_SHA $CARGO_SHA $RUST_STD_SHA $ZIG_SHA $(shasum -a 256 "$zigbuild" | cut -d' ' -f1)" \
     bash -c '"$1" -I "$2" rust "$LAYER_OUT" "$3" "$4" "$5" "$6" "$7"' - "$PYTHON3" "$LAYERS_PY" "$rustc" "$cargo" "$rust_std" "$zig" "$zigbuild"
+  layer commands "$(cat "$COMMANDS")" bash -c '"$1" -I "$2" commands "$LAYER_OUT" "$3" "$4"' - \
+    "$PYTHON3" "$LAYERS_PY" "$COMMANDS" "$ROOT/target/builder-downloads"
   # The build image goes to a file first: its package database says which files are GCC's.
   local spawn="$ROOT/deploy/aws/builder/make-spawn.c"
   layer gcc "$GCC_IMAGE $(shasum -a 256 "$spawn" | cut -d' ' -f1)" bash -ec '
@@ -191,6 +199,7 @@ image() {
     --env FORKRAIL_NODE_22=/opt/node22/bin \
     --env FORKRAIL_RUST_CC=/opt/rust/cc-bin \
     --env FORKRAIL_NODE_CC=/opt/gcc/cc-bin \
+    --env FORKRAIL_GIT=/opt/git/bin \
     "${labels[@]}" \
     --env FORKRAIL_BOOTSTRAP=/opt/forkrail/forkrail-runtime \
     --env FORKRAIL_PYTHON=/var/lang/bin/python3.13 \

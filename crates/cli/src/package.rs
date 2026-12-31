@@ -519,7 +519,7 @@ fn python_deps(dir: &Path, spec: &Spec, opts: &Options, env: &BTreeMap<String, S
         pip.arg("-c").arg(path);
     }
     pip.args(PYTHON_SERVER);
-    if let Err(e) = buildlog::run(&mut pip, "pip install", env, log) {
+    if let Err(e) = buildlog::run(&mut pip, "pip install", &crate::framework::with_git(env), log) {
         let _ = std::fs::remove_dir_all(&building);
         return Err(e);
     }

@@ -51,6 +51,10 @@ pub const REFUSED: &str = "x-forkrail-cloud-refused";
 /// `1`: the app hasn't answered yet. What follows is a line break now and then for as long as that
 /// takes, then one line of JSON (`LateHead`), then the answer's body.
 pub const LATE: &str = "x-forkrail-cloud-late";
+/// How long the server had the request, in milliseconds: from its first line here until the app's answer
+/// began. Of the time Cloud waited, the rest was the way here and back. In a late answer it's in the
+/// `LateHead`.
+pub const TOOK: &str = "x-forkrail-cloud-took";
 
 /// Where Cloud's page about a server asks how busy it is (`load_pass`), every few seconds while someone
 /// looks at it. The router answers, so that nothing has to wake for it.

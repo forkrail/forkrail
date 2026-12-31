@@ -241,7 +241,7 @@ fn print_request(row: &RequestRow, lines: Option<&(u64, u64)>) {
         "{:<23}  {:>6}  {:>7}  {}{:<6} {:<58} {:>5}{note}  {}",
         format_us(row.us),
         row.status,
-        row.total_ms,
+        row.took_ms(),
         region_column(&row.router_region),
         row.method,
         clip(&target, 58),
@@ -393,6 +393,7 @@ async fn request_detail(db: &Source<'_>, project: &str, id: &str, since: i64) ->
     }
     let max = if r.max_duration_s > 0 { format!(" of {} s", r.max_duration_s) } else { String::new() };
     field("Duration", r.worker_ms.map_or(String::new(), |v| format!("{v} ms{max}")));
+    field("Travel", r.travel_ms.map_or(String::new(), |v| format!("{v} ms to your server and back")));
     let memory_max = match (r.memory_mb, inv.first()) {
         (m, _) if m > 0 => format!(" of {m} MB"),
         (_, Some(i)) => format!(" of {} MB", i.memory_mb),
@@ -1204,6 +1205,16 @@ struct RequestRow {
     middleware: String,
     middleware_ms: Option<u32>,
     skew: String,
+    /// Only from Forkrail Cloud, of a request on a team's own server: the way from the place that took
+    /// it to the server and back, which is in `total_ms`. `worker_ms` is what the server took.
+    travel_ms: Option<u32>,
+}
+
+impl RequestRow {
+    /// How long the app had the request, without the way to it where that's known.
+    fn took_ms(&self) -> u32 {
+        self.worker_ms.filter(|_| self.travel_ms.is_some()).unwrap_or(self.total_ms)
+    }
 }
 
 #[derive(Deserialize)]
@@ -1451,6 +1462,14 @@ mod tests {
         assert_eq!(status_range(None).unwrap(), (0, 999));
         assert!(status_range(Some("6xx")).is_err());
         assert!(status_range(Some("abc")).is_err());
+    }
+
+    #[test]
+    fn a_requests_time_is_the_apps_where_the_way_is_known() {
+        let row = |json: &str| serde_json::from_str::<RequestRow>(json).unwrap().took_ms();
+        assert_eq!(row(r#"{"total_ms": 291, "worker_ms": 33, "travel_ms": 257}"#), 33);
+        assert_eq!(row(r#"{"total_ms": 291, "worker_ms": 33, "travel_ms": null}"#), 291);
+        assert_eq!(row(r#"{"total_ms": 291}"#), 291);
     }
 
     #[test]

@@ -30,6 +30,13 @@
       MAKE_SPAWN.so is make-spawn.c, which make needs to start anything in Lambda. The licences of
       every package it takes files from go in /opt/gcc/licenses, and /opt/gcc/SOURCE.txt names
       each package's version and where its source is (GCC, binutils and make are GPL).
+  layers.py commands OUT.tar PACKAGES.txt FOLDER
+      The everyday commands Vercel's build image has and Lambda's images don't (tar, git, find,
+      unzip, which ...), from Amazon Linux 2023's own packages, where those have them: the ones
+      PACKAGES.txt names (commands-aarch64.txt), downloaded to FOLDER and kept there. Only git is
+      in a folder of its own, /opt/git/bin. Each package's licence comes too, and
+      /usr/share/licenses/forkrail-commands/SOURCE.txt says where their source is (most are GPL).
+      Unpacking them needs Python 3.14 or the `zstd` command.
 
 Every entry is owned by root, with one fixed time, so the same input makes the same layer: the
 same digest, which ECR then has already.
@@ -38,13 +45,18 @@ The layers are for arm64, which the builder is; deploy/server/tools.py makes som
 server's processor (`machine`).
 """
 
+import hashlib
 import io
+import os
 import re
 import sqlite3
+import stat
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.request
 import zipfile
 
 MTIME = 315532800  # 1980-01-01
@@ -440,6 +452,163 @@ def gcc(out, image, make_spawn, image_name):
     print(f"gcc: {len(taken)} entries, licences of {len(licences)} packages", file=sys.stderr)
 
 
+# What a package's files are taken for: its programs, the libraries they need, git's own programs
+# and the template of a new repository, and the licences. Not manuals, translations or settings, nor
+# the modules that would change how names are looked up (libnss_).
+COMMANDS_KEPT = re.compile(r"usr/bin/[^/]+|usr/lib64/lib(?!nss_|udev)[^/]+\.so[^/]*|usr/libexec/git-core/.+|usr/share/git-core/templates/.+|usr/share/licenses/.+")
+# Folders Lambda's images have already: left as they have them.
+COMMANDS_BASE_DIRS = {"usr", "usr/bin", "usr/lib64", "usr/libexec", "usr/share", "usr/share/licenses"}
+# Where git's own programs are, instead of /usr/bin: on PATH only while a project's dependencies are
+# installed (`with_git`, crates/cli/src/framework.rs says why).
+GIT_BIN = "opt/git/bin/"
+# What builds call: a layer without one of these isn't made.
+COMMANDS_NEEDED = [f"usr/bin/{c}" for c in "tar gzip gunzip bzip2 xz zstd zip unzip find xargs which diff cmp patch openssl ps".split()] + [
+    GIT_BIN + "git", "usr/libexec/git-core/git-remote-https",
+]  # fmt: skip
+
+
+# Amazon Linux 2023's packages, each under its SHA-256.
+AL2023_BLOBS = "https://al2023-repos-us-east-1-de612dc2.s3.dualstack.us-east-1.amazonaws.com/blobstore"
+
+
+def commands_packages(names, folder):
+    """The packages the file `names` lists (`SHA-256 NAME.rpm` a line), in `folder`: downloaded
+    unless they're there already, and each what its SHA-256 says."""
+    os.makedirs(folder, exist_ok=True)
+    paths = []
+    with open(names) as f:
+        lines = [line.split() for line in f if line.strip() and not line.startswith("#")]
+    for sha, name in lines:
+        path = os.path.join(folder, name)
+        if not os.path.exists(path):
+            with urllib.request.urlopen(f"{AL2023_BLOBS}/{sha}/{name}", timeout=120) as r, open(f"{path}.part", "wb") as w:
+                w.write(r.read())
+            os.replace(f"{path}.part", path)
+        with open(path, "rb") as f:
+            found = hashlib.sha256(f.read()).hexdigest()
+        if found != sha:
+            os.remove(path)
+            sys.exit(f"{name}: not the package that was asked for")
+        paths.append(path)
+    return paths
+
+
+def unzstd(data):
+    try:
+        from compression import zstd  # Python 3.14 and newer
+    except ImportError:
+        return subprocess.run(["zstd", "-dc"], input=data, stdout=subprocess.PIPE, check=True).stdout
+    return zstd.decompress(data)
+
+
+def rpm_header(data, at):
+    """The end of the RPM header that starts at `at`."""
+    if data[at : at + 3] != b"\x8e\xad\xe8":
+        raise ValueError("no RPM header")
+    entries, size = struct.unpack(">II", data[at + 8 : at + 16])
+    return at + 16 + 16 * entries + size
+
+
+def rpm_payload(path):
+    """(name, mode, content) of everything in the package `path`, and for a hard link the name of
+    the file it is instead of its content: a lead of 96 bytes, the signatures (padded to 8 bytes),
+    the header, then a cpio archive ("newc") compressed with zstd, as Amazon Linux 2023's are."""
+    with open(path, "rb") as f:
+        data = f.read()
+    try:
+        body = data[rpm_header(data, (rpm_header(data, 96) + 7) // 8 * 8) :]
+    except (ValueError, struct.error):
+        sys.exit(f"{path} isn't an RPM package")
+    if body[:4] != b"\x28\xb5\x2f\xfd":
+        sys.exit(f"{path} isn't compressed with zstd")
+    body, at = unzstd(body), 0
+    # Of a file with several names only the last has the content: the others wait for it.
+    waiting, found = {}, []
+    while True:
+        if body[at : at + 6] != b"070701":
+            sys.exit(f"{path}: not a cpio archive at {at}")
+        inode, mode, _, _, links, _, size, *_, length, _ = (int(body[at + 6 + 8 * n : at + 14 + 8 * n], 16) for n in range(13))
+        name = body[at + 110 : at + 110 + length - 1].decode()
+        start = (at + 110 + length + 3) // 4 * 4
+        content = body[start : start + size]
+        at = (start + size + 3) // 4 * 4
+        if name == "TRAILER!!!":
+            break
+        name = name.removeprefix("./").lstrip("/")
+        if stat.S_ISREG(mode) and links > 1:
+            waiting.setdefault(inode, []).append((name, mode, content))
+        else:
+            found.append((name, mode, content))
+    for names in waiting.values():
+        names.sort(key=lambda n: not n[2])
+        first = names[0][0]
+        found += [names[0]] + [(name, mode, first) for name, mode, _ in names[1:]]
+    return found
+
+
+def commands_source(packages):
+    """What the layer's packages are and where their source is, for the GPL's and LGPL's terms."""
+    lines = [
+        "These Amazon Linux 2023 packages' programs, libraries and licences are here unchanged (git's",
+        "programs in /opt/git/bin):",
+        "",
+        *(f"  {name}" for name in sorted(re.sub(r"(\.[^.]+)?\.rpm$", "", package.rpartition("/")[2]) for package in packages)),
+        "",
+        "Their licences are in /usr/share/licenses. The source of each is Amazon Linux 2023's source",
+        "package of the same version: on Amazon Linux 2023, `dnf download --source NAME-VERSION`. The",
+        "forkrail authors also provide it on request, for three years from each forkrail release that",
+        "carries them.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def commands(out, packages):
+    """In the image's own /usr, where a build's shell and its programs look for them."""
+    taken, folders = set(), COMMANDS_BASE_DIRS | BASE_DIRS
+    with tarfile.open(out, "w", format=tarfile.PAX_FORMAT) as dst:
+        for package in packages:
+            files = [f for f in rpm_payload(package) if COMMANDS_KEPT.fullmatch(f[0]) and not stat.S_ISDIR(f[1])]
+            git = any(name.startswith("usr/libexec/git-core/") for name, _, _ in files)
+            if not any(name.startswith(GCC_LICENCES) for name, _, _ in files):
+                sys.exit(f"{package} has no licence")
+            for name, mode, content in files:
+                if git:
+                    name = re.sub("^usr/bin/", GIT_BIN, name)
+                if name in taken:
+                    sys.exit(f"{name} is in two packages, the second {package}")
+                # Each folder before what's in it, which Lambda insists on.
+                parts = name.split("/")[:-1]
+                for folder in ("/".join(parts[: n + 1]) for n in range(len(parts))):
+                    if folder not in folders:
+                        dst.addfile(entry(folder, 0o755, tarfile.DIRTYPE))
+                        folders.add(folder)
+                if stat.S_ISLNK(mode):
+                    link = entry(name, 0o777, tarfile.SYMTYPE)
+                    link.linkname = content.decode()
+                    if git:
+                        link.linkname = re.sub(r"^\.\./\.\./bin/", "../../../" + GIT_BIN, link.linkname)
+                    dst.addfile(link)
+                elif isinstance(content, str):
+                    if content not in taken:
+                        sys.exit(f"{name} is a hard link to {content}, which the layer doesn't have")
+                    link = entry(name, mode & 0o777, tarfile.LNKTYPE)
+                    link.linkname = content
+                    dst.addfile(link)
+                else:
+                    if content[:4] == b"\x7fELF" and not is_program(content):
+                        sys.exit(f"{package}'s {name} isn't for {MACHINE}")
+                    # Without setuid and the like: nothing in a build becomes root.
+                    dst.addfile(entry(name, mode & 0o777, size=len(content)), io.BytesIO(content))
+                taken.add(name)
+        source = commands_source(packages).encode()
+        dst.addfile(entry(f"{GCC_LICENCES}forkrail-commands", 0o755, tarfile.DIRTYPE))
+        dst.addfile(entry(f"{GCC_LICENCES}forkrail-commands/SOURCE.txt", 0o644, size=len(source)), io.BytesIO(source))
+    missing = [c for c in COMMANDS_NEEDED if c not in taken]
+    if missing:
+        sys.exit(f"the packages have no {', '.join(missing)}")
+    print(f"commands: {len(taken)} entries", file=sys.stderr)
+
+
 if __name__ == "__main__":
     match sys.argv[1:]:
         case ["node", out]:
@@ -458,5 +627,7 @@ if __name__ == "__main__":
             rust(out, rustc, cargo, rust_std, zig, zigbuild)
         case ["gcc", out, image, make_spawn, image_name]:
             gcc(out, image, make_spawn, image_name)
+        case ["commands", out, names, folder]:
+            commands(out, commands_packages(names, folder))
         case _:
             sys.exit(__doc__)

@@ -112,6 +112,8 @@ forkrail routers                 # the server's own processor, memory and disk
   `--at-once 3` sets another number.
 - What a project needs beyond Node.js 24 and Python 3.13 (Node.js 22, Python 3.12 or 3.14, Go, Rust, Bun, a
   C compiler) is fetched by the first build that needs it.
+- A project's own commands find `tar`, `zip`, `unzip`, `find`, `diff`, `patch`, `openssl` and the like, as on
+  Vercel. `git` is there while a project's packages are installed, for those that come from a Git address.
 - **An app starts** with its first visitor, who waits for it, and sleeps when nobody visits. It has 45
   seconds until it listens. One that doesn't says why in its log: `forkrail logs my-app --app`. A program
   in Go or Rust has to listen on the port that `PORT` names.
@@ -389,7 +391,8 @@ serves nothing at Cloud's address without it. `sudo forkrail server disconnect` 
 
 What the apps print stays here, in the server's own logs. When someone of your team opens a project's logs
 on Cloud, Cloud asks the server for the lines and outgoing calls of that project and shows them there; it
-doesn't keep them. It can ask that only for the projects it put here.
+doesn't keep them. It can ask that only for the projects it put here. With each answer the server says how long it had
+the request, so that Logs can tell your app's time from the way to the server and back.
 
 While someone of your team looks at this server on Cloud, their browser asks it every two seconds how busy
 it is: how much of its processor, memory and disk is taken, as numbers for the whole server and nothing

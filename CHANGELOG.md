@@ -3,6 +3,15 @@
 What changed in each forkrail release, in plain words. Every release is on
 [GitHub](https://github.com/forkrail/forkrail/releases).
 
+## 0.6.5
+
+- **Forkrail Cloud's Logs tell your app's time from the way to it.** A connected server now says how long it
+  had each request. A request that your app answers in 33 ms, for a visitor on the other side of the world, no
+  longer shows as 291 ms alone: Logs show the 33 ms, and what the way to your server and back took. `forkrail
+  logs` shows the same for a project on Cloud.
+- **Builds have the everyday commands Vercel's have**: tar, find, unzip, openssl and others. And npm and pip can
+  install a dependency from a Git address.
+
 ## 0.6.4
 
 - **Forkrail Cloud shows how busy your server is.** Its CPU, memory and disk are next to it there and follow

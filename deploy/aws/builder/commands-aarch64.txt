@@ -1,0 +1,19 @@
+# The everyday commands' packages for arm64: Amazon Linux 2023's, from its own mirror, which keeps
+# each under its SHA-256 (layers.py, `commands_packages`). expat is git's, systemd-libs is ps's. Not
+# perl, wget, jq or rsync, nor a compiler. The other processor's list has the same versions.
+d479f30ce438ab5d91f2a652e60ac5ca00c8662d02ea495477367c1c7d5caca9 tar-1.34-1.amzn2023.0.4.aarch64.rpm
+a21bbe894f3ae1575c8b031ff0bf0708c8b329ddbd2882bc3688a6498f88c681 gzip-1.12-1.amzn2023.0.1.aarch64.rpm
+9b31a35cfa3f43444d70543c4fe84033bf33902ca14bdeca2b8cb8da542384a7 bzip2-1.0.8-6.amzn2023.0.2.aarch64.rpm
+436b3591e00bcfb020fb23576af15787651f8676572742084659d89055dbcb26 xz-5.2.5-9.amzn2023.0.2.aarch64.rpm
+7f993c07388dd3548729d07e79f70a97bf84ae98aa976e6fdc69c89a9fcfe6c6 zstd-1.5.7-2.amzn2023.0.1.aarch64.rpm
+4fb5b5c53fb65a8ccc3299a418c688a4b1ed9e8fbea8a471163a210ece7a347b zip-3.0-28.amzn2023.0.4.aarch64.rpm
+ad874063a2451d44edeb9a4a1e92080142f7c43faae638a21ac29d58e706cbc1 unzip-6.0-68.amzn2023.0.2.aarch64.rpm
+d5245f778ab0dcf5ab6171abf5225c02692bfc221dc26dc1c782f788c2ce9c70 findutils-4.8.0-2.amzn2023.0.2.aarch64.rpm
+9398c338ea9bf2b9546ee850a2acada70bcafdeca90e08dc1fb34beb82e8f807 which-2.21-26.amzn2023.0.2.aarch64.rpm
+9efca0edbc7a067f1236dd3a305dc921a193b6de79df0b2969836ac95e8a2cc3 diffutils-3.8-1.amzn2023.0.2.aarch64.rpm
+a07c77f0e447ad6ad74a6e621fe5421f526d189751c47029e99e2b46c74e96ed patch-2.7.6-14.amzn2023.0.2.aarch64.rpm
+624eabe65057671253df5c6c77a19353fb4bcb59281e8ae2f2b2c5690d97d971 openssl-3.5.8-1.amzn2023.0.5.aarch64.rpm
+70a261912635846d2ed6838b7796121c18e2e52a146dcf93ea4f9f4a14d370d9 procps-ng-3.3.17-1.amzn2023.0.2.aarch64.rpm
+bed6cb2150da2a88513fc55177a7b0241ae137176dc0c8dddd1d2d743f4f4d76 git-core-2.50.1-1.amzn2023.0.2.aarch64.rpm
+ea3bc417fc5c3bfe0f6992e221b71631b44b1c76703bde2ad386362f25f7452a expat-2.11.0-1.amzn2023.0.2.aarch64.rpm
+1a29e0cb99d8011c664e18ffe4995011d60b2b0274776d5755386b3b22a9c038 systemd-libs-252.23-16.amzn2023.aarch64.rpm

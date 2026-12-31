@@ -824,18 +824,30 @@ fn prepend_path(env: &mut BTreeMap<String, String>, bin: &Path) {
 /// through here. A package with native code brings ready binaries for the usual machines, but many
 /// have none for arm64 Linux (`utf-8-validate` 5), so npm compiles it with node-gyp, which needs
 /// make and a C and C++ compiler. The builder's are in the folder FORKRAIL_NODE_CC names, on PATH
-/// for this command alone: nothing else (pip) finds a compiler it never had.
+/// for this command alone: nothing else (pip) finds a compiler it never had. git too (`with_git`).
 pub fn run_install(dir: &Path, command: &str, env: &BTreeMap<String, String>, log: &dyn BuildLog) -> Result<()> {
-    let cc = std::env::var_os("FORKRAIL_NODE_CC").map(PathBuf::from).filter(|d| d.is_dir());
-    shell(dir, command, &with_compiler(env, cc.as_deref()), log)
+    shell(dir, command, &with_git(&with_folder(env, named_folder("FORKRAIL_NODE_CC").as_deref())), log)
 }
 
-/// `env` with the compiler's folder `cc` last on its PATH, so it hides no program that's there.
-fn with_compiler(env: &BTreeMap<String, String>, cc: Option<&Path>) -> BTreeMap<String, String> {
+/// `env` with the builder's git (the folder FORKRAIL_GIT names) on its PATH, for a command that
+/// fetches a project's dependencies: npm and pip clone the ones a project takes from a Git address.
+/// The build itself has no git, as it has the commit's files and not their history: tools that do
+/// without git stop at a folder that is no repository (Docusaurus 3 with `showLastUpdateTime`).
+pub fn with_git(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    with_folder(env, named_folder("FORKRAIL_GIT").as_deref())
+}
+
+/// The folder this machine's variable `name` names, if it's there: the builder's image sets them.
+fn named_folder(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from).filter(|d| d.is_dir())
+}
+
+/// `env` with `folder` last on its PATH, so it hides no program that's there.
+fn with_folder(env: &BTreeMap<String, String>, folder: Option<&Path>) -> BTreeMap<String, String> {
     let mut env = env.clone();
-    if let Some(cc) = cc {
+    if let Some(folder) = folder {
         let path = env.get("PATH").cloned().or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
-        if let Ok(joined) = std::env::join_paths(std::env::split_paths(&path).chain(std::iter::once(cc.to_path_buf()))) {
+        if let Ok(joined) = std::env::join_paths(std::env::split_paths(&path).chain(std::iter::once(folder.to_path_buf()))) {
             env.insert("PATH".to_owned(), joined.to_string_lossy().into_owned());
         }
     }
@@ -1912,14 +1924,17 @@ mod tests {
     fn a_package_install_alone_gets_the_builders_compiler() {
         let env: BTreeMap<String, String> = [("PATH", "/var/lang/bin:/usr/bin"), ("CI", "1")].into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
         // Last on PATH, so it hides nothing; the rest of the build's variables stay as they are.
-        let with = with_compiler(&env, Some(Path::new("/opt/gcc/cc-bin")));
+        let with = with_folder(&env, Some(Path::new("/opt/gcc/cc-bin")));
         assert_eq!(with["PATH"], "/var/lang/bin:/usr/bin:/opt/gcc/cc-bin");
         assert_eq!(with["CI"], "1");
         // On a developer's machine, and in an image without one, nothing changes.
-        assert_eq!(with_compiler(&env, None), env);
+        assert_eq!(with_folder(&env, None), env);
         // A build without a PATH of its own gets this process's, and the compiler after it.
-        let with = with_compiler(&BTreeMap::new(), Some(Path::new("/opt/gcc/cc-bin")));
+        let with = with_folder(&BTreeMap::new(), Some(Path::new("/opt/gcc/cc-bin")));
         assert_eq!(with["PATH"], format!("{}:/opt/gcc/cc-bin", std::env::var("PATH").unwrap()));
+        // git's folder goes after the compiler's.
+        let with = with_folder(&with_folder(&env, Some(Path::new("/opt/gcc/cc-bin"))), Some(Path::new("/opt/git/bin")));
+        assert_eq!(with["PATH"], "/var/lang/bin:/usr/bin:/opt/gcc/cc-bin:/opt/git/bin");
     }
 
     #[test]

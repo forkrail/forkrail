@@ -2,8 +2,9 @@
 """Make the shared base every box runs on, `base.tgz`: Amazon Linux 2023 with Node 24 and Python
 3.13, taken from AWS's own Lambda images on Docker Hub (the same as on public.ecr.aws), so a
 package runs on a server as it runs on Lambda; and the builds' tools, as the builder's image has
-them (deploy/aws/builder.sh): both languages in one folder, pnpm and yarn, and a script for each
-tool that a server gets with the first build that needs it (tools.py).
+them (deploy/aws/builder.sh): the everyday commands (tar, git, find ...), both languages in one
+folder, pnpm and yarn, and a script for each tool that a server gets with the first build that needs
+it (tools.py). Needs Python 3.14 or the `zstd` command.
 
     python3 deploy/server/base.py WORK_DIR [x86_64|arm64]
 
@@ -226,6 +227,31 @@ def build_tools(work, base):
                 script(f"{base}/build/opt/fetched/{folder}/{program}", f'{needed}\nexec /opt/tools/{tool}/{at}/{program} "$@"')
 
 
+def commands(work, base, arch):
+    """The everyday commands Lambda's images haven't got, as the builder's image has them: in the
+    system, and git in the builds' `/opt/git`, where only the install of a project's dependencies
+    looks for it (FORKRAIL_GIT)."""
+    layers.machine(arch)
+    layers.commands(f"{work}/commands.tar", layers.commands_packages(f"{os.path.dirname(layers.__file__)}/commands-{arch}.txt", f"{work}/packages"))
+    with tarfile.open(f"{work}/commands.tar") as tar:
+        for member in tar:
+            root = f"{base}/build" if member.name.startswith("opt/") else f"{base}/os"
+            path = f"{root}/{member.name}"
+            if member.isdir():
+                os.makedirs(path, exist_ok=True)
+            elif os.path.lexists(path):
+                sys.exit(f"{member.name}: the image has one already")
+            elif member.issym():
+                os.symlink(member.linkname, path)
+            elif member.islnk():
+                os.link(f"{root}/{member.linkname}", path)
+            else:
+                with open(path, "wb") as f:
+                    shutil.copyfileobj(tar.extractfile(member), f)
+                os.chmod(path, member.mode)
+    os.remove(f"{work}/commands.tar")
+
+
 def script(path, text):
     with open(path, "w") as f:
         f.write(f"#!/bin/sh\n{text}\n")
@@ -252,6 +278,7 @@ def main():
             os.remove(file)
     lean(f"{base}/python3.13")
     build_tools(work, base)
+    commands(work, base, {"arm64": "aarch64"}.get(arch, arch))
     for extra in ("include", "share"):
         shutil.rmtree(f"{base}/node24/{extra}", ignore_errors=True)
     # What the helper mounts over: the base is read-only, so they must be there.

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
-use forkrail_common::connected::{APP, CACHING, CLIENT, Connected, ENCODING, HOST, LATE, LateHead, MAY_LEAVE, NEW, PASS, PREFIX, REFUSED, REQUEST, SHARE};
+use forkrail_common::connected::{APP, CACHING, CLIENT, Connected, ENCODING, HOST, LATE, LateHead, MAY_LEAVE, NEW, PASS, PREFIX, REFUSED, REQUEST, SHARE, TOOK};
 use forkrail_common::firewall::{Cidr, IpSet};
 use forkrail_common::install::DASHBOARD_PROJECT;
 use http_body_util::BodyExt;
@@ -117,6 +117,8 @@ pub struct Visit {
     pub request: Option<Arc<str>>,
     /// The app's pool, once it's known: its answer says that one's share.
     pub pool: Arc<OnceLock<Arc<Pool>>>,
+    /// When it came: its answer says how long it was here.
+    pub came: tokio::time::Instant,
 }
 
 /// On an answer in place of the app's (its extension): the request wasn't run, and why.
@@ -218,6 +220,7 @@ impl Cloud {
             new: !own && said(NEW) == Some("1"),
             request: said(REQUEST).filter(|id| !own && request_id(id)).map(Into::into),
             pool: Arc::default(),
+            came: tokio::time::Instant::now(),
         };
         req.extensions_mut().insert(visit.clone());
         Some(visit)
@@ -287,6 +290,7 @@ impl Visit {
             headers.remove(name);
         }
         self.mark(headers);
+        headers.insert(HeaderName::from_static(TOOK), HeaderValue::from(self.came.elapsed().as_millis() as u64));
         if let Some(Refused(why)) = refused {
             headers.insert(HeaderName::from_static(REFUSED), HeaderValue::from_static(why));
         }
@@ -513,18 +517,22 @@ mod tests {
     }
 
     fn visit() -> Visit {
-        Visit { own: false, load: false, client: Some("203.0.113.9:0".parse().unwrap()), host: "shop.example.com".into(), may_leave: true, new: true, request: None, pool: Arc::default() }
+        Visit { own: false, load: false, client: Some("203.0.113.9:0".parse().unwrap()), host: "shop.example.com".into(), may_leave: true, new: true, request: None, pool: Arc::default(), came: tokio::time::Instant::now() }
     }
 
     fn page(text: &'static str) -> Response<ResponseBody> {
-        Response::builder().status(201).header("set-cookie", "a=1").header("set-cookie", "b=2").header(SHARE, "7").body(http_body_util::Full::new(Bytes::from_static(text.as_bytes())).map_err(|never| match never {}).boxed()).unwrap()
+        Response::builder().status(201).header("set-cookie", "a=1").header("set-cookie", "b=2").header(SHARE, "7").header(TOOK, "7").body(http_body_util::Full::new(Bytes::from_static(text.as_bytes())).map_err(|never| match never {}).boxed()).unwrap()
     }
 
     #[tokio::test(start_paused = true)]
     async fn an_answer_in_time_is_the_apps() {
         let answered = answer(visit(), false, async { page("hello") }).await;
         assert_eq!((answered.status().as_u16(), &answered.headers()[SHARE], answered.headers().contains_key(LATE)), (201, &HeaderValue::from_static("0"), false));
+        assert_eq!(answered.headers()[TOOK], "0", "not what the app says");
         assert_eq!(answered.into_body().collect().await.unwrap().to_bytes(), "hello");
+        let came = visit();
+        tokio::time::sleep(Duration::from_millis(33)).await;
+        assert_eq!(answer(came, false, async { page("hello") }).await.headers()[TOOK], "33");
         let refused = answer(visit(), false, async {
             let mut busy = page("busy");
             busy.extensions_mut().insert(Refused("busy"));
@@ -541,6 +549,7 @@ mod tests {
         };
         let answered = answer(visit(), false, slow(40)).await;
         assert_eq!((answered.status().as_u16(), &answered.headers()[LATE], &answered.headers()[SHARE]), (200, &HeaderValue::from_static("1"), &HeaderValue::from_static("0")));
+        assert!(!answered.headers().contains_key(TOOK), "it isn't known yet");
         let text = answered.into_body().collect().await.unwrap().to_bytes();
         let text = std::str::from_utf8(&text).unwrap();
         // One at once, one after 15 s, one after 30 s.
@@ -548,7 +557,7 @@ mod tests {
         let (head, body) = rest.split_once('\n').unwrap();
         let head: LateHead = serde_json::from_str(head).unwrap();
         assert_eq!((head.status, body), (201, "hello\n\nworld"));
-        assert_eq!(head.headers, [("set-cookie", "a=1"), ("set-cookie", "b=2"), (SHARE, "0")].map(|(k, v)| (k.to_owned(), v.to_owned())));
+        assert_eq!(head.headers, [("set-cookie", "a=1"), ("set-cookie", "b=2"), (SHARE, "0"), (TOOK, "40000")].map(|(k, v)| (k.to_owned(), v.to_owned())));
         // A WebSocket's isn't begun for the app, nor is one for Cloud itself.
         assert!(!answer(visit(), true, slow(9)).await.headers().contains_key(LATE));
         assert!(!answer(Visit { own: true, ..visit() }, false, slow(9)).await.headers().contains_key(LATE));
